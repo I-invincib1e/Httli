@@ -6,7 +6,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"github.com/I-invincib1e/httli/internal/client"
 	"github.com/I-invincib1e/httli/internal/collections"
@@ -31,15 +30,10 @@ Examples:
 }
 
 func runCollectionAll(args []string) int {
-	// Basic parsing to separate prefix logic from flag logic
-	prefix := ""
-	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
-		prefix = args[0]
-		args = args[1:]
-	}
+	prefix, flagArgs := config.SplitPositionalAndFlags(args)
 
 	// Parse the rest of flags
-	runCfg, err := config.ParseFlags(args)
+	runCfg, err := config.ParseFlags(flagArgs)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		return 1
@@ -137,10 +131,7 @@ func runCollectionAll(args []string) int {
 		// Remove previous step's temp body only after the next step has interpolated
 		os.Remove(tmpBodyPath)
 
-		start := time.Now()
 		resp, err := client.ExecuteRequest(cfg)
-		duration := time.Since(start).Milliseconds()
-
 		if err != nil {
 			res := runResult{Name: name, Method: cfg.Method, URL: cfg.URL, Error: err.Error()}
 			results = append(results, res)
@@ -151,6 +142,7 @@ func runCollectionAll(args []string) int {
 			continue
 		}
 
+		duration := resp.Duration.Milliseconds()
 		history.Record(cfg, resp.StatusCode, duration)
 
 		res := runResult{

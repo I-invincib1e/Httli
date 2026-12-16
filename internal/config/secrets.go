@@ -2,6 +2,7 @@ package config
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"sort"
@@ -23,16 +24,26 @@ func IsPlaceholderOnly(s string) bool {
 func IsSensitiveHeader(name string) bool {
 	lower := strings.ToLower(strings.TrimSpace(name))
 	switch lower {
-	case "authorization", "proxy-authorization", "cookie", "set-cookie",
-		"x-api-key", "api-key", "apikey",
+	case "authorization", "proxy-authorization", "cookie", "cookie2", "set-cookie",
+		"x-api-key", "api-key", "apikey", "x-apikey", "x-goog-api-key", "xi-api-key",
+		"x-openai-api-key", "anthropic-api-key", "x-functions-key",
+		"ocp-apim-subscription-key", "subscription-key",
 		"x-auth-token", "x-access-token", "x-csrf-token", "x-xsrf-token",
-		"x-amz-security-token", "x-session-token":
+		"x-amz-security-token", "x-session-token", "x-vault-token",
+		"private-token", "x-token", "token",
+		"x-signature", "stripe-signature", "x-hub-signature", "x-hub-signature-256":
 		return true
 	}
+	for _, suffix := range []string{"-token", "_token", "-secret", "_secret", "-api-key", "_api_key", "-apikey"} {
+		if strings.HasSuffix(lower, suffix) {
+			return true
+		}
+	}
 	for _, kw := range []string{
-		"secret", "password", "passwd", "api-key", "apikey",
-		"auth-token", "access-token", "refresh-token", "session-token",
-		"private-key", "credential", "bearer",
+		"secret", "password", "passwd", "api-key", "apikey", "subscription-key",
+		"auth-token", "access-token", "refresh-token", "session-token", "session-id",
+		"private-key", "signing-key", "access-key", "master-key", "encryption-key",
+		"credential", "bearer",
 	} {
 		if strings.Contains(lower, kw) {
 			return true
@@ -45,9 +56,11 @@ func IsSensitiveHeader(name string) bool {
 func IsSensitiveParam(name string) bool {
 	lower := strings.ToLower(strings.TrimSpace(name))
 	switch lower {
-	case "token", "access_token", "refresh_token", "id_token",
-		"api_key", "apikey", "key", "secret", "client_secret",
-		"password", "passwd", "pass", "auth", "authorization",
+	case "token", "access_token", "access-token", "refresh_token", "id_token", "auth_token",
+		"api_key", "apikey", "api-key", "x-api-key", "key", "secret", "client_secret",
+		"app_key", "app_secret", "webhook_secret",
+		"password", "passwd", "pass", "auth", "authorization", "bearer",
+		"session", "session_id", "sid", "jwt", "private_key",
 		"sig", "signature", "x-amz-security-token", "x-amz-credential":
 		return true
 	}
@@ -58,11 +71,25 @@ func IsSensitiveParam(name string) bool {
 func IsSensitiveJSONKey(name string) bool {
 	lower := strings.ToLower(strings.TrimSpace(name))
 	switch lower {
-	case "password", "passwd", "pass", "secret", "client_secret",
-		"api_key", "apikey", "access_token", "refresh_token", "id_token",
-		"private_key", "token", "auth_token", "bearer_token",
-		"authorization", "basic_auth":
+	case "password", "passwd", "pass", "secret", "secret_key", "client_secret",
+		"api_key", "apikey", "x_api_key", "access_token", "refresh_token", "id_token",
+		"private_key", "token", "auth_token", "bearer_token", "session_token", "session_id",
+		"jwt", "authorization", "basic_auth":
 		return true
+	}
+	return false
+}
+
+// IsSensitiveEnvKey reports whether an environment variable name is likely to store a secret.
+func IsSensitiveEnvKey(name string) bool {
+	parts := strings.Split(strings.ToUpper(strings.TrimSpace(name)), "_")
+	for _, part := range parts {
+		switch part {
+		case "TOKEN", "SECRET", "PASSWORD", "PASSWD", "PASS", "PWD",
+			"KEY", "APIKEY", "AUTH", "COOKIE", "CREDENTIAL", "CREDENTIALS",
+			"BEARER", "JWT", "SIGNATURE", "PRIVATE":
+			return true
+		}
 	}
 	return false
 }
@@ -130,14 +157,45 @@ func (p urlParts) rebuild() string {
 
 // SanitizeURL removes URL userinfo credentials and redacts sensitive query parameter values.
 func SanitizeURL(rawURL string) string {
+	return maskURL(rawURL, true, "REDACTED")
+}
+
+// MaskURLForDisplay masks URL userinfo credentials and sensitive query parameter values for terminal display.
+func MaskURLForDisplay(rawURL string) string {
+	return maskURL(rawURL, false, "***")
+}
+
+func maskURL(rawURL string, stripUserinfo bool, replacement string) string {
 	if strings.TrimSpace(rawURL) == "" {
 		return rawURL
 	}
 	p := splitURLParts(rawURL)
 	changed := false
 	if p.userinfo != "" {
-		p.userinfo = ""
-		changed = true
+		if stripUserinfo {
+			p.userinfo = ""
+			changed = true
+		} else if !IsPlaceholderOnly(p.userinfo) {
+			parts := strings.SplitN(p.userinfo, ":", 2)
+			if len(parts) == 2 {
+				u := parts[0]
+				pw := parts[1]
+				if strings.TrimSpace(u) != "" && !IsPlaceholderOnly(u) {
+					u = replacement
+				}
+				if strings.TrimSpace(pw) != "" && !IsPlaceholderOnly(pw) {
+					pw = replacement
+				}
+				masked := u + ":" + pw
+				if masked != p.userinfo {
+					p.userinfo = masked
+					changed = true
+				}
+			} else if !IsPlaceholderOnly(p.userinfo) {
+				p.userinfo = replacement
+				changed = true
+			}
+		}
 	}
 	if p.rawQuery != "" {
 		pairs := strings.Split(p.rawQuery, "&")
@@ -158,7 +216,7 @@ func SanitizeURL(rawURL string) string {
 				val = dec
 			}
 			if !IsPlaceholderOnly(val) {
-				pairs[i] = kv[0] + "=REDACTED"
+				pairs[i] = kv[0] + "=" + replacement
 				changed = true
 			}
 		}
@@ -170,6 +228,175 @@ func SanitizeURL(rawURL string) string {
 		return rawURL
 	}
 	return p.rebuild()
+}
+
+// MaskHeaderValue masks credential values in sensitive HTTP headers while preserving
+// auth scheme prefixes, cookie names/attributes, and {{VAR}} placeholders.
+func MaskHeaderValue(name, value string) string {
+	if strings.TrimSpace(value) == "" || !IsSensitiveHeader(name) || IsPlaceholderOnly(value) {
+		return value
+	}
+	lower := strings.ToLower(strings.TrimSpace(name))
+	switch lower {
+	case "authorization", "proxy-authorization":
+		fields := strings.Fields(value)
+		if len(fields) >= 2 {
+			rest := strings.Join(fields[1:], " ")
+			if IsPlaceholderOnly(rest) {
+				return value
+			}
+			return fields[0] + " ***"
+		}
+		return "***"
+	case "cookie", "cookie2":
+		return maskCookiePairs(value, false)
+	case "set-cookie":
+		return maskCookiePairs(value, true)
+	default:
+		return "***"
+	}
+}
+
+func maskCookiePairs(value string, setCookie bool) string {
+	parts := strings.Split(value, ";")
+	for i, part := range parts {
+		if setCookie && i > 0 {
+			// Subsequent segments on Set-Cookie are attributes (Path, HttpOnly, SameSite, etc.)
+			break
+		}
+		trimmed := strings.TrimSpace(part)
+		if trimmed == "" {
+			continue
+		}
+		leadSpace := part[:len(part)-len(strings.TrimLeft(part, " \t"))]
+		kv := strings.SplitN(trimmed, "=", 2)
+		if len(kv) != 2 {
+			if !IsPlaceholderOnly(trimmed) {
+				parts[i] = leadSpace + "***"
+			}
+			continue
+		}
+		val := strings.TrimSpace(kv[1])
+		if val != "" && !IsPlaceholderOnly(val) {
+			parts[i] = leadSpace + strings.TrimSpace(kv[0]) + "=***"
+		}
+	}
+	return strings.Join(parts, ";")
+}
+
+// MaskBodyForDisplay masks sensitive values in JSON or form-urlencoded request bodies for terminal display.
+func MaskBodyForDisplay(body string, headers map[string]string) string {
+	trimmed := strings.TrimSpace(body)
+	if trimmed == "" {
+		return body
+	}
+	if strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
+		return MaskJSONBody(body)
+	}
+	isForm := false
+	for k, v := range headers {
+		if strings.EqualFold(k, "content-type") && strings.Contains(strings.ToLower(v), "application/x-www-form-urlencoded") {
+			isForm = true
+			break
+		}
+	}
+	if isForm || (!strings.ContainsAny(trimmed, "\r\n ") && strings.Contains(trimmed, "=")) {
+		return maskFormBody(body)
+	}
+	return body
+}
+
+func maskFormBody(body string) string {
+	pairs := strings.Split(body, "&")
+	changed := false
+	for i, pair := range pairs {
+		kv := strings.SplitN(pair, "=", 2)
+		if len(kv) != 2 || kv[1] == "" {
+			continue
+		}
+		key := kv[0]
+		if dec, err := url.QueryUnescape(key); err == nil {
+			key = dec
+		}
+		if !IsSensitiveParam(key) {
+			continue
+		}
+		val := kv[1]
+		if dec, err := url.QueryUnescape(val); err == nil {
+			val = dec
+		}
+		if !IsPlaceholderOnly(val) {
+			pairs[i] = kv[0] + "=***"
+			changed = true
+		}
+	}
+	if !changed {
+		return body
+	}
+	return strings.Join(pairs, "&")
+}
+
+// SanitizeError redacts credentials inside *url.Error values before displaying or returning errors.
+func SanitizeError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) && urlErr.URL != "" {
+		maskedURL := MaskURLForDisplay(urlErr.URL)
+		if maskedURL != urlErr.URL {
+			cp := *urlErr
+			cp.URL = maskedURL
+			return &cp
+		}
+	}
+	return err
+}
+
+// MaskJSONBody masks string values of sensitive JSON keys for terminal display while preserving placeholders.
+func MaskJSONBody(body string) string {
+	trimmed := strings.TrimSpace(body)
+	if trimmed == "" || (!strings.HasPrefix(trimmed, "{") && !strings.HasPrefix(trimmed, "[")) {
+		return body
+	}
+	var root interface{}
+	if err := json.Unmarshal([]byte(trimmed), &root); err != nil {
+		return body
+	}
+	if !redactJSONNode(root) {
+		return body
+	}
+	data, err := json.MarshalIndent(root, "", "  ")
+	if err != nil {
+		return body
+	}
+	return string(data)
+}
+
+func redactJSONNode(node interface{}) bool {
+	changed := false
+	switch v := node.(type) {
+	case map[string]interface{}:
+		for k, val := range v {
+			if IsSensitiveJSONKey(k) {
+				if s, ok := val.(string); ok && strings.TrimSpace(s) != "" && !IsPlaceholderOnly(s) {
+					v[k] = "***"
+					changed = true
+					continue
+				}
+			}
+			if redactJSONNode(val) {
+				changed = true
+			}
+		}
+	case []interface{}:
+		for _, item := range v {
+			if redactJSONNode(item) {
+				changed = true
+			}
+		}
+	}
+	return changed
 }
 
 // ValidateNoLiteralURLSecrets ensures a URL does not embed literal userinfo or sensitive query parameters.

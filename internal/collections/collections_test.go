@@ -250,3 +250,38 @@ func TestSaveAndExport_AllowsPlaceholdersAndNonSecretFields(t *testing.T) {
 		t.Error("expected ImportCollections to reject literal bearer token")
 	}
 }
+
+func TestUpdateRequest_PartialFlagUpdatePreservesExistingFields(t *testing.T) {
+	setupLocalCollectionDir(t)
+
+	initial, err := ParseTestConfig([]string{"-m", "POST", "-u", "{{BASE}}/login", "-b", "{{TOK1}}", "-d", `{"user":"demo"}`, "-r", "2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveRequest("auth/login", initial); err != nil {
+		t.Fatal(err)
+	}
+
+	patch, err := ParseTestConfig([]string{"-b", "{{TOK2}}"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := UpdateRequest("auth/login", patch); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := GetRequest("auth/login")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Method != "POST" || got.URL != "{{BASE}}/login" || got.Body != `{"user":"demo"}` || got.Retry != 2 {
+		t.Errorf("partial UpdateRequest wiped existing fields: %+v", got)
+	}
+	if got.BearerToken != "{{TOK2}}" {
+		t.Errorf("expected BearerToken updated to {{TOK2}}, got %q", got.BearerToken)
+	}
+}
+
+func ParseTestConfig(args []string) (*config.Config, error) {
+	return config.ParseFlags(args)
+}

@@ -32,6 +32,79 @@ func TestParseHeaders_MissingValue(t *testing.T) {
 	}
 }
 
+func TestParseHeaders_PreservesCommasInValues(t *testing.T) {
+	cases := []struct {
+		input string
+		key   string
+		want  string
+	}{
+		{
+			input: "Accept: text/html,application/xhtml+xml,application/xml;q=0.9",
+			key:   "Accept",
+			want:  "text/html,application/xhtml+xml,application/xml;q=0.9",
+		},
+		{
+			input: "If-Modified-Since: Wed, 21 Oct 2015 07:28:00 GMT",
+			key:   "If-Modified-Since",
+			want:  "Wed, 21 Oct 2015 07:28:00 GMT",
+		},
+		{
+			input: "X-Callback: https://a.example.com,https://b.example.com",
+			key:   "X-Callback",
+			want:  "https://a.example.com,https://b.example.com",
+		},
+		{
+			input: `X-Meta: {"a":1,"b":2}`,
+			key:   "X-Meta",
+			want:  `{"a":1,"b":2}`,
+		},
+	}
+
+	for _, tc := range cases {
+		h := ParseHeaders(tc.input)
+		if h[tc.key] != tc.want {
+			t.Errorf("ParseHeaders(%q)[%q] = %q, want %q", tc.input, tc.key, h[tc.key], tc.want)
+		}
+	}
+}
+
+func TestParseFlags_RepeatableHeaders(t *testing.T) {
+	cfg, err := ParseFlags([]string{
+		"-H", "Accept: text/html,application/json",
+		"--header", "X-One: 1",
+		"-H", "X-Two: 2",
+		"-u", "https://example.com",
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cfg.Headers["Accept"] != "text/html,application/json" {
+		t.Errorf("Accept = %q", cfg.Headers["Accept"])
+	}
+	if cfg.Headers["X-One"] != "1" || cfg.Headers["X-Two"] != "2" {
+		t.Errorf("unexpected repeatable headers: %v", cfg.Headers)
+	}
+}
+
+func TestParseFlags_InvalidHeaderReturnsError(t *testing.T) {
+	if _, err := ParseFlags([]string{"-H", "MalformedNoColon", "-u", "https://example.com"}); err == nil {
+		t.Error("expected error for malformed header without colon")
+	}
+}
+
+func TestApplyOverrides_CaseInsensitiveHeaderOverride(t *testing.T) {
+	base := &Config{
+		Headers: map[string]string{"Content-Type": "application/json"},
+	}
+	run := &Config{
+		Headers: map[string]string{"content-type": "text/plain"},
+	}
+	base.ApplyOverrides(run)
+	if len(base.Headers) != 1 || base.Headers["content-type"] != "text/plain" {
+		t.Errorf("expected case-insensitive header replacement, got %v", base.Headers)
+	}
+}
+
 // --- InterpolateAll ---
 
 func TestInterpolateAll_HappyPath(t *testing.T) {

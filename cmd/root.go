@@ -141,6 +141,17 @@ func Execute(args []string) {
 
 	arg := args[0]
 
+	if arg == "--version" || arg == "-V" {
+		VersionCmd.Run(args[1:])
+		return
+	}
+
+	// Support positional URL directly: httli https://api.example.com -v
+	if strings.HasPrefix(arg, "http://") || strings.HasPrefix(arg, "https://") {
+		RequestSendCmd.Run(args)
+		return
+	}
+
 	// If it starts with a flag (dash), treat as a direct request
 	if strings.HasPrefix(arg, "-") {
 		RequestSendCmd.Run(args)

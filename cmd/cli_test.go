@@ -406,3 +406,134 @@ func TestCLI_Collections_RejectLiteralsAndPreservePlaceholders(t *testing.T) {
 		t.Errorf("expected resolved Authorization header at runtime, got %q", gotAuth)
 	}
 }
+
+func TestCLI_RepeatableHeaders_SecretMasking_And_EnvList(t *testing.T) {
+	workDir, tmpRoot := setupCLIWorkspace(t)
+
+	var gotAccept, gotAPIKey, gotCookie string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAccept = r.Header.Get("Accept")
+		gotAPIKey = r.Header.Get("X-API-Key")
+		gotCookie = r.Header.Get("Cookie")
+		w.Header().Set("Set-Cookie", "resp_sid=super-secret-resp-cookie; Path=/; HttpOnly")
+		w.WriteHeader(200)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+
+	res := runCLI(t, workDir, tmpRoot,
+		map[string]string{"API_KEY_Q": "super-secret-query"},
+		"-u", srv.URL+"/items?api_key={{API_KEY_Q}}&page=1",
+		"-H", "Accept: application/json,text/plain",
+		"-H", "X-API-Key: super-secret-header",
+		"-H", "Cookie: sid=super-secret-cookie; theme=dark",
+		"-v",
+		"--no-history",
+	)
+	if res.ExitCode != 0 {
+		t.Fatalf("request failed (exit %d): %s\n%s", res.ExitCode, res.Stdout, res.Stderr)
+	}
+
+	// Verify wire headers arrived intact (including comma inside Accept)
+	if gotAccept != "application/json,text/plain" {
+		t.Errorf("wire Accept = %q, want %q", gotAccept, "application/json,text/plain")
+	}
+	if gotAPIKey != "super-secret-header" {
+		t.Errorf("wire X-API-Key = %q", gotAPIKey)
+	}
+	if gotCookie != "sid=super-secret-cookie; theme=dark" {
+		t.Errorf("wire Cookie = %q", gotCookie)
+	}
+
+	// Verify stdout masked every secret even with -v
+	for _, secret := range []string{
+		"super-secret-query",
+		"super-secret-header",
+		"super-secret-cookie",
+		"super-secret-resp-cookie",
+	} {
+		if strings.Contains(res.Stdout, secret) {
+			t.Fatalf("CLI stdout leaked %q:\n%s", secret, res.Stdout)
+		}
+	}
+	for _, expected := range []string{
+		"api_key=***&page=1",
+		"X-API-Key: ***",
+		"Cookie: sid=***; theme=***",
+		"Set-Cookie: resp_sid=***; Path=/; HttpOnly",
+		"TTFB:",
+	} {
+		if !strings.Contains(res.Stdout, expected) {
+			t.Errorf("expected %q in CLI stdout:\n%s", expected, res.Stdout)
+		}
+	}
+
+	// Verify httli env list masks sensitive env vars while keeping non-secret vars visible
+	envFile := "BASE_URL=https://api.example.com\nAPI_TOKEN=super-secret-env-token\n"
+	if err := os.WriteFile(filepath.Join(workDir, ".env"), []byte(envFile), 0600); err != nil {
+		t.Fatal(err)
+	}
+	envRes := runCLI(t, workDir, tmpRoot, nil, "env", "list")
+	if envRes.ExitCode != 0 {
+		t.Fatalf("env list failed: %s", envRes.Stderr)
+	}
+	if strings.Contains(envRes.Stdout, "super-secret-env-token") {
+		t.Fatalf("env list leaked API_TOKEN value:\n%s", envRes.Stdout)
+	}
+	if !strings.Contains(envRes.Stdout, "API_TOKEN = ***") || !strings.Contains(envRes.Stdout, "BASE_URL = https://api.example.com") {
+		t.Errorf("unexpected env list output:\n%s", envRes.Stdout)
+	}
+}
+
+func TestCLI_RealUseErgonomics_UpdatePreserves_FlagOrdering_And_ErrorSanitization(t *testing.T) {
+	workDir, tmpRoot := setupCLIWorkspace(t)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(200)
+		_, _ = w.Write([]byte(`{"method":"` + r.Method + `","auth":"` + r.Header.Get("Authorization") + `"}`))
+	}))
+	defer srv.Close()
+
+	// --version works
+	ver := runCLI(t, workDir, tmpRoot, nil, "--version")
+	if ver.ExitCode != 0 || !strings.Contains(ver.Stdout, "httli v") {
+		t.Fatalf("--version failed: exit=%d out=%q err=%q", ver.ExitCode, ver.Stdout, ver.Stderr)
+	}
+
+	// Positional URL works
+	pos := runCLI(t, workDir, tmpRoot, nil, srv.URL+"/pos", "--no-history")
+	if pos.ExitCode != 0 || !strings.Contains(pos.Stdout, `"method": "GET"`) {
+		t.Fatalf("positional URL failed: exit=%d out=%q err=%q", pos.ExitCode, pos.Stdout, pos.Stderr)
+	}
+
+	// collection save + partial update + collection run with flag BEFORE name
+	_ = os.WriteFile(filepath.Join(workDir, ".env"), []byte("BASE_URL="+srv.URL+"\nTOK1=one\nTOK2=two\n"), 0600)
+	if r := runCLI(t, workDir, tmpRoot, nil, "collection", "save", "auth/login", "-m", "POST", "-u", "{{BASE_URL}}/login", "-b", "{{TOK1}}"); r.ExitCode != 0 {
+		t.Fatalf("save failed: %s", r.Stderr)
+	}
+	if r := runCLI(t, workDir, tmpRoot, nil, "collection", "update", "-b", "{{TOK2}}", "auth/login"); r.ExitCode != 0 {
+		t.Fatalf("update failed: %s", r.Stderr)
+	}
+	runRes := runCLI(t, workDir, tmpRoot, nil, "collection", "run", "-v", "--no-history", "auth/login")
+	if runRes.ExitCode != 0 {
+		t.Fatalf("collection run with flag before name failed: exit=%d out=%q err=%q", runRes.ExitCode, runRes.Stdout, runRes.Stderr)
+	}
+	if !strings.Contains(runRes.Stdout, `"method": "POST"`) || !strings.Contains(runRes.Stdout, `"auth": "Bearer two"`) {
+		t.Fatalf("expected preserved POST method and updated TOK2 auth, got:\n%s", runRes.Stdout)
+	}
+
+	// Network error must mask URL credentials on stderr
+	closedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	closedAddr := strings.TrimPrefix(closedSrv.URL, "http://")
+	closedSrv.Close()
+
+	errRes := runCLI(t, workDir, tmpRoot, nil, "-u", "http://myuser:mypass@"+closedAddr+"/fail?api_key=mysecret", "--no-history")
+	if errRes.ExitCode == 0 {
+		t.Fatal("expected nonzero exit on network error")
+	}
+	for _, secret := range []string{"myuser", "mypass", "mysecret"} {
+		if strings.Contains(errRes.Stderr, secret) || strings.Contains(errRes.Stdout, secret) {
+			t.Fatalf("error output leaked %q:\nstderr:\n%s\nstdout:\n%s", secret, errRes.Stderr, errRes.Stdout)
+		}
+	}
+}

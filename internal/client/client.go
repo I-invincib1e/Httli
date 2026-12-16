@@ -1,13 +1,17 @@
 package client
 
 import (
+	"bytes"
+	"compress/gzip"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptrace"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/I-invincib1e/httli/internal/config"
@@ -20,6 +24,7 @@ type Response struct {
 	Headers    http.Header
 	Body       []byte
 	Duration   time.Duration
+	TTFB       time.Duration
 }
 
 // buildHeaders clones cfg.Headers and adds authentication headers without mutating cfg.Headers.
@@ -45,6 +50,15 @@ func buildHeaders(cfg *config.Config) (map[string]string, error) {
 // maxBackoffDelay caps exponential backoff at 30 seconds
 const maxBackoffDelay = 30 * time.Second
 
+// normalizeRuntimeURL adds http:// if the user passed host:port/path without a URL scheme.
+func normalizeRuntimeURL(rawURL string) string {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" || strings.Contains(trimmed, "://") || strings.HasPrefix(trimmed, "{{") {
+		return rawURL
+	}
+	return "http://" + trimmed
+}
+
 // ExecuteRequest executes an HTTP request based on the provided config.
 // On 5xx responses, the body is always read. After exhausting retries on 5xx,
 // the last response is returned (not an error), so callers can inspect the body.
@@ -53,6 +67,8 @@ func ExecuteRequest(cfg *config.Config) (*Response, error) {
 	if err != nil {
 		return nil, err
 	}
+
+	targetURL := normalizeRuntimeURL(cfg.URL)
 
 	httpClient := &http.Client{Timeout: cfg.Timeout}
 	if !cfg.FollowRedirects {
@@ -92,9 +108,9 @@ func ExecuteRequest(cfg *config.Config) (*Response, error) {
 			bodyReader = strings.NewReader(cfg.Body)
 		}
 
-		req, err := http.NewRequest(cfg.Method, cfg.URL, bodyReader)
+		req, err := http.NewRequest(cfg.Method, targetURL, bodyReader)
 		if err != nil {
-			return nil, fmt.Errorf("error creating request: %w", err)
+			return nil, fmt.Errorf("error creating request: %w", config.SanitizeError(err))
 		}
 
 		for k, v := range reqHeaders {
@@ -105,29 +121,58 @@ func ExecuteRequest(cfg *config.Config) (*Response, error) {
 			req.Header.Set("Content-Type", "application/json")
 		}
 
-		start := time.Now()
+		var ttfbNs atomic.Int64
+		ttfbNs.Store(-1)
+		var start time.Time
+
+		trace := &httptrace.ClientTrace{
+			GotFirstResponseByte: func() {
+				ttfbNs.CompareAndSwap(-1, time.Since(start).Nanoseconds())
+			},
+		}
+		req = req.WithContext(httptrace.WithClientTrace(req.Context(), trace))
+
+		start = time.Now()
 		resp, err := httpClient.Do(req)
-		duration := time.Since(start)
+		headersAt := time.Since(start)
 
 		if err != nil {
-			// Network error — retry if we have attempts left
-			lastErr = err
+			// Network error — sanitize URL credentials before logging or returning
+			lastErr = config.SanitizeError(err)
 			if i < retries {
 				delay := calcDelay(baseDelay, i, cfg.RetryBackoff)
 				if cfg.Verbose {
-					fmt.Fprintf(os.Stderr, "  ↻ Retry %d/%d in %s (network error: %v)\n", i+1, retries, delay, err)
+					fmt.Fprintf(os.Stderr, "  ↻ Retry %d/%d in %s (network error: %v)\n", i+1, retries, delay, lastErr)
 				}
 				time.Sleep(delay)
 			}
 			continue
 		}
 
-		// Always read the body (even on 5xx) — this was the critical fix
+		// Always read the full body (even on 5xx) before measuring total duration
 		bodyBytes, errRead := io.ReadAll(resp.Body)
 		resp.Body.Close() // immediate close, not deferred in loop
+		duration := time.Since(start)
 
 		if errRead != nil {
-			return nil, fmt.Errorf("error reading response body: %w", errRead)
+			return nil, fmt.Errorf("error reading response body: %w", config.SanitizeError(errRead))
+		}
+
+		if len(bodyBytes) > 0 && !resp.Uncompressed && strings.EqualFold(strings.TrimSpace(resp.Header.Get("Content-Encoding")), "gzip") {
+			if gzReader, gzErr := gzip.NewReader(bytes.NewReader(bodyBytes)); gzErr == nil {
+				if decoded, readErr := io.ReadAll(gzReader); readErr == nil {
+					bodyBytes = decoded
+				}
+				_ = gzReader.Close()
+			}
+		}
+
+		ttfb := headersAt
+		if ns := ttfbNs.Load(); ns >= 0 {
+			ttfb = time.Duration(ns)
+		}
+		if ttfb > duration {
+			ttfb = duration
 		}
 
 		thisResp := &Response{
@@ -136,6 +181,7 @@ func ExecuteRequest(cfg *config.Config) (*Response, error) {
 			Headers:    resp.Header,
 			Body:       bodyBytes,
 			Duration:   duration,
+			TTFB:       ttfb,
 		}
 
 		// Non-5xx: return immediately (success or 4xx)

@@ -70,17 +70,18 @@ var RerunCmd = &Command{
 	Short: "Re-execute a request from history",
 	Long:  "Re-execute a previous request by its history index number.",
 	Run: func(args []string) {
-		if len(args) < 1 {
+		idxArg, flagArgs := config.SplitPositionalAndFlags(args)
+		if idxArg == "" {
 			fmt.Fprintf(os.Stderr, "Usage: httli rerun <index> [flags]\n")
 			os.Exit(1)
 		}
-		idx, err := strconv.Atoi(args[0])
+		idx, err := strconv.Atoi(idxArg)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error: invalid index %q\n", args[0])
+			fmt.Fprintf(os.Stderr, "Error: invalid index %q\n", idxArg)
 			os.Exit(1)
 		}
 
-		runCfg, err := config.ParseFlags(args[1:])
+		runCfg, err := config.ParseFlags(flagArgs)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 			os.Exit(1)

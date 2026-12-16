@@ -159,7 +159,7 @@ echo '{"key":"val"}' | httli -m POST -u https://api.example.com/data -d @-
 | `-u` | `--url` | — | URL to request *(required)* |
 | `-d` | `--data` | — | Request body — JSON string, `@-` for stdin, `@file.json` for file |
 | `-f` | `--file` | — | Read body from file (alternative to `@file`) |
-| `-H` | `--header` | — | Headers as `Key:Value,Key2:Value2` |
+| `-H` | `--header` | — | Headers as `Key:Value` *(repeatable: `-H 'A:1' -H 'B:2'`; commas in values preserved)* |
 | `-b` | `--bearer` | — | Bearer token (sets `Authorization: Bearer <token>`) |
 | `-a` | `--auth` | — | Basic auth as `user:pass` (sets `Authorization: Basic ...`) |
 | `-t` | `--timeout` | `30s` | Request timeout (Go duration: `5s`, `1m30s`) |
@@ -172,12 +172,12 @@ echo '{"key":"val"}' | httli -m POST -u https://api.example.com/data -d @-
 |-------|------|-------------|
 | `-o` | `--output` | Save response body to file *(always runs, even with `--raw`)* |
 | `-x` | `--extract` | Extract a field from JSON response using dot notation (`.data.token`, `.items[0].id`) |
-| | `--format json` | Output structured JSON (for piping to `jq`) |
+| | `--format json` | Output structured JSON (`duration_ms`, `ttfb_ms`, `headers`, `body`) for piping to `jq` |
 | | `--raw` | Print raw body only — no colors, headers, or formatting |
 | `-s` | `--status-only` | Print only the numeric status code |
 | `-q` | `--quiet` | Print only the response body |
 | `-S` | `--silent` | Suppress all output — exit code only |
-| `-v` | `--verbose` | Show request/response headers |
+| `-v` | `--verbose` | Show request/response headers, TTFB, and body *(credentials stay masked)* |
 
 ### Control flags
 
@@ -364,7 +364,7 @@ Chaining Variables:
   HTTLI_LAST_STATUS = 200
 
 All Environment Variables:
-  API_TOKEN = demo-token-example
+  API_TOKEN = ***
   BASE_URL = https://api.example.com
 ```
 
@@ -593,9 +593,9 @@ Httli uses **project-local storage** when a `.httli/` directory is detected in t
 ### Flag system internals
 
 - `ParseFlags()` uses `flag.ContinueOnError` — unknown flags return errors instead of calling `os.Exit`
-- All flags have both short (`-m`) and long (`--method`) forms registered in the same `FlagSet`
+- All flags have both short (`-m`) and long (`--method`) forms registered in the same `FlagSet` (`-H`/`--header` is repeatable and preserves commas inside header values such as `Accept` or HTTP dates)
 - `InterpolateAll()` is **not** called in `ParseFlags()` — callers invoke it explicitly, preventing double-substitution when `collection run` or `rerun` call it after loading the saved config
-- `ApplyOverrides(runCfg)` merges runtime CLI flags onto a loaded collection config — timeout is only overridden if the user explicitly set a non-default value
+- `ApplyOverrides(runCfg)` merges runtime CLI flags onto a loaded collection config — timeout is only overridden if the user explicitly set a non-default value, and header overrides replace case-insensitively
 
 ### The `{{VAR}}` interpolation system
 

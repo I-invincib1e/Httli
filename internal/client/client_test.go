@@ -212,3 +212,29 @@ func TestExecuteRequest_DoesNotMutateConfigHeaders(t *testing.T) {
 		t.Error("ExecuteRequest must not mutate cfg.Headers with resolved Authorization header")
 	}
 }
+
+func TestExecuteRequest_DurationIncludesBodyRead_And_TTFB(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(200)
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		time.Sleep(80 * time.Millisecond)
+		_, _ = w.Write([]byte("delayed body"))
+	}))
+	defer srv.Close()
+
+	resp, err := ExecuteRequest(makeConfig(srv.URL))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if string(resp.Body) != "delayed body" {
+		t.Errorf("unexpected body: %q", resp.Body)
+	}
+	if resp.Duration < 70*time.Millisecond {
+		t.Errorf("expected Duration >= 70ms (including body read), got %v", resp.Duration)
+	}
+	if resp.TTFB >= resp.Duration {
+		t.Errorf("expected TTFB (%v) < Duration (%v)", resp.TTFB, resp.Duration)
+	}
+}

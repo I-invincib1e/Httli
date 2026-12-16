@@ -1,7 +1,18 @@
 package output
 
 import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"net/http"
+	"os"
+	"strings"
 	"testing"
+	"time"
+
+	"github.com/I-invincib1e/httli/internal/client"
+	"github.com/I-invincib1e/httli/internal/config"
+	"github.com/I-invincib1e/httli/internal/styles"
 )
 
 // --- walkPath ---
@@ -185,5 +196,146 @@ func TestFormatSize_Kilobytes(t *testing.T) {
 func TestFormatSize_Megabytes(t *testing.T) {
 	if s := formatSize(2 * 1024 * 1024); s != "2.0 MB" {
 		t.Errorf("expected '2.0 MB', got %q", s)
+	}
+}
+
+func captureStdout(t *testing.T, fn func()) string {
+	t.Helper()
+	orig := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stdout = w
+	defer func() {
+		os.Stdout = orig
+	}()
+
+	fn()
+	_ = w.Close()
+
+	var buf bytes.Buffer
+	_, _ = io.Copy(&buf, r)
+	_ = r.Close()
+	return buf.String()
+}
+
+func TestDisplayRequest_MasksAllSecretsEvenVerbose(t *testing.T) {
+	cfg := &config.Config{
+		Method:      "POST",
+		URL:         "https://user:urlpass@api.example.com/v1?api_key=query_secret&page=2",
+		BearerToken: "bearer_secret",
+		Headers: map[string]string{
+			"X-API-Key": "header_api_secret",
+			"Cookie":    "sid=cookie_secret; prefs=dark",
+			"Accept":    "application/json",
+		},
+		Body:    `{"user":"demo","password":"body_password_secret"}`,
+		Verbose: true,
+	}
+
+	out := captureStdout(t, func() {
+		DisplayRequest(cfg, styles.New())
+	})
+
+	for _, leaked := range []string{
+		"urlpass", "query_secret", "bearer_secret",
+		"header_api_secret", "cookie_secret", "body_password_secret",
+	} {
+		if strings.Contains(out, leaked) {
+			t.Errorf("DisplayRequest leaked %q in output:\n%s", leaked, out)
+		}
+	}
+	for _, expected := range []string{
+		"https://***:***@api.example.com/v1?api_key=***&page=2",
+		"Authorization: Bearer ***",
+		"X-API-Key: ***",
+		"Cookie: sid=***; prefs=***",
+		"Accept: application/json",
+		`"password": "***"`,
+	} {
+		if !strings.Contains(out, expected) {
+			t.Errorf("expected %q in output:\n%s", expected, out)
+		}
+	}
+}
+
+func TestDisplayResponse_VerboseMasksSetCookieAndShowsTTFB(t *testing.T) {
+	cfg := &config.Config{Verbose: true}
+	resp := &client.Response{
+		StatusCode: 200,
+		Status:     "200 OK",
+		Duration:   120 * time.Millisecond,
+		TTFB:       25 * time.Millisecond,
+		Headers: http.Header{
+			"Set-Cookie":   {"session=resp_cookie_secret; Path=/; HttpOnly"},
+			"Content-Type": {"application/json"},
+		},
+		Body: []byte(`{"ok":true}`),
+	}
+
+	out := captureStdout(t, func() {
+		if err := DisplayResponse(cfg, resp, styles.New()); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	if strings.Contains(out, "resp_cookie_secret") {
+		t.Fatalf("DisplayResponse leaked Set-Cookie secret:\n%s", out)
+	}
+	if !strings.Contains(out, "Set-Cookie: session=***; Path=/; HttpOnly") {
+		t.Errorf("expected masked Set-Cookie in output:\n%s", out)
+	}
+	if !strings.Contains(out, "Time: 120ms") || !strings.Contains(out, "TTFB: 25ms") {
+		t.Errorf("expected both Time and TTFB in verbose output:\n%s", out)
+	}
+}
+
+func TestDisplayResponse_JSONIncludesTTFBMs(t *testing.T) {
+	cfg := &config.Config{Format: "json"}
+	resp := &client.Response{
+		StatusCode: 200,
+		Status:     "200 OK",
+		Duration:   95 * time.Millisecond,
+		TTFB:       18 * time.Millisecond,
+		Headers:    http.Header{},
+		Body:       []byte(`{"ok":true}`),
+	}
+
+	out := captureStdout(t, func() {
+		if err := DisplayResponse(cfg, resp, styles.New()); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	var parsed JSONResponse
+	if err := json.Unmarshal([]byte(out), &parsed); err != nil {
+		t.Fatalf("invalid JSON output: %v\n%s", err, out)
+	}
+	if parsed.DurationMs != 95 || parsed.TTFBMs != 18 {
+		t.Errorf("got DurationMs=%d TTFBMs=%d, want 95 and 18", parsed.DurationMs, parsed.TTFBMs)
+	}
+}
+
+func TestDisplayResponse_BinaryOmittedInPrettyMode(t *testing.T) {
+	cfg := &config.Config{}
+	resp := &client.Response{
+		StatusCode: 200,
+		Status:     "200 OK",
+		Duration:   5 * time.Millisecond,
+		Headers:    http.Header{"Content-Type": {"application/octet-stream"}},
+		Body:       []byte{0x00, 0x01, 0x89, 0x50, 0x4e, 0x47},
+	}
+
+	out := captureStdout(t, func() {
+		if err := DisplayResponse(cfg, resp, styles.New()); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if !strings.Contains(out, "[binary response omitted") {
+		t.Errorf("expected binary omitted notice, got:\n%s", out)
+	}
+	if strings.ContainsRune(out, '\x00') {
+		t.Error("expected no raw NUL bytes in pretty output")
 	}
 }

@@ -1,11 +1,15 @@
 package output
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/I-invincib1e/httli/internal/client"
 	"github.com/I-invincib1e/httli/internal/config"
@@ -19,22 +23,12 @@ type JSONResponse struct {
 	Status     int                 `json:"status"`
 	StatusText string              `json:"status_text"`
 	DurationMs int64               `json:"duration_ms"`
+	TTFBMs     int64               `json:"ttfb_ms"`
 	Headers    map[string][]string `json:"headers"`
 	Body       interface{}         `json:"body"`
 }
 
-// maskHeaderValue masks sensitive auth headers unless in verbose mode
-func maskHeaderValue(k, v string, verbose bool) string {
-	if verbose || (k != "Authorization" && strings.ToLower(k) != "authorization") {
-		return v
-	}
-	if strings.HasPrefix(v, "Bearer ") || strings.HasPrefix(v, "Basic ") {
-		return strings.SplitN(v, " ", 2)[0] + " ***"
-	}
-	return v
-}
-
-// DisplayRequest displays the request information
+// DisplayRequest displays the request information with sensitive values masked.
 func DisplayRequest(cfg *config.Config, st *styles.Styles) {
 	if cfg.Silent {
 		return
@@ -47,20 +41,41 @@ func DisplayRequest(cfg *config.Config, st *styles.Styles) {
 	fmt.Println()
 	fmt.Println(st.Header.Render("REQUEST"))
 	fmt.Println()
-	fmt.Printf("%s %s\n", st.Method.Render(cfg.Method), st.URL.Render(cfg.URL))
+	fmt.Printf("%s %s\n", st.Method.Render(cfg.Method), st.URL.Render(config.MaskURLForDisplay(cfg.URL)))
 	fmt.Println()
 
-	if len(cfg.Headers) > 0 {
+	displayHeaders := make(map[string]string, len(cfg.Headers)+1)
+	hasAuthHeader := false
+	for k, v := range cfg.Headers {
+		displayHeaders[k] = v
+		if strings.EqualFold(k, "authorization") {
+			hasAuthHeader = true
+		}
+	}
+	if !hasAuthHeader {
+		if cfg.BearerToken != "" {
+			displayHeaders["Authorization"] = "Bearer " + cfg.BearerToken
+		} else if cfg.BasicAuth != "" {
+			displayHeaders["Authorization"] = "Basic " + cfg.BasicAuth
+		}
+	}
+
+	if len(displayHeaders) > 0 {
+		keys := make([]string, 0, len(displayHeaders))
+		for k := range displayHeaders {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
 		fmt.Println(st.Key.Render("Headers:"))
-		for k, v := range cfg.Headers {
-			fmt.Printf("  %s: %s\n", st.Key.Render(k), st.Value.Render(maskHeaderValue(k, v, cfg.Verbose)))
+		for _, k := range keys {
+			fmt.Printf("  %s: %s\n", st.Key.Render(k), st.Value.Render(config.MaskHeaderValue(k, displayHeaders[k])))
 		}
 		fmt.Println()
 	}
 
 	if cfg.Body != "" && cfg.Verbose {
 		fmt.Println(st.Key.Render("Body:"))
-		prettyBody := FormatJSON(cfg.Body)
+		prettyBody := FormatJSON(config.MaskBodyForDisplay(cfg.Body, cfg.Headers))
 		fmt.Println(st.Body.Render(prettyBody))
 		fmt.Println()
 	}
@@ -118,7 +133,11 @@ func DisplayResponse(cfg *config.Config, resp *client.Response, st *styles.Style
 	// --quiet: just body
 	if cfg.Quiet {
 		if len(resp.Body) > 0 {
-			fmt.Println(FormatJSON(string(resp.Body)))
+			if isBinaryResponse(resp.Headers, resp.Body) {
+				fmt.Fprintf(os.Stderr, "[binary response omitted (%s) — use -o <file> to save or --raw to write bytes]\n", formatSize(len(resp.Body)))
+			} else {
+				fmt.Println(FormatJSON(string(resp.Body)))
+			}
 		}
 		return nil
 	}
@@ -129,24 +148,85 @@ func DisplayResponse(cfg *config.Config, resp *client.Response, st *styles.Style
 	// resp.Status is already "200 OK" — don't add StatusCode again
 	fmt.Printf("%s %s\n", renderStatus(resp.StatusCode, "Status:"), renderStatus(resp.StatusCode, resp.Status))
 	fmt.Printf("%s %s\n", st.Key.Render("Time:"), st.Value.Render(resp.Duration.String()))
+	if cfg.Verbose {
+		fmt.Printf("%s %s\n", st.Key.Render("TTFB:"), st.Value.Render(resp.TTFB.String()))
+	}
 	fmt.Printf("%s %s\n", st.Key.Render("Size:"), st.Value.Render(formatSize(len(resp.Body))))
 	fmt.Println()
 
 	if len(resp.Headers) > 0 && cfg.Verbose {
+		keys := make([]string, 0, len(resp.Headers))
+		for k := range resp.Headers {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
 		fmt.Println(st.Key.Render("Headers:"))
-		for k, v := range resp.Headers {
-			fmt.Printf("  %s: %s\n", st.Key.Render(k), st.Value.Render(strings.Join(v, ", ")))
+		for _, k := range keys {
+			vals := resp.Headers[k]
+			masked := make([]string, 0, len(vals))
+			for _, item := range vals {
+				masked = append(masked, config.MaskHeaderValue(k, item))
+			}
+			fmt.Printf("  %s: %s\n", st.Key.Render(k), st.Value.Render(strings.Join(masked, ", ")))
 		}
 		fmt.Println()
 	}
 
 	if len(resp.Body) > 0 {
 		fmt.Println(st.Key.Render("Body:"))
-		fmt.Println(st.Body.Render(FormatJSON(string(resp.Body))))
+		if isBinaryResponse(resp.Headers, resp.Body) {
+			ct := resp.Headers.Get("Content-Type")
+			if ct == "" {
+				ct = "application/octet-stream"
+			}
+			fmt.Printf("  [binary response omitted (%s, %s) — use -o <file> to save or --raw to write bytes]\n", formatSize(len(resp.Body)), ct)
+		} else {
+			fmt.Println(st.Body.Render(FormatJSON(string(resp.Body))))
+		}
 	}
 	fmt.Println()
 
 	return nil
+}
+
+func isBinaryResponse(headers http.Header, body []byte) bool {
+	if len(body) == 0 {
+		return false
+	}
+	ct := strings.ToLower(headers.Get("Content-Type"))
+	for _, prefix := range []string{"image/", "audio/", "video/", "font/"} {
+		if strings.HasPrefix(ct, prefix) {
+			return true
+		}
+	}
+	switch {
+	case strings.Contains(ct, "application/octet-stream"),
+		strings.Contains(ct, "application/pdf"),
+		strings.Contains(ct, "application/zip"),
+		strings.Contains(ct, "application/gzip"),
+		strings.Contains(ct, "application/x-tar"),
+		strings.Contains(ct, "application/wasm"):
+		return true
+	}
+	sample := body
+	if len(sample) > 512 {
+		sample = sample[:512]
+	}
+	if bytes.IndexByte(sample, 0) != -1 || !utf8.Valid(body) {
+		return true
+	}
+	return false
+}
+
+func marshalPrettyJSON(v interface{}) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return bytes.TrimRight(buf.Bytes(), "\r\n"), nil
 }
 
 // displayResponseJSON outputs a structured JSON representation of the response
@@ -170,23 +250,16 @@ func displayResponseJSON(cfg *config.Config, resp *client.Response) error {
 		Status:     resp.StatusCode,
 		StatusText: resp.Status,
 		DurationMs: resp.Duration.Milliseconds(),
+		TTFBMs:     resp.TTFB.Milliseconds(),
 		Headers:    headers,
 		Body:       bodyField,
 	}
 
-	data, err := json.MarshalIndent(output, "", "  ")
+	data, err := marshalPrettyJSON(output)
 	if err != nil {
 		return fmt.Errorf("error marshalling JSON output: %w", err)
 	}
 	fmt.Println(string(data))
-
-	// Also save to file if --output is set
-	if cfg.OutputFile != "" {
-		if err := os.WriteFile(cfg.OutputFile, resp.Body, 0644); err != nil {
-			return fmt.Errorf("error saving file: %w", err)
-		}
-	}
-
 	return nil
 }
 
@@ -319,7 +392,7 @@ func FormatJSON(jsonStr string) string {
 		return jsonStr // Return as-is if not valid JSON
 	}
 
-	prettyJSON, err := json.MarshalIndent(jsonObj, "", "  ")
+	prettyJSON, err := marshalPrettyJSON(jsonObj)
 	if err != nil {
 		return jsonStr
 	}

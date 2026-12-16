@@ -3,6 +3,7 @@ package cmd
 import (
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/I-invincib1e/httli/internal/client"
 	"github.com/I-invincib1e/httli/internal/config"
@@ -21,7 +22,13 @@ var RequestSendCmd = &Command{
 	Use:   "send",
 	Short: "Send a new raw request",
 	Run: func(args []string) {
-		cfg, err := config.ParseFlags(args)
+		parseArgs := args
+		if pos, flagArgs := config.SplitPositionalAndFlags(args); pos != "" &&
+			(strings.Contains(pos, "://") || strings.HasPrefix(pos, "localhost")) {
+			parseArgs = append([]string{"-u", pos}, flagArgs...)
+		}
+
+		cfg, err := config.ParseFlags(parseArgs)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error parsing arguments: %v\n", err)
 			os.Exit(1)

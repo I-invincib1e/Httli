@@ -24,12 +24,12 @@ var CollectionSaveCmd = &Command{
 	Use:   "save",
 	Short: "Save a new request (fails if exists)",
 	Run: func(args []string) {
-		if len(args) < 1 {
+		name, flagArgs := config.SplitPositionalAndFlags(args)
+		if name == "" {
 			fmt.Fprintf(os.Stderr, "Error: missing name\nUsage: httli collection save <name> [options]\n")
 			os.Exit(1)
 		}
-		name := args[0]
-		cfg, err := config.ParseFlags(args[1:])
+		cfg, err := config.ParseFlags(flagArgs)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 			os.Exit(1)
@@ -48,12 +48,12 @@ var CollectionUpdateCmd = &Command{
 	Use:   "update",
 	Short: "Update an existing request",
 	Run: func(args []string) {
-		if len(args) < 1 {
+		name, flagArgs := config.SplitPositionalAndFlags(args)
+		if name == "" {
 			fmt.Fprintf(os.Stderr, "Error: missing name\nUsage: httli collection update <name> [options]\n")
 			os.Exit(1)
 		}
-		name := args[0]
-		cfg, err := config.ParseFlags(args[1:])
+		cfg, err := config.ParseFlags(flagArgs)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 			os.Exit(1)
@@ -119,13 +119,13 @@ var CollectionRunCmd = &Command{
 	Use:   "run",
 	Short: "Execute a saved collection request",
 	Run: func(args []string) {
-		if len(args) < 1 {
+		name, flagArgs := config.SplitPositionalAndFlags(args)
+		if name == "" {
 			fmt.Fprintf(os.Stderr, "Error: missing name\nUsage: httli collection run <name> [flags]\n")
 			os.Exit(1)
 		}
-		name := args[0]
 
-		runCfg, err := config.ParseFlags(args[1:])
+		runCfg, err := config.ParseFlags(flagArgs)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 			os.Exit(1)

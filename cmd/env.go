@@ -62,7 +62,7 @@ var EnvListCmd = &Command{
 
 		// Show all env vars that look like they could be from a .env file
 		// (all-caps with underscores, not system vars)
-		fmt.Println("\nAll Environment Variables (use --verbose to see all):")
+		fmt.Println("\nAll Environment Variables:")
 		var keys []string
 		for _, pair := range os.Environ() {
 			parts := strings.SplitN(pair, "=", 2)
@@ -80,7 +80,9 @@ var EnvListCmd = &Command{
 		}
 		for _, k := range keys {
 			v := os.Getenv(k)
-			if len(v) > 60 {
+			if config.IsSensitiveEnvKey(k) && v != "" {
+				v = "***"
+			} else if len(v) > 60 {
 				v = v[:57] + "..."
 			}
 			fmt.Printf("  %s = %s\n", k, v)

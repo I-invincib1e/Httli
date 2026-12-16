@@ -39,6 +39,9 @@ type Config struct {
 	FailFast bool   // stop batch execution on first error
 	Raw      bool   // output raw body only, no chrome
 	Extract  string // dot-notation path to extract from JSON response
+
+	// SetFlags tracks which long flag names were explicitly passed on the CLI.
+	SetFlags map[string]bool `json:"-"`
 }
 
 // InterpolateAll substitutes all {{VAR}} templating in the Config using Env vars.
@@ -63,9 +66,102 @@ func (c *Config) InterpolateAll() error {
 	return nil
 }
 
+// HasFlag reports whether a flag (by long name, e.g. "bearer", "timeout") was explicitly passed on the CLI.
+func (c *Config) HasFlag(name string) bool {
+	if len(c.SetFlags) == 0 {
+		return false
+	}
+	return c.SetFlags[name]
+}
+
 // ApplyOverrides copies runtime override flags from a parsed runCfg onto a loaded config.
-// This replaces the copy-paste override block used in collection run, run-all, and rerun.
+// When runCfg.SetFlags is populated (from ParseFlags), only explicitly passed flags override c.
 func (c *Config) ApplyOverrides(runCfg *Config) {
+	if len(runCfg.SetFlags) > 0 {
+		if runCfg.HasFlag("ignore-missing-env") {
+			c.IgnoreMissingEnv = runCfg.IgnoreMissingEnv
+		}
+		if runCfg.HasFlag("retry") {
+			c.Retry = runCfg.Retry
+		}
+		if runCfg.HasFlag("retry-delay") {
+			c.RetryDelay = runCfg.RetryDelay
+		}
+		if runCfg.HasFlag("retry-backoff") {
+			c.RetryBackoff = runCfg.RetryBackoff
+		}
+		if runCfg.HasFlag("dry-run") {
+			c.DryRun = runCfg.DryRun
+		}
+		if runCfg.HasFlag("format") {
+			c.Format = runCfg.Format
+		}
+		if runCfg.HasFlag("fail") {
+			c.Fail = runCfg.Fail
+		}
+		if runCfg.HasFlag("fail-fast") {
+			c.FailFast = runCfg.FailFast
+		}
+		if runCfg.HasFlag("raw") {
+			c.Raw = runCfg.Raw
+		}
+		if runCfg.HasFlag("extract") {
+			c.Extract = runCfg.Extract
+		}
+		if runCfg.HasFlag("quiet") {
+			c.Quiet = runCfg.Quiet
+		}
+		if runCfg.HasFlag("status-only") {
+			c.StatusOnly = runCfg.StatusOnly
+		}
+		if runCfg.HasFlag("verbose") {
+			c.Verbose = runCfg.Verbose
+		}
+		if runCfg.HasFlag("silent") {
+			c.Silent = runCfg.Silent
+		}
+		if runCfg.HasFlag("no-history") {
+			c.NoHistory = runCfg.NoHistory
+		}
+		if runCfg.HasFlag("output") {
+			c.OutputFile = runCfg.OutputFile
+		}
+		if runCfg.HasFlag("bearer") {
+			c.BearerToken = runCfg.BearerToken
+		}
+		if runCfg.HasFlag("auth") {
+			c.BasicAuth = runCfg.BasicAuth
+		}
+		if runCfg.HasFlag("data") || runCfg.HasFlag("file") {
+			c.Body = runCfg.Body
+		}
+		if runCfg.HasFlag("env") {
+			c.Env = runCfg.Env
+		}
+		if runCfg.HasFlag("follow") {
+			c.FollowRedirects = runCfg.FollowRedirects
+		}
+		if runCfg.HasFlag("method") {
+			c.Method = runCfg.Method
+		}
+		if runCfg.HasFlag("url") {
+			c.URL = runCfg.URL
+		}
+		if runCfg.HasFlag("timeout") {
+			c.Timeout = runCfg.Timeout
+		}
+		if len(runCfg.Headers) > 0 {
+			if c.Headers == nil {
+				c.Headers = make(map[string]string)
+			}
+			for k, v := range runCfg.Headers {
+				setHeaderCaseInsensitive(c.Headers, k, v)
+			}
+		}
+		return
+	}
+
+	// Fallback when runCfg was constructed directly as a Go struct in tests/callers.
 	c.IgnoreMissingEnv = runCfg.IgnoreMissingEnv
 	c.Retry = runCfg.Retry
 	c.RetryDelay = runCfg.RetryDelay
@@ -105,7 +201,7 @@ func (c *Config) ApplyOverrides(runCfg *Config) {
 			c.Headers = make(map[string]string)
 		}
 		for k, v := range runCfg.Headers {
-			c.Headers[k] = v
+			setHeaderCaseInsensitive(c.Headers, k, v)
 		}
 	}
 
@@ -120,8 +216,9 @@ func (c *Config) ApplyOverrides(runCfg *Config) {
 // (e.g. collection run, rerun) must call cfg.InterpolateAll() explicitly.
 // Direct requests (request send) call InterpolateAll() in the command layer.
 func ParseFlags(args []string) (*Config, error) {
-	var method, url, body, headers, bodyFile, bearerToken, basicAuth, outputFile, env string
+	var method, url, body, bodyFile, bearerToken, basicAuth, outputFile, env string
 	var format, extract string
+	var headerFlags stringSliceFlag
 	var timeout time.Duration
 	var retry, retryDelay int
 	var followRedirects, silent, quiet, verbose, statusOnly, ignoreMissingEnv, dryRun, noHistory bool
@@ -151,7 +248,8 @@ func ParseFlags(args []string) (*Config, error) {
 	registerStr("u", "url", &url, "", "URL to request")
 	registerStr("d", "data", &body, "", "Request body (JSON string, or @- for stdin, or @file)")
 	registerStr("f", "file", &bodyFile, "", "Read request body from file")
-	registerStr("H", "header", &headers, "", "Headers (format: 'Key:Value')")
+	fs.Var(&headerFlags, "H", "Request header as 'Key:Value' (repeatable)")
+	fs.Var(&headerFlags, "header", "Request header as 'Key:Value' (repeatable)")
 	registerStr("b", "bearer", &bearerToken, "", "Bearer token")
 	registerStr("a", "auth", &basicAuth, "", "Basic auth (user:pass)")
 	registerStr("o", "output", &outputFile, "", "Save response body to file")
@@ -186,6 +284,22 @@ func ParseFlags(args []string) (*Config, error) {
 		return nil, err
 	}
 
+	setFlags := make(map[string]bool)
+	shortToLong := map[string]string{
+		"m": "method", "u": "url", "d": "data", "f": "file",
+		"H": "header", "b": "bearer", "a": "auth", "o": "output",
+		"e": "env", "t": "timeout", "L": "follow", "S": "silent",
+		"q": "quiet", "v": "verbose", "s": "status-only",
+		"r": "retry", "F": "fail", "x": "extract",
+	}
+	fs.Visit(func(f *flag.Flag) {
+		if long, ok := shortToLong[f.Name]; ok {
+			setFlags[long] = true
+		} else {
+			setFlags[f.Name] = true
+		}
+	})
+
 	if env == "" && Global.DefaultEnv != "" {
 		env = Global.DefaultEnv
 	}
@@ -214,10 +328,15 @@ func ParseFlags(args []string) (*Config, error) {
 		finalBody = string(fileContent)
 	}
 
+	parsedHeaders, err := ParseHeaderList(headerFlags)
+	if err != nil {
+		return nil, err
+	}
+
 	cfg := &Config{
 		Method:           strings.ToUpper(method),
 		URL:              url,
-		Headers:          ParseHeaders(headers),
+		Headers:          parsedHeaders,
 		Body:             finalBody,
 		BodyFile:         bodyFile,
 		Timeout:          timeout,
@@ -241,9 +360,55 @@ func ParseFlags(args []string) (*Config, error) {
 		FailFast:         failFast,
 		Raw:              raw,
 		Extract:          extract,
+		SetFlags:         setFlags,
 	}
 
 	return cfg, nil
+}
+
+// SplitPositionalAndFlags extracts the first positional argument regardless of whether
+// flags appear before or after it, returning (positional, flagArgs).
+func SplitPositionalAndFlags(args []string) (string, []string) {
+	valueFlags := map[string]bool{
+		"-m": true, "--method": true,
+		"-u": true, "--url": true,
+		"-d": true, "--data": true,
+		"-f": true, "--file": true,
+		"-H": true, "--header": true,
+		"-b": true, "--bearer": true,
+		"-a": true, "--auth": true,
+		"-o": true, "--output": true,
+		"-e": true, "--env": true,
+		"-t": true, "--timeout": true,
+		"-r": true, "--retry": true,
+		"--retry-delay": true,
+		"--format":      true,
+		"-x": true, "--extract": true,
+	}
+
+	var positional string
+	var flagArgs []string
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			flagArgs = append(flagArgs, args[i:]...)
+			break
+		}
+		if strings.HasPrefix(arg, "-") && arg != "-" {
+			flagArgs = append(flagArgs, arg)
+			if !strings.Contains(arg, "=") && valueFlags[arg] && i+1 < len(args) {
+				i++
+				flagArgs = append(flagArgs, args[i])
+			}
+			continue
+		}
+		if positional == "" {
+			positional = arg
+		} else {
+			flagArgs = append(flagArgs, arg)
+		}
+	}
+	return positional, flagArgs
 }
 
 // Validate checks if the configuration is valid
@@ -257,17 +422,111 @@ func (c *Config) Validate() error {
 	return nil
 }
 
+type stringSliceFlag []string
+
+func (s *stringSliceFlag) String() string {
+	return strings.Join(*s, ", ")
+}
+
+func (s *stringSliceFlag) Set(val string) error {
+	*s = append(*s, val)
+	return nil
+}
+
+func setHeaderCaseInsensitive(dst map[string]string, key, val string) {
+	for existing := range dst {
+		if strings.EqualFold(existing, key) {
+			delete(dst, existing)
+			break
+		}
+	}
+	dst[key] = val
+}
+
+// ParseHeaderList parses a slice of repeatable -H/--header flag values into a header map.
+func ParseHeaderList(items []string) (map[string]string, error) {
+	headers := make(map[string]string)
+	for _, raw := range items {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		if !strings.Contains(trimmed, ":") {
+			return nil, fmt.Errorf("invalid header %q: expected 'Key:Value'", raw)
+		}
+		for _, pair := range splitHeaderPairs(trimmed) {
+			parts := strings.SplitN(strings.TrimSpace(pair), ":", 2)
+			if len(parts) != 2 || !isHeaderToken(strings.TrimSpace(parts[0])) {
+				return nil, fmt.Errorf("invalid header %q: expected 'Key:Value'", raw)
+			}
+			setHeaderCaseInsensitive(headers, strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1]))
+		}
+	}
+	return headers, nil
+}
+
+// ParseHeaders parses a single header string (supporting legacy comma-separated Key:Value pairs
+// without breaking commas inside header values such as Accept or HTTP dates).
 func ParseHeaders(headersStr string) map[string]string {
 	headers := make(map[string]string)
-	if headersStr == "" { return headers }
-	pairs := strings.Split(headersStr, ",")
-	for _, pair := range pairs {
+	if strings.TrimSpace(headersStr) == "" {
+		return headers
+	}
+	for _, pair := range splitHeaderPairs(headersStr) {
 		parts := strings.SplitN(strings.TrimSpace(pair), ":", 2)
 		if len(parts) == 2 {
-			headers[strings.TrimSpace(parts[0])] = strings.TrimSpace(parts[1])
+			k := strings.TrimSpace(parts[0])
+			if k != "" {
+				setHeaderCaseInsensitive(headers, k, strings.TrimSpace(parts[1]))
+			}
 		}
 	}
 	return headers
+}
+
+// splitHeaderPairs splits comma-separated Key:Value pairs only when the segment after
+// a comma begins with a valid HTTP header token followed by ':' (and not '://').
+func splitHeaderPairs(raw string) []string {
+	var pairs []string
+	start := 0
+	for i := 0; i < len(raw); i++ {
+		if raw[i] != ',' {
+			continue
+		}
+		after := strings.TrimLeft(raw[i+1:], " \t")
+		colonIdx := strings.IndexByte(after, ':')
+		if colonIdx > 0 {
+			candidateKey := after[:colonIdx]
+			rest := after[colonIdx+1:]
+			if isHeaderToken(candidateKey) && !strings.HasPrefix(rest, "//") {
+				pairs = append(pairs, raw[start:i])
+				start = i + 1
+			}
+		}
+	}
+	pairs = append(pairs, raw[start:])
+	return pairs
+}
+
+// isHeaderToken reports whether s is a valid RFC 9110 HTTP header field name token.
+func isHeaderToken(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isAlphaNum := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+		if isAlphaNum {
+			continue
+		}
+		switch c {
+		case '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~':
+			continue
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func PrintUsage() {

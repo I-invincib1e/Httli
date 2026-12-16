@@ -248,13 +248,11 @@ func SaveRequest(rawName string, cfg *config.Config) error {
 }
 
 // UpdateRequest updates an existing request in the collection.
+// When cfg.SetFlags is present (CLI invocation), only explicitly passed flags are updated,
+// preserving existing method, URL, headers, body, auth, timeout, and retry settings.
 func UpdateRequest(rawName string, cfg *config.Config) error {
 	name, err := normalizeName(rawName)
 	if err != nil {
-		return err
-	}
-	rd := configToRequestData(cfg)
-	if err := ValidateNoLiteralSecrets(rd); err != nil {
 		return err
 	}
 	if err := InitStorage(); err != nil {
@@ -265,12 +263,26 @@ func UpdateRequest(rawName string, cfg *config.Config) error {
 		return err
 	}
 
-	if !exists(s, name) {
+	existing, ok := s.Requests[name]
+	if !ok {
 		return fmt.Errorf("request '%s' not found, use 'save' instead", name)
 	}
 
-	rd.CreatedAt = s.Requests[name].CreatedAt // preserve original creation time
-	rd.Description = s.Requests[name].Description // preserve description
+	var rd RequestData
+	if len(cfg.SetFlags) > 0 {
+		merged := requestDataToConfig(existing)
+		merged.ApplyOverrides(cfg)
+		rd = configToRequestData(merged)
+	} else {
+		rd = configToRequestData(cfg)
+	}
+
+	if err := ValidateNoLiteralSecrets(rd); err != nil {
+		return err
+	}
+
+	rd.CreatedAt = existing.CreatedAt     // preserve original creation time
+	rd.Description = existing.Description // preserve description
 	rd.UpdatedAt = time.Now().Format(time.RFC3339)
 	s.Requests[name] = rd
 	return saveStorage(s)
