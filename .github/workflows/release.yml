@@ -79,14 +79,7 @@ jobs:
           if [ "${{ matrix.archive }}" = "tar.gz" ]; then
             tar -C "$PKG_DIR" -czf "dist/httli_${VERSION}_${{ matrix.goos }}_${{ matrix.goarch }}.tar.gz" "$BIN_NAME" README.md LICENSE
           else
-            PKG_DIR="$PKG_DIR" OUT_ZIP="dist/httli_${VERSION}_${{ matrix.goos }}_${{ matrix.goarch }}.zip" python3 -c '
-import os, zipfile
-pkg_dir = os.environ["PKG_DIR"]
-out_zip = os.environ["OUT_ZIP"]
-with zipfile.ZipFile(out_zip, "w", zipfile.ZIP_DEFLATED) as zf:
-    for name in sorted(os.listdir(pkg_dir)):
-        zf.write(os.path.join(pkg_dir, name), arcname=name)
-'
+            (cd "$PKG_DIR" && python3 -m zipfile -c "../dist/httli_${VERSION}_${{ matrix.goos }}_${{ matrix.goarch }}.zip" "$BIN_NAME" README.md LICENSE)
           fi
 
       - name: Upload artifact
