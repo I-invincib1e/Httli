@@ -77,9 +77,16 @@ jobs:
             -o "${PKG_DIR}/${BIN_NAME}" ./cmd/httli/main.go
           cp README.md LICENSE "$PKG_DIR/"
           if [ "${{ matrix.archive }}" = "tar.gz" ]; then
-            tar -C "$PKG_DIR" -czf "dist/httli_${VERSION}_${{ matrix.goos }}_${{ matrix.goarch }}.tar.gz" .
+            tar -C "$PKG_DIR" -czf "dist/httli_${VERSION}_${{ matrix.goos }}_${{ matrix.goarch }}.tar.gz" "$BIN_NAME" README.md LICENSE
           else
-            (cd "$PKG_DIR" && zip -q "../dist/httli_${VERSION}_${{ matrix.goos }}_${{ matrix.goarch }}.zip" .)
+            PKG_DIR="$PKG_DIR" OUT_ZIP="dist/httli_${VERSION}_${{ matrix.goos }}_${{ matrix.goarch }}.zip" python3 -c '
+import os, zipfile
+pkg_dir = os.environ["PKG_DIR"]
+out_zip = os.environ["OUT_ZIP"]
+with zipfile.ZipFile(out_zip, "w", zipfile.ZIP_DEFLATED) as zf:
+    for name in sorted(os.listdir(pkg_dir)):
+        zf.write(os.path.join(pkg_dir, name), arcname=name)
+'
           fi
 
       - name: Upload artifact
@@ -128,13 +135,17 @@ jobs:
           python3 -m http.server 18080 --directory dist --bind 127.0.0.1 >/dev/null 2>&1 &
           SRV_PID=$!
           trap 'kill $SRV_PID 2>/dev/null || true; rm -rf "$TEST_DIR"' EXIT
-          sleep 1
+          for i in 1 2 3 4 5; do
+            curl -fsS http://127.0.0.1:18080/checksums.txt >/dev/null 2>&1 && break
+            sleep 1
+          done
           HTTLI_VERSION="${GITHUB_REF_NAME}" \
           HTTLI_DOWNLOAD_BASE="http://127.0.0.1:18080" \
           HTTLI_INSTALL_DIR="$TEST_DIR/bin" \
             sh install.sh
           "$TEST_DIR/bin/httli" version | grep -F "httli v${VERSION}"
           "$TEST_DIR/bin/httli" --help >/dev/null 2>&1
+          "$TEST_DIR/bin/httli" -u http://127.0.0.1:18080/checksums.txt --status-only --no-history | grep -Fx "200"
 
   release:
     needs: verify-downloads
