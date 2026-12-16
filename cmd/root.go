@@ -125,8 +125,8 @@ func collectCommandNames(c *Command) []string {
 
 var RootCmd = &Command{
 	Use:   "httli",
-	Short: "A fast and colorful HTTP CLI tool",
-	Long:  "HTTP CLI is a zero-dependency, colorful command-line HTTP client\nfor developers who want Postman-like workflows in the terminal.",
+	Short: "A single Go binary, colorful HTTP CLI tool",
+	Long:  "Httli is a single Go binary, colorful command-line HTTP client\nfor developers who want Postman-like workflows in the terminal.",
 }
 
 func Execute(args []string) {

@@ -1,19 +1,19 @@
 # Environments Guide
 
-HTTP CLI supports environment variables through `.env` files and `{{variable}}` interpolation, similar to tools like dotenv and Postman environments.
+Httli supports environment variables through `.env` files and `{{variable}}` interpolation, similar to tools like dotenv and Postman environments.
 
 ## Creating Environment Files
 
 ### Base defaults (`.env`)
 ```env
 BASE_URL=https://dev.api.example.com
-API_TOKEN=dev-token-123
+API_TOKEN=demo-dev-token
 API_VERSION=v2
 ```
 
 ### Local overrides (`.env.local`)
 ```env
-API_TOKEN=my-personal-dev-token
+API_TOKEN=demo-local-token
 DEBUG=true
 ```
 
@@ -21,7 +21,7 @@ DEBUG=true
 ```env
 # .env.prod
 BASE_URL=https://api.example.com
-API_TOKEN=prod-token-abc
+API_TOKEN=demo-prod-token
 ```
 
 ## Loading Order
@@ -62,7 +62,7 @@ httli collection run auth/login --env staging
 
 ## Strict Variable Checking
 
-By default, HTTP CLI **fails fast** if a referenced variable is not found:
+By default, Httli **fails fast** if a referenced variable is not found:
 
 ```
 Error: environment variable 'BASE_URL' not found
@@ -86,7 +86,7 @@ Create `~/.httli/config.json`:
 }
 ```
 
-Now HTTP CLI automatically loads `.env.dev` on every command unless overridden with `--env`.
+Now Httli automatically loads `.env.dev` on every command unless overridden with `--env`.
 
 ## Best Practices
 

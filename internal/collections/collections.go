@@ -134,10 +134,99 @@ func requestDataToConfig(req RequestData) *config.Config {
 	return cfg
 }
 
+// ValidateNoLiteralSecrets rejects collection entries containing literal credentials
+// instead of {{VAR}} placeholders.
+func ValidateNoLiteralSecrets(rd RequestData) error {
+	if strings.TrimSpace(rd.BearerToken) != "" && !config.IsPlaceholderOnly(rd.BearerToken) {
+		return fmt.Errorf("refusing to store literal bearer token in collection; use a {{VAR}} placeholder instead (e.g. -b '{{API_TOKEN}}')")
+	}
+
+	if strings.TrimSpace(rd.BasicAuth) != "" && !config.IsPlaceholderOnly(rd.BasicAuth) {
+		parts := strings.SplitN(rd.BasicAuth, ":", 2)
+		if len(parts) != 2 ||
+			!config.IsPlaceholderOnly(parts[0]) ||
+			(strings.TrimSpace(parts[1]) != "" && !config.IsPlaceholderOnly(parts[1])) {
+			return fmt.Errorf("refusing to store literal basic auth credentials in collection; use {{VAR}} placeholders instead (e.g. -a '{{API_USER}}:{{API_PASS}}')")
+		}
+	}
+
+	headerKeys := make([]string, 0, len(rd.Headers))
+	for k := range rd.Headers {
+		headerKeys = append(headerKeys, k)
+	}
+	sort.Strings(headerKeys)
+	for _, k := range headerKeys {
+		v := strings.TrimSpace(rd.Headers[k])
+		if v == "" || !config.IsSensitiveHeader(k) {
+			continue
+		}
+		lk := strings.ToLower(strings.TrimSpace(k))
+		switch lk {
+		case "authorization", "proxy-authorization":
+			if !config.IsPlaceholderOnly(stripAuthScheme(v)) {
+				return fmt.Errorf("refusing to store literal credential in header %q; use a {{VAR}} placeholder instead (e.g. -H '%s: Bearer {{API_TOKEN}}')", k, k)
+			}
+		case "cookie", "set-cookie":
+			if !config.IsPlaceholderOnly(v) && !cookieValuesArePlaceholders(v) {
+				return fmt.Errorf("refusing to store literal cookie value in header %q; use a {{VAR}} placeholder instead", k)
+			}
+		default:
+			if !config.IsPlaceholderOnly(v) {
+				return fmt.Errorf("refusing to store literal credential in header %q; use a {{VAR}} placeholder instead", k)
+			}
+		}
+	}
+
+	if err := config.ValidateNoLiteralURLSecrets(rd.URL); err != nil {
+		return err
+	}
+
+	return config.ValidateNoLiteralJSONSecrets(rd.Body)
+}
+
+func stripAuthScheme(v string) string {
+	fields := strings.Fields(v)
+	if len(fields) >= 2 {
+		switch strings.ToLower(fields[0]) {
+		case "bearer", "basic", "token", "apikey", "digest":
+			return strings.Join(fields[1:], " ")
+		}
+	}
+	return v
+}
+
+func cookieValuesArePlaceholders(v string) bool {
+	parts := strings.Split(v, ";")
+	hasPair := false
+	for _, part := range parts {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		hasPair = true
+		kv := strings.SplitN(part, "=", 2)
+		if len(kv) != 2 {
+			if !config.IsPlaceholderOnly(part) {
+				return false
+			}
+			continue
+		}
+		val := strings.TrimSpace(kv[1])
+		if val != "" && !config.IsPlaceholderOnly(val) {
+			return false
+		}
+	}
+	return hasPair
+}
+
 // SaveRequest saves a parsed config into the collection, failing if it already exists.
 func SaveRequest(rawName string, cfg *config.Config) error {
 	name, err := normalizeName(rawName)
 	if err != nil {
+		return err
+	}
+	rd := configToRequestData(cfg)
+	if err := ValidateNoLiteralSecrets(rd); err != nil {
 		return err
 	}
 	if err := InitStorage(); err != nil {
@@ -152,7 +241,6 @@ func SaveRequest(rawName string, cfg *config.Config) error {
 		return fmt.Errorf("request '%s' already exists, use 'update' instead", name)
 	}
 
-	rd := configToRequestData(cfg)
 	rd.CreatedAt = time.Now().Format(time.RFC3339)
 	rd.UpdatedAt = rd.CreatedAt
 	s.Requests[name] = rd
@@ -163,6 +251,10 @@ func SaveRequest(rawName string, cfg *config.Config) error {
 func UpdateRequest(rawName string, cfg *config.Config) error {
 	name, err := normalizeName(rawName)
 	if err != nil {
+		return err
+	}
+	rd := configToRequestData(cfg)
+	if err := ValidateNoLiteralSecrets(rd); err != nil {
 		return err
 	}
 	if err := InitStorage(); err != nil {
@@ -177,7 +269,6 @@ func UpdateRequest(rawName string, cfg *config.Config) error {
 		return fmt.Errorf("request '%s' not found, use 'save' instead", name)
 	}
 
-	rd := configToRequestData(cfg)
 	rd.CreatedAt = s.Requests[name].CreatedAt // preserve original creation time
 	rd.Description = s.Requests[name].Description // preserve description
 	rd.UpdatedAt = time.Now().Format(time.RFC3339)
@@ -335,6 +426,16 @@ func ExportCollections(path string) error {
 	if err != nil {
 		return err
 	}
+	names := make([]string, 0, len(s.Requests))
+	for name := range s.Requests {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		if err := ValidateNoLiteralSecrets(s.Requests[name]); err != nil {
+			return fmt.Errorf("collection %q contains literal credentials and cannot be exported: %w", name, err)
+		}
+	}
 	data, err := json.MarshalIndent(s, "", "  ")
 	if err != nil {
 		return err
@@ -360,6 +461,17 @@ func ImportCollections(path string, mode string) error {
 	var incoming Storage
 	if err := json.Unmarshal(data, &incoming); err != nil {
 		return fmt.Errorf("invalid JSON: %w", err)
+	}
+
+	incomingNames := make([]string, 0, len(incoming.Requests))
+	for name := range incoming.Requests {
+		incomingNames = append(incomingNames, name)
+	}
+	sort.Strings(incomingNames)
+	for _, name := range incomingNames {
+		if err := ValidateNoLiteralSecrets(incoming.Requests[name]); err != nil {
+			return fmt.Errorf("imported collection %q: %w", name, err)
+		}
 	}
 
 	s, err := loadStorage()

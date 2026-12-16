@@ -17,8 +17,8 @@ Bash:
   source <(httli completion bash)
 
   # To load completions for each session, execute once:
-  httli completion bash > ~/.bashrc_httpcli
-  echo 'source ~/.bashrc_httpcli' >> ~/.bashrc
+  httli completion bash > ~/.httli_completion.bash
+  echo 'source ~/.httli_completion.bash' >> ~/.bashrc
 
 Zsh:
   source <(httli completion zsh)
@@ -36,22 +36,22 @@ PowerShell:
 
 		switch shell {
 		case "bash":
-			fmt.Printf(`_http_cli_completions() {
+			fmt.Printf(`_httli_completions() {
     local cur="${COMP_WORDS[COMP_CWORD]}"
     COMPREPLY=($(compgen -W "%s" -- "$cur"))
 }
-complete -F _http_cli_completions httli
+complete -F _httli_completions httli
 # Add this to your shell:
 # source <(httli completion bash)
 `, words)
 		case "zsh":
 			fmt.Printf(`#compdef httli
-_http_cli() {
+_httli() {
     local -a commands
     commands=(%s)
     _describe 'command' commands
 }
-compdef _http_cli httli
+compdef _httli httli
 # Add this to your shell:
 # source <(httli completion zsh)
 `, words)

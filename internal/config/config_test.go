@@ -116,19 +116,26 @@ func TestApplyOverrides_TimeoutCustom_Overrides(t *testing.T) {
 }
 
 func TestApplyOverrides_Flags(t *testing.T) {
-	base := &Config{}
+	base := &Config{
+		Headers: map[string]string{"Accept": "application/json"},
+	}
 	run := &Config{
-		Verbose:    true,
-		Quiet:      true,
-		StatusOnly: true,
-		Fail:       true,
-		FailFast:   true,
-		RetryBackoff: true,
-		Retry:      3,
-		RetryDelay: 5,
+		Verbose:         true,
+		Quiet:           true,
+		StatusOnly:      true,
+		Fail:            true,
+		FailFast:        true,
+		NoHistory:       true,
+		RetryBackoff:    true,
+		FollowRedirects: true,
+		Retry:           3,
+		RetryDelay:      5,
+		BearerToken:     "{{TOKEN}}",
+		OutputFile:      "out.json",
+		Headers:         map[string]string{"X-Test": "1"},
 	}
 	base.ApplyOverrides(run)
-	if !base.Verbose || !base.Quiet || !base.StatusOnly {
+	if !base.Verbose || !base.Quiet || !base.StatusOnly || !base.NoHistory || !base.FollowRedirects {
 		t.Error("bool flags not applied by ApplyOverrides")
 	}
 	if !base.Fail || !base.FailFast || !base.RetryBackoff {
@@ -136,6 +143,22 @@ func TestApplyOverrides_Flags(t *testing.T) {
 	}
 	if base.Retry != 3 || base.RetryDelay != 5 {
 		t.Error("int fields not applied by ApplyOverrides")
+	}
+	if base.BearerToken != "{{TOKEN}}" || base.OutputFile != "out.json" {
+		t.Error("string override fields not applied by ApplyOverrides")
+	}
+	if base.Headers["Accept"] != "application/json" || base.Headers["X-Test"] != "1" {
+		t.Errorf("expected merged headers, got %v", base.Headers)
+	}
+}
+
+func TestParseFlags_NoHistory(t *testing.T) {
+	cfg, err := ParseFlags([]string{"--no-history", "-u", "https://example.com"})
+	if err != nil {
+		t.Fatalf("--no-history caused error: %v", err)
+	}
+	if !cfg.NoHistory {
+		t.Error("expected NoHistory=true")
 	}
 }
 

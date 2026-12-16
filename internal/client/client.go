@@ -22,23 +22,24 @@ type Response struct {
 	Duration   time.Duration
 }
 
-// addAuth adds authentication headers to the config
-func addAuth(cfg *config.Config) error {
-	if cfg.Headers == nil {
-		cfg.Headers = make(map[string]string)
+// buildHeaders clones cfg.Headers and adds authentication headers without mutating cfg.Headers.
+func buildHeaders(cfg *config.Config) (map[string]string, error) {
+	headers := make(map[string]string, len(cfg.Headers)+1)
+	for k, v := range cfg.Headers {
+		headers[k] = v
 	}
 
 	if cfg.BearerToken != "" {
-		cfg.Headers["Authorization"] = "Bearer " + cfg.BearerToken
+		headers["Authorization"] = "Bearer " + cfg.BearerToken
 	} else if cfg.BasicAuth != "" {
 		parts := strings.SplitN(cfg.BasicAuth, ":", 2)
 		if len(parts) != 2 {
-			return fmt.Errorf("basic auth format should be 'user:pass'")
+			return nil, fmt.Errorf("basic auth format should be 'user:pass'")
 		}
 		auth := base64.StdEncoding.EncodeToString([]byte(cfg.BasicAuth))
-		cfg.Headers["Authorization"] = "Basic " + auth
+		headers["Authorization"] = "Basic " + auth
 	}
-	return nil
+	return headers, nil
 }
 
 // maxBackoffDelay caps exponential backoff at 30 seconds
@@ -48,7 +49,8 @@ const maxBackoffDelay = 30 * time.Second
 // On 5xx responses, the body is always read. After exhausting retries on 5xx,
 // the last response is returned (not an error), so callers can inspect the body.
 func ExecuteRequest(cfg *config.Config) (*Response, error) {
-	if err := addAuth(cfg); err != nil {
+	reqHeaders, err := buildHeaders(cfg)
+	if err != nil {
 		return nil, err
 	}
 
@@ -61,7 +63,7 @@ func ExecuteRequest(cfg *config.Config) (*Response, error) {
 
 	// JSON validation
 	isJsonContent := false
-	for k, v := range cfg.Headers {
+	for k, v := range reqHeaders {
 		if strings.ToLower(k) == "content-type" && strings.Contains(strings.ToLower(v), "application/json") {
 			isJsonContent = true
 			break
@@ -95,7 +97,7 @@ func ExecuteRequest(cfg *config.Config) (*Response, error) {
 			return nil, fmt.Errorf("error creating request: %w", err)
 		}
 
-		for k, v := range cfg.Headers {
+		for k, v := range reqHeaders {
 			req.Header.Set(k, v)
 		}
 

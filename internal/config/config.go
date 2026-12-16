@@ -31,6 +31,7 @@ type Config struct {
 	RetryDelay       int
 	RetryBackoff     bool // opt-in exponential backoff
 	DryRun           bool
+	NoHistory        bool
 
 	// Output control flags
 	Format   string // "json" for structured output, "" for pretty
@@ -79,6 +80,34 @@ func (c *Config) ApplyOverrides(runCfg *Config) {
 	c.StatusOnly = runCfg.StatusOnly
 	c.Verbose = runCfg.Verbose
 	c.Silent = runCfg.Silent
+	c.NoHistory = runCfg.NoHistory
+
+	if runCfg.OutputFile != "" {
+		c.OutputFile = runCfg.OutputFile
+	}
+	if runCfg.BearerToken != "" {
+		c.BearerToken = runCfg.BearerToken
+	}
+	if runCfg.BasicAuth != "" {
+		c.BasicAuth = runCfg.BasicAuth
+	}
+	if runCfg.Body != "" {
+		c.Body = runCfg.Body
+	}
+	if runCfg.Env != "" {
+		c.Env = runCfg.Env
+	}
+	if runCfg.FollowRedirects {
+		c.FollowRedirects = true
+	}
+	if len(runCfg.Headers) > 0 {
+		if c.Headers == nil {
+			c.Headers = make(map[string]string)
+		}
+		for k, v := range runCfg.Headers {
+			c.Headers[k] = v
+		}
+	}
 
 	// Only override timeout if the user explicitly set a non-default value
 	if runCfg.Timeout != 30*time.Second && runCfg.Timeout != 0 {
@@ -95,7 +124,7 @@ func ParseFlags(args []string) (*Config, error) {
 	var format, extract string
 	var timeout time.Duration
 	var retry, retryDelay int
-	var followRedirects, silent, quiet, verbose, statusOnly, ignoreMissingEnv, dryRun bool
+	var followRedirects, silent, quiet, verbose, statusOnly, ignoreMissingEnv, dryRun, noHistory bool
 	var fail, failFast, raw, retryBackoff bool
 
 	fs := flag.NewFlagSet("httli", flag.ContinueOnError)
@@ -140,6 +169,7 @@ func ParseFlags(args []string) (*Config, error) {
 	fs.IntVar(&retryDelay, "retry-delay", 2, "Delay in seconds between retries")
 	fs.BoolVar(&retryBackoff, "retry-backoff", false, "Use exponential backoff for retries (delay doubles each attempt, capped at 30s)")
 	fs.BoolVar(&dryRun, "dry-run", false, "Print request without execution")
+	fs.BoolVar(&noHistory, "no-history", false, "Do not record this request in history")
 
 	// Output control flags
 	fs.StringVar(&format, "format", "", "Output format: 'json' for structured output")
@@ -205,6 +235,7 @@ func ParseFlags(args []string) (*Config, error) {
 		RetryDelay:       retryDelay,
 		RetryBackoff:     retryBackoff,
 		DryRun:           dryRun,
+		NoHistory:        noHistory,
 		Format:           format,
 		Fail:             fail,
 		FailFast:         failFast,
@@ -240,7 +271,7 @@ func ParseHeaders(headersStr string) map[string]string {
 }
 
 func PrintUsage() {
-	fmt.Fprintf(os.Stderr, "Httli - A fast and colorful HTTP CLI tool\n\n")
+	fmt.Fprintf(os.Stderr, "Httli - A single Go binary HTTP client and developer workflow CLI\n\n")
 	fmt.Fprintf(os.Stderr, "Usage:\n")
 	fmt.Fprintf(os.Stderr, "  httli [flags]                         Quick request mode\n")
 	fmt.Fprintf(os.Stderr, "  httli request send [flags]            Send a request\n")

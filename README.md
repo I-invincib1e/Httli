@@ -4,11 +4,12 @@
 
 # Httli
 
-**A zero-dependency, colorful command-line HTTP client and developer workflow platform.**
+**A single Go binary, colorful command-line HTTP client and developer workflow platform.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Go](https://img.shields.io/badge/Go-1.21+-00ADD8?logo=go&logoColor=white)](https://go.dev)
 [![CI](https://github.com/I-invincib1e/Httli/actions/workflows/go.yml/badge.svg)](https://github.com/I-invincib1e/Httli/actions/workflows/go.yml)
+[![Release](https://img.shields.io/github/v/release/I-invincib1e/Httli)](https://github.com/I-invincib1e/Httli/releases/latest)
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](CONTRIBUTING.md)
 
 [Installation](#-installation) •
@@ -26,28 +27,44 @@
 
 ## ⚡ What is Httli?
 
-Httli is a fast, terminal-native HTTP client built in Go with **zero external runtime dependencies**. It goes beyond `curl` to give you a complete developer workflow — saved requests, environments, history, batch execution, and JSON extraction — all from your terminal.
+Httli is a fast, terminal-native HTTP client distributed as a **single Go binary**. It goes beyond `curl` to give you a complete developer workflow — saved requests, environments, history, batch execution, and JSON extraction — all from your terminal.
 
 ```bash
 # Fire a quick request
 httli -u https://api.github.com/users/octocat
 
-# POST with auth and body
+# POST with dummy credentials and body
 httli -m POST -u https://api.example.com/login \
-  -d '{"user":"admin","pass":"secret"}' \
-  -b mytoken
+  -d '{"user":"demo","pass":"demo-pass"}' \
+  -b demo-token
 
-# Save it, then run it in any environment
-httli collection save auth/login -m POST -u {{BASE_URL}}/login -d '{"user":"admin"}'
+# Save it (using placeholders), then run it in any environment
+httli collection save auth/login -m POST -u {{BASE_URL}}/login -d '{"user":"demo"}'
 httli collection run auth/login --env prod
 
-# Run a whole test suite in CI
+# Run a whole test suite in CI (exits nonzero on failure)
 httli collection run-all auth/ --fail-fast --timeout 10s --format json
 ```
+
+![Httli Demo](screenshot.png)
 
 ---
 
 ## 📦 Installation
+
+### One-line install (macOS / Linux)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/I-invincib1e/Httli/main/install.sh | sh
+```
+
+The installer detects your OS/architecture (`darwin`/`linux`, `amd64`/`arm64`), verifies the SHA-256 checksum from the [latest release](https://github.com/I-invincib1e/Httli/releases/latest), and installs `httli` into `/usr/local/bin` (or `~/.local/bin` if not writable).
+
+### Install with Go
+
+```bash
+go install github.com/I-invincib1e/httli/cmd/httli@latest
+```
 
 ### Build from source
 
@@ -59,7 +76,7 @@ go build -o httli ./cmd/httli/main.go
 
 **Build with version injection:**
 ```bash
-go build -ldflags "-X github.com/I-invincib1e/httli/cmd.Version=1.1.0" -o httli ./cmd/httli/main.go
+go build -ldflags "-X github.com/I-invincib1e/httli/cmd.Version=1.2.0" -o httli ./cmd/httli/main.go
 ```
 
 ### Add to PATH
@@ -95,11 +112,11 @@ httli -m POST -u https://api.example.com/users \
   -d '{"name":"Alice"}' \
   -H "Content-Type:application/json"
 
-# With bearer token
-httli -u https://api.example.com/me -b eyJhbGc...
+# With bearer token (dummy value)
+httli -u https://api.example.com/me -b demo-token
 
-# With basic auth
-httli -u https://api.example.com/secure -a user:pass
+# With basic auth (dummy credentials)
+httli -u https://api.example.com/secure -a demo-user:demo-pass
 
 # Read body from file
 httli -m POST -u https://api.example.com/data -d @payload.json
@@ -167,7 +184,8 @@ echo '{"key":"val"}' | httli -m POST -u https://api.example.com/data -d @-
 | Short | Long | Description |
 |-------|------|-------------|
 | `-F` | `--fail` | Exit `22` on HTTP 4xx/5xx (curl convention) |
-| | `--fail-fast` | Stop `run-all` batch on first error |
+| | `--fail-fast` | Stop `run-all` batch on first error and exit nonzero (`22` on HTTP 4xx/5xx, `1` on request error) |
+| | `--no-history` | Do not record this request in history |
 | `-r` | `--retry` | Number of retries on network error or 5xx |
 | | `--retry-delay` | Seconds between retries (default: `2`) |
 | | `--retry-backoff` | Opt-in exponential backoff — delay doubles each attempt, capped at 30s |
@@ -183,12 +201,12 @@ Collections let you save, name, and replay HTTP requests — with full fidelity,
 ### Save and run
 
 ```bash
-# Save a request (fails if name already exists)
+# Save a request (uses {{VAR}} placeholders for credentials)
 httli collection save auth/login \
   -m POST \
   -u {{BASE_URL}}/auth/login \
-  -d '{"user":"admin"}' \
-  -b mytoken \
+  -d '{"user":"demo"}' \
+  -b '{{API_TOKEN}}' \
   --timeout 15s \
   --retry 2
 
@@ -196,7 +214,7 @@ httli collection save auth/login \
 httli collection describe auth/login "Authenticate and get session token"
 
 # Update an existing request
-httli collection update auth/login -b newtoken
+httli collection update auth/login -b '{{API_TOKEN_V2}}'
 
 # Run it
 httli collection run auth/login --env prod
@@ -231,8 +249,8 @@ Every field is persisted — nothing is silently dropped:
 | Method, URL | ✅ |
 | Headers | ✅ |
 | Body | ✅ |
-| Bearer token | ✅ |
-| Basic auth | ✅ |
+| Bearer token | ✅ (placeholder only, e.g. `{{API_TOKEN}}`) |
+| Basic auth | ✅ (placeholder only, e.g. `{{API_USER}}:{{API_PASS}}`) |
 | Timeout | ✅ (stored as `"15s"`) |
 | Follow redirects | ✅ |
 | Retry count & delay | ✅ |
@@ -270,7 +288,7 @@ httli collection run-all --timeout 10s --retry 1 --format json
 | Variable | Value |
 |----------|-------|
 | `HTTLI_LAST_STATUS` | HTTP status code, e.g. `200` |
-| `HTTLI_LAST_BODY_PATH` | Absolute path to temp file with raw body |
+| `HTTLI_LAST_BODY_PATH` | Absolute path to a private per-run temp file (`0600`) with raw body (cleaned up on exit) |
 | `HTTLI_LAST_JSON` | Raw JSON body string (if ≤ 32KB, valid JSON) |
 
 Use `{{HTTLI_LAST_JSON}}` in a subsequent request body to chain results:
@@ -290,7 +308,7 @@ httli collection import my-api.json              # merge (default) — add new, 
 httli collection import my-api.json --overwrite  # replace all existing with imported
 ```
 
-> **Tip:** Create a `.httli/` directory in your project root to scope collections to that project. Commit `.httli/` to share collections with your team alongside your code.
+> **Tip:** Create a `.httli/` directory in your project root to scope collections to that project and commit `.httli/collections.json` alongside your code. Collections enforce `{{VAR}}` placeholders for credentials (`--bearer`, `--auth`, sensitive headers, URL userinfo/query tokens, and sensitive JSON body keys) and reject literal secrets.
 
 ---
 
@@ -302,8 +320,8 @@ Use `{{VAR}}` placeholders anywhere — URLs, headers, body, auth — and substi
 
 ```bash
 BASE_URL=https://api.example.com
-API_TOKEN=secret123
-DB_USER=admin
+API_TOKEN=demo-token-example
+DB_USER=demo-user
 ```
 
 ### Loading order (highest priority last)
@@ -346,7 +364,7 @@ Chaining Variables:
   HTTLI_LAST_STATUS = 200
 
 All Environment Variables:
-  API_TOKEN = secret123
+  API_TOKEN = demo-token-example
   BASE_URL = https://api.example.com
 ```
 
@@ -365,7 +383,7 @@ httli -u {{MISSING_VAR}}/api --ignore-missing-env
 
 ## 📊 History
 
-Every executed request is automatically recorded. The last **50 entries** are kept.
+Every executed request records **metadata only** by default (`timestamp`, `method`, sanitized `url`, `status`, and `duration_ms`) with `0600` file permissions. Auth headers, bearer tokens, basic auth credentials, and request bodies are **never** written to disk, and URL userinfo or sensitive query parameters are redacted. The last **50 entries** are kept.
 
 ```bash
 # View history with status and duration
@@ -380,18 +398,21 @@ Request History:
 ```
 
 ```bash
-# Inspect a full entry (method, URL, headers, body, auth, duration)
+# Inspect metadata for entry #1 (timestamp, method, URL, status, duration)
 httli history show 1
 
-# Re-run entry #1 with overrides — full fidelity (headers, body, auth restored)
+# Re-run entry #1 (restores method & URL; pass -b/-d/-H flags as needed)
 httli rerun 1
-httli rerun 1 --timeout 5s --format json --verbose
+httli rerun 1 -b '{{API_TOKEN}}' --timeout 5s --format json --verbose
+
+# Skip history recording completely for a sensitive request
+httli -u https://api.example.com/me -b '{{API_TOKEN}}' --no-history
 
 # Clear all history
 httli history clear
 ```
 
-> **Full-fidelity rerun:** `rerun` restores the complete original request — method, URL, headers, body, bearer token, and basic auth — not just the URL.
+> **Privacy by default:** Because history stores metadata only, `rerun` replays the recorded method and sanitized URL alongside any flags you supply on the command line, and `--no-history` disables recording altogether.
 
 ---
 
@@ -405,7 +426,7 @@ Httli is designed for headless use in scripts and pipelines.
 |------|---------|
 | `0` | Success |
 | `1` | Usage error / network error |
-| `22` | HTTP 4xx/5xx (when `--fail` is set) |
+| `22` | HTTP 4xx/5xx (when `--fail` or `--fail-fast` is set) |
 
 ### JSON output pipeline
 
@@ -464,15 +485,13 @@ httli -u https://api.example.com/data --retry 2 --verbose
 
 ```bash
 #!/bin/bash
-# Run full API test suite, fail on first error, timeout per request, exit 22 on any 4xx/5xx
+# Run full API test suite, stop and exit nonzero on first error, timeout per request
 httli collection run-all smoke-tests/ \
   --env ci \
   --fail-fast \
-  --fail \
   --timeout 10s \
   --retry 1 \
-  --format json \
-  --silent
+  --format json
 ```
 
 ### Save response to file
@@ -504,10 +523,11 @@ httli/
 ├── internal/
 │   ├── client/                 # HTTP execution engine
 │   │   └── client.go           # ExecuteRequest, retry loop, backoff, auth
-│   ├── config/                 # Flag parsing and env var system
+│   ├── config/                 # Flag parsing, env var, and secret-safety system
 │   │   ├── config.go           # Config struct, ParseFlags, ApplyOverrides
 │   │   ├── env.go              # LoadEnv, Interpolate ({{VAR}} system)
-│   │   └── global.go           # Global config (default env, project-local detection)
+│   │   ├── global.go           # Global config (default env)
+│   │   └── secrets.go          # Placeholder validation and URL sanitization
 │   ├── collections/            # Collection storage (save/get/list/import/export)
 │   │   └── collections.go
 │   ├── history/                # Request history (record/load/list/show/clear)
@@ -548,7 +568,7 @@ httli -m POST -u {{BASE_URL}}/login -d '{"user":"admin"}' --env prod
          │                 5xx body always captured before retry
          │                 verbose retry logging to stderr
          ▼
-7. history.Record()      — save full request + response metadata to history
+7. history.Record()      — save metadata-only entry (skipped if --no-history)
          │
          ▼
 8. DisplayResponse()     — render output:
@@ -562,14 +582,13 @@ Httli uses **project-local storage** when a `.httli/` directory is detected in t
 
 | Platform | Global path |
 |----------|-------------|
-| Windows | `%APPDATA%\httli\` |
-| macOS | `~/Library/Application Support/httli/` |
-| Linux | `~/.config/httli/` |
+| Windows | `%USERPROFILE%\.httli\` |
+| macOS / Linux | `~/.httli/` |
 
 | File | Contents |
 |------|----------|
-| `collections.json` | All saved requests |
-| `history.json` | Last 50 executed requests |
+| `collections.json` | Saved requests (placeholders only) |
+| `history.json` | Last 50 executed requests (metadata only, `0600`) |
 
 ### Flag system internals
 

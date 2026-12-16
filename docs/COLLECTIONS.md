@@ -27,7 +27,7 @@ httli collection save users/create \
   -u https://api.example.com/users \
   -d '{"name":"John","email":"john@example.com"}'
 
-# Save with authentication
+# Save with authentication (collections enforce {{VAR}} placeholders for credentials)
 httli collection save admin/dashboard \
   -u https://api.example.com/admin \
   -b '{{API_TOKEN}}'
@@ -74,16 +74,16 @@ httli collection run auth/login --dry-run
 Run a full folder of grouped queries automatically.
 
 ```bash
-# Run everything in the auth/ folder
+# Run everything in the auth/ folder (stops on first failure and exits nonzero)
 httli collection run-all auth/ --fail-fast --timeout 5s
 ```
 
-After executing a batch, `run-all` generates a production-grade summary table outlining successful attempts, failed endpoints, and cumulative response times.
+After executing a batch, `run-all` generates a summary table outlining successful attempts, failed endpoints, and cumulative response times. When `--fail-fast` stops on a failed request, `run-all` exits nonzero (`22` for HTTP 4xx/5xx, `1` for network/config errors).
 
 ### State Chaining
 `run-all` automatically handles passing data between sequences via environment variables:
 - `HTTLI_LAST_STATUS` (e.g. "200")
-- `HTTLI_LAST_BODY_PATH` (Absolute path to a temporary file storing the raw body)
+- `HTTLI_LAST_BODY_PATH` (Absolute path to a private per-run temporary file storing the raw body, cleaned up on exit)
 - `HTTLI_LAST_JSON` (Direct body string, available if the response is valid JSON and <32KB)
 
 ## Listing & Inspecting

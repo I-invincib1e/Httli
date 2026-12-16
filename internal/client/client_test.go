@@ -189,3 +189,26 @@ func TestExecuteRequest_InvalidJSON_ReturnsError(t *testing.T) {
 		t.Error("expected error for invalid JSON body")
 	}
 }
+
+func TestExecuteRequest_DoesNotMutateConfigHeaders(t *testing.T) {
+	var gotAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		w.WriteHeader(200)
+	}))
+	defer srv.Close()
+
+	cfg := makeConfig(srv.URL)
+	cfg.BearerToken = "ephemeral-token"
+	cfg.Headers["X-Custom"] = "val"
+
+	if _, err := ExecuteRequest(cfg); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if gotAuth != "Bearer ephemeral-token" {
+		t.Errorf("expected Authorization header sent on wire, got %q", gotAuth)
+	}
+	if _, exists := cfg.Headers["Authorization"]; exists {
+		t.Error("ExecuteRequest must not mutate cfg.Headers with resolved Authorization header")
+	}
+}

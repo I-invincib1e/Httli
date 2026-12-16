@@ -1,6 +1,6 @@
-# Getting Started with HTTP CLI
+# Getting Started with Httli
 
-This guide walks you through installing, configuring, and making your first API requests with HTTP CLI.
+This guide walks you through installing, configuring, and making your first API requests with Httli.
 
 ## Installation
 
@@ -45,11 +45,11 @@ This makes a GET request and displays the response with beautiful color-coded ou
 ## Using Authentication
 
 ```bash
-# Bearer token
-./httli -u https://api.example.com/me -b "your-jwt-token"
+# Bearer token (dummy value for quick testing)
+./httli -u https://api.example.com/me -b "demo-token"
 
-# Basic auth
-./httli -u https://api.example.com/me -a "admin:password123"
+# Basic auth (dummy credentials)
+./httli -u https://api.example.com/me -a "demo-user:demo-pass"
 ```
 
 ## Save and Reuse Requests
@@ -106,4 +106,4 @@ source <(./httli completion bash)
 
 - 📁 [Collections Guide](COLLECTIONS.md) — Save, organize, and share API workflows
 - 🌍 [Environments Guide](ENVIRONMENTS.md) — Master variable interpolation
-- 🤝 [Contributing](../CONTRIBUTING.md) — Help improve HTTP CLI
+- 🤝 [Contributing](../CONTRIBUTING.md) — Help improve Httli

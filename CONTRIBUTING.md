@@ -1,4 +1,4 @@
-# Contributing to HTTP CLI
+# Contributing to Httli
 
 Thank you for your interest in contributing! This document provides guidelines and information for contributors.
 
@@ -101,8 +101,8 @@ refactor: extract auth logic into helper
 
 ## 🏗️ Architecture Guidelines
 
-### Zero Dependencies Policy
-This project intentionally avoids external dependencies. Before adding any:
+### Minimal Dependencies Policy
+Httli compiles to a single Go binary and keeps external Go dependencies minimal. Before adding any:
 - Consider if the Go standard library can achieve the same goal
 - If truly necessary, discuss in an issue first
 

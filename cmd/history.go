@@ -18,7 +18,8 @@ var HistoryCmd = &Command{
 	Short: "View request history",
 	Long: `View, inspect, rerun, or clear your executed request history.
 
-The last 50 requests are saved automatically with status codes and timestamps.`,
+The last 50 requests are saved automatically as metadata only (timestamp, method, sanitized URL, status, duration).
+Pass --no-history on any request to skip recording it.`,
 	Run: func(args []string) {
 		cfg, err := config.ParseFlags(args)
 		if err != nil {
@@ -85,24 +86,18 @@ var RerunCmd = &Command{
 			os.Exit(1)
 		}
 
-		entry, err := history.Show(idx)
+		entry, err := history.Get(idx)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 			os.Exit(1)
 		}
 
-		// Restore the full request config from history
+		// Restore request metadata from history (headers/body/auth are not stored for security)
 		cfg := &config.Config{
-			Method:      entry.Method,
-			URL:         entry.URL,
-			Headers:     make(map[string]string),
-			Body:        entry.Body,
-			BearerToken: entry.BearerToken,
-			BasicAuth:   entry.BasicAuth,
-			Timeout:     30 * time.Second,
-		}
-		for k, v := range entry.Headers {
-			cfg.Headers[k] = v
+			Method:  entry.Method,
+			URL:     entry.URL,
+			Headers: make(map[string]string),
+			Timeout: 30 * time.Second,
 		}
 
 		// Apply any runtime overrides from flags

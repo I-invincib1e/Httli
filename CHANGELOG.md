@@ -4,6 +4,30 @@ All notable changes to Httli are documented here.
 
 ---
 
+## [v1.2.0] — 2026-12-16
+
+Security hardening, CI exit-code fixes, release automation, and launch polish.
+
+### 🔒 Security & Secret Handling
+
+- **Metadata-only history by default** — `history.json` now records only `timestamp`, `method`, sanitized `url`, `status`, and `duration_ms` with `0600` file permissions. Auth headers, bearer tokens, basic auth credentials, and request bodies are no longer persisted to disk, and URL userinfo / sensitive query parameters are redacted.
+- **`--no-history` flag** — Skip recording request history altogether for sensitive calls.
+- **Placeholder enforcement in collections** — `collection save`, `collection update`, `collection import`, and `collection export` reject literal credentials in `--bearer`, `--auth`, sensitive headers (`Authorization`, `X-API-Key`, `Cookie`, etc.), URL userinfo/query parameters, and sensitive JSON body fields, requiring `{{VAR}}` placeholders instead.
+- **Private per-run temp directory in `run-all`** — Replaced the shared `os.TempDir()/httli_last_body.json` file with a private per-run `0700` temp directory and `0600` response body file, cleaned up on exit.
+- **No in-place mutation of `cfg.Headers`** — `client.ExecuteRequest` builds request headers into a local map without mutating the caller's config.
+
+### 🐛 CI Behavior
+
+- **`run-all --fail-fast` returns nonzero on failure** — Stopping on a failed HTTP response (`>= 400`) now exits `22` and stopping on a network/config error exits `1`, even when `--fail` is not passed separately.
+- **CLI-level integration tests** — Added `cmd/cli_test.go` executing the compiled `httli` binary against local `httptest` servers to verify `--fail-fast`, `--fail`, `--no-history`, metadata-only history, placeholder enforcement, and temp file cleanup.
+
+### 🚀 Release & Polish
+
+- **Tagged release workflow & one-line installer** — Added `.github/workflows/release.yml` to build, smoke-test, checksum, and publish Linux, macOS, and Windows archives on `v*` tags, plus `install.sh` for one-command macOS/Linux installation.
+- **Fresh live demo & accurate branding** — Captured a new unclipped `screenshot.png` from the actual `httli` binary using dummy credentials, and standardized copy on "single Go binary" instead of "zero-dependency."
+
+---
+
 ## [v1.1.0] — 2026-04-01
 
 This release is a **stability and reliability overhaul**. Every critical bug from the original codebase has been fixed, the data model has been expanded, a full test suite has been added, and several developer-experience enhancements have been shipped alongside the fixes.

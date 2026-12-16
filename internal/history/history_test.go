@@ -1,0 +1,130 @@
+package history
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+
+	"github.com/I-invincib1e/httli/internal/config"
+)
+
+func setupLocalHistoryDir(t *testing.T) string {
+	t.Helper()
+	tmpDir := t.TempDir()
+	httliDir := filepath.Join(tmpDir, ".httli")
+	if err := os.MkdirAll(httliDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(tmpDir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chdir(origWD)
+	})
+	return filepath.Join(httliDir, "history.json")
+}
+
+func TestRecord_MetadataOnlyAndSanitized(t *testing.T) {
+	histFile := setupLocalHistoryDir(t)
+
+	cfg := &config.Config{
+		Method:      "POST",
+		URL:         "https://user:superpass@api.example.com/login?page=2&api_key=secret_key_val",
+		Headers:     map[string]string{"Authorization": "Bearer super_secret_token", "X-API-Key": "another_secret"},
+		Body:        `{"password":"my_plaintext_password"}`,
+		BearerToken: "super_secret_token",
+		BasicAuth:   "user:superpass",
+	}
+
+	Record(cfg, 200, 42)
+
+	rawBytes, err := os.ReadFile(histFile)
+	if err != nil {
+		t.Fatalf("expected history.json to be written: %v", err)
+	}
+	raw := string(rawBytes)
+
+	for _, forbidden := range []string{
+		"super_secret_token",
+		"another_secret",
+		"my_plaintext_password",
+		"superpass",
+		"secret_key_val",
+		`"headers"`,
+		`"body"`,
+		`"bearer_token"`,
+		`"basic_auth"`,
+	} {
+		if strings.Contains(raw, forbidden) {
+			t.Errorf("history.json unexpectedly contains %q:\n%s", forbidden, raw)
+		}
+	}
+
+	var entries []Entry
+	if err := json.Unmarshal(rawBytes, &entries); err != nil {
+		t.Fatalf("invalid JSON in history.json: %v", err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("expected 1 entry, got %d", len(entries))
+	}
+	wantURL := "https://api.example.com/login?page=2&api_key=REDACTED"
+	if entries[0].URL != wantURL {
+		t.Errorf("URL = %q, want %q", entries[0].URL, wantURL)
+	}
+	if entries[0].Method != "POST" || entries[0].Status != 200 || entries[0].DurationMs != 42 {
+		t.Errorf("unexpected metadata entry: %+v", entries[0])
+	}
+
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(histFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if perm := info.Mode().Perm(); perm != 0600 {
+			t.Errorf("expected 0600 permissions on history.json, got %o", perm)
+		}
+	}
+}
+
+func TestRecord_NoHistorySkipsWriting(t *testing.T) {
+	histFile := setupLocalHistoryDir(t)
+
+	cfg := &config.Config{
+		Method:    "GET",
+		URL:       "https://api.example.com/secret-endpoint",
+		NoHistory: true,
+	}
+	Record(cfg, 200, 10)
+
+	if _, err := os.Stat(histFile); !os.IsNotExist(err) {
+		t.Fatalf("expected history.json not to exist when NoHistory=true, stat err=%v", err)
+	}
+}
+
+func TestGetAndClear(t *testing.T) {
+	setupLocalHistoryDir(t)
+
+	Record(&config.Config{Method: "GET", URL: "https://api.example.com/one"}, 200, 15)
+	entry, err := Get(1)
+	if err != nil {
+		t.Fatalf("Get(1) failed: %v", err)
+	}
+	if entry.URL != "https://api.example.com/one" {
+		t.Errorf("unexpected entry URL: %q", entry.URL)
+	}
+
+	if err := Clear(); err != nil {
+		t.Fatalf("Clear() failed: %v", err)
+	}
+	// Clear should be idempotent
+	if err := Clear(); err != nil {
+		t.Fatalf("second Clear() failed: %v", err)
+	}
+}
