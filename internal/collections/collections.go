@@ -32,6 +32,8 @@ type RequestData struct {
 	RetryDelay      int               `json:"retry_delay,omitempty"`
 	RetryBackoff    bool              `json:"retry_backoff,omitempty"`
 	Stream          bool              `json:"stream,omitempty"`
+	Assert          []string          `json:"assert,omitempty"`
+	Capture         []string          `json:"capture,omitempty"`
 	Description     string            `json:"description,omitempty"`
 	CreatedAt       string            `json:"created_at,omitempty"`
 	UpdatedAt       string            `json:"updated_at,omitempty"`
@@ -105,6 +107,8 @@ func configToRequestData(cfg *config.Config) RequestData {
 		RetryDelay:      cfg.RetryDelay,
 		RetryBackoff:    cfg.RetryBackoff,
 		Stream:          cfg.Stream,
+		Assert:          append([]string(nil), cfg.Assert...),
+		Capture:         append([]string(nil), cfg.Capture...),
 	}
 	if cfg.Timeout > 0 {
 		rd.TimeoutStr = cfg.Timeout.String()
@@ -126,6 +130,8 @@ func requestDataToConfig(req RequestData) *config.Config {
 		RetryDelay:      req.RetryDelay,
 		RetryBackoff:    req.RetryBackoff,
 		Stream:          req.Stream,
+		Assert:          append([]string(nil), req.Assert...),
+		Capture:         append([]string(nil), req.Capture...),
 		Timeout:         30 * time.Second, // safe default
 	}
 	// Parse stored timeout string (e.g. "10s", "1m")

@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"strings"
 
@@ -202,7 +203,85 @@ func init() {
 	CollectionCmd.AddCommand(CollectionExportCmd)
 	CollectionCmd.AddCommand(CollectionDescribeCmd)
 	CollectionCmd.AddCommand(CollectionImportCmd)
+	CollectionCmd.AddCommand(CollectionImportCurlCmd)
+	CollectionCmd.AddCommand(CollectionSkillCmd)
 	RootCmd.AddCommand(CollectionCmd)
+	RootCmd.AddCommand(ImportCurlCmd)
+}
+
+var CollectionImportCurlCmd = &Command{
+	Use:   "import-curl",
+	Short: "Save a pasted curl command with auto-sanitized {{VAR}} placeholders",
+	Long: `Parse a curl command from arguments or stdin, convert literal credentials into
+{{VAR}} placeholders automatically, and save it into your collection.
+
+Examples:
+  httli import-curl auth/login "curl -X POST https://api.example.com/login -H 'Authorization: Bearer secret' -d '{\"password\":\"pw\"}'"
+  pbpaste | httli import-curl users/me`,
+	Run: runImportCurlCommand,
+}
+
+var ImportCurlCmd = &Command{
+	Use:   "import-curl",
+	Short: "Import a curl command into collections with auto-sanitized secrets",
+	Long:  CollectionImportCurlCmd.Long,
+	Run:   runImportCurlCommand,
+}
+
+func runImportCurlCommand(args []string) {
+	if len(args) < 1 {
+		fmt.Fprintf(os.Stderr, "Usage: httli import-curl <name> [\"curl ...\"] (or pipe curl via stdin)\n")
+		os.Exit(1)
+	}
+	name := args[0]
+	rawCmd := ""
+	if len(args) > 1 {
+		rawCmd = strings.Join(args[1:], " ")
+	} else {
+		stdinBytes, err := io.ReadAll(os.Stdin)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error reading stdin: %v\n", err)
+			os.Exit(1)
+		}
+		rawCmd = string(stdinBytes)
+	}
+
+	placeholders, err := collections.ImportCurlCommand(name, rawCmd)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		os.Exit(1)
+	}
+
+	fmt.Printf("Successfully imported '%s'\n", name)
+	if len(placeholders) > 0 {
+		wrapped := make([]string, 0, len(placeholders))
+		for _, p := range placeholders {
+			wrapped = append(wrapped, "{{"+p+"}}")
+		}
+		fmt.Printf("Sanitized credentials into placeholders: %s\n", strings.Join(wrapped, ", "))
+		fmt.Printf("Add values to .env before running: %s\n", strings.Join(placeholders, ", "))
+	}
+	os.Exit(0)
+}
+
+var CollectionSkillCmd = &Command{
+	Use:   "skill",
+	Short: "Generate a compact markdown cheat-sheet for AI coding agents",
+	Long: `Print a token-efficient markdown reference of saved collections, placeholders, and safe flags
+so AI coding agents can invoke your APIs cleanly without MCP schema overhead.`,
+	Run: func(args []string) {
+		prefix := ""
+		if len(args) > 0 {
+			prefix = args[0]
+		}
+		md, err := collections.BuildSkillMarkdown(prefix)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Print(md)
+		os.Exit(0)
+	},
 }
 
 var CollectionDescribeCmd = &Command{

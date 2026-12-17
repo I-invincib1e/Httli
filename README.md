@@ -139,6 +139,9 @@ echo '{"key":"val"}' | httli -m POST -u https://api.example.com/data -d @-
 | `httli collection describe <name> <text>` | Annotate a saved request |
 | `httli collection export <file>` | Export collections to JSON |
 | `httli collection import <file>` | Import collections from JSON |
+| `httli import-curl <name> ["curl..."]` | Import a curl snippet, auto-sanitizing literals into `{{VAR}}` placeholders |
+| `httli collection skill [prefix]` | Emit a compact markdown reference of saved endpoints for AI agents |
+| `httli diff <A> [B]` | Compare two endpoints, collections, or `--envs a,b` |
 | `httli history` | View request history (last 50) |
 | `httli history show <n>` | Inspect history entry details |
 | `httli history clear` | Clear all history |
@@ -173,6 +176,8 @@ echo '{"key":"val"}' | httli -m POST -u https://api.example.com/data -d @-
 | `-o` | `--output` | Save response body to file *(always runs, even with `--raw`)* |
 | `-x` | `--extract` | Extract a field from JSON response using dot notation (`.data.token`, `.items[0].id`; streams per-event when `--stream` or `text/event-stream`) |
 | | `--stream` | Incrementally stream SSE, NDJSON, or chunked responses (auto-enabled on `text/event-stream`) with separate `TTFB` / `TTFE` / `TTFT` metrics |
+| | `--shape` | Summarize JSON schema structure instead of printing large payloads |
+| | `--max-bytes` | Cap stdout response preview bytes (keeps `--format json` valid with `_truncated`) |
 | | `--format json` | Output structured JSON (`duration_ms`, `ttfb_ms`, `headers`, `body`, or NDJSON events when streaming) for piping to `jq` |
 | | `--raw` | Print raw body only — no colors, headers, or formatting |
 | `-s` | `--status-only` | Print only the numeric status code |
@@ -186,8 +191,12 @@ echo '{"key":"val"}' | httli -m POST -u https://api.example.com/data -d @-
 |-------|------|-------------|
 | `-F` | `--fail` | Exit `22` on HTTP 4xx/5xx (curl convention) |
 | | `--fail-fast` | Stop `run-all` batch on first error and exit nonzero (`22` on HTTP 4xx/5xx, `1` on request error) |
+| | `--assert` | Assert status, timing, or JSON path (`status=200`, `ttfb_ms<500`, `.ok==true`; repeatable) |
+| | `--capture` | Capture response field into in-memory env var for `run-all` chaining (`TOKEN=.data.token`; repeatable) |
+| | `--read-only` | Restrict execution to `GET`, `HEAD`, and `OPTIONS` |
+| | `--allow-hosts` | Comma-separated host allowlist (overrides `HTTLI_ALLOWED_HOSTS`) |
 | | `--no-history` | Do not record this request in history |
-| `-r` | `--retry` | Number of retries on network error or 5xx |
+| `-r` | `--retry` | Number of retries on network error, `429` (`Retry-After`), or `5xx` |
 | | `--retry-delay` | Seconds between retries (default: `2`) |
 | | `--retry-backoff` | Opt-in exponential backoff — delay doubles each attempt, capped at 30s |
 | | `--dry-run` | Print resolved request without making a network call |
@@ -458,6 +467,69 @@ httli -u https://api.example.com/logs/live --stream -o live.log
 
 ---
 
+## 🎯 Agent Ergonomics, Chaining & Diffing
+
+### Token-efficient inspection (`--shape`, `--max-bytes`, HTML error digest)
+
+```bash
+# Discover JSON structure in ~30 tokens before extracting exact paths
+httli -u https://api.example.com/users --shape -q
+# → {items: [{email: string, id: number, role?: null|string}] (len=40), next_cursor: string}
+
+# Keep agent/CI stdout bounded (still valid JSON; full body still saved with -o)
+httli -u https://api.example.com/users --format json --max-bytes 1200 -o users.json
+```
+
+Oversized HTML error pages (e.g. `502 Bad Gateway` proxy pages) are automatically condensed to `[HTML 502: 502 Bad Gateway] — ...` unless `--raw` is used.
+
+### Safe execution & rate-limit resilience
+
+```bash
+# Restrict autonomous runs to read-only methods and approved hosts (including redirects)
+HTTLI_ALLOWED_HOSTS="api.example.com,*.internal.example" \
+  httli collection run users/me --read-only
+
+# Retries handle HTTP 429 Too Many Requests and honor Retry-After headers automatically
+httli -u https://api.openai.com/v1/models -b '{{OPENAI_KEY}}' --retry 2 -v
+```
+
+### Multi-step chaining (`--capture`) & semantic checks (`--assert`)
+
+```bash
+# Step 1: log in, assert status & JSON body, capture JWT into process memory only
+httli collection save auth/login -m POST -u {{BASE_URL}}/login \
+  -d '{"user":"demo","password":"{{PASS}}"}' \
+  --assert status=200 --assert .ok==true --capture API_TOKEN=.session.jwt
+
+# Step 2: reuse captured token in-memory cleanly (never written to disk)
+httli collection save users/me -u {{BASE_URL}}/me -b '{{API_TOKEN}}' \
+  --assert status=200 --assert ttfb_ms<500 --assert .user.role==admin
+
+httli collection run-all --fail-fast
+```
+
+### Diffing endpoints or environments (`httli diff`)
+
+```bash
+# Compare the same collection across staging and prod (.env.staging vs .env.prod)
+httli diff ops/health --envs staging,prod
+
+# Compare two URLs and fail CI on status or JSON body differences
+httli diff https://v1.api.example.com/users https://v2.api.example.com/users --format json --fail-on-diff
+```
+
+### Auto-sanitizing curl import & agent skill export
+
+```bash
+# Paste or pipe curl commands — literal tokens, API keys, cookies & JSON passwords become {{VAR}} placeholders
+httli import-curl ai/chat "curl -X POST https://api.example.com/chat -H 'Authorization: Bearer sk-...' -d '{\"stream\":true}'"
+
+# Print a compact markdown reference of saved collections for AI coding agents
+httli collection skill
+```
+
+---
+
 ## 🤖 Scripting & CI
 
 Httli is designed for headless use in scripts and pipelines.
@@ -556,26 +628,32 @@ httli/
 │   ├── httli/main.go           # Binary entry point
 │   ├── root.go                 # Command dispatcher (recursive, N-depth)
 │   ├── request.go              # httli [flags] / request send
-│   ├── collection.go           # collection save/update/run/list/describe/export/import
-│   ├── collection_runall.go    # collection run-all (batch execution)
+│   ├── collection.go           # collection save/update/run/list/describe/export/import/import-curl/skill
+│   ├── collection_runall.go    # collection run-all (batch execution & in-memory capture)
+│   ├── diff.go                 # diff command (endpoint & isolated env comparison)
 │   ├── history.go              # history / rerun
 │   ├── env.go                  # env list
 │   ├── completion.go           # shell autocomplete
 │   └── version.go              # version
 ├── internal/
 │   ├── client/                 # HTTP execution & streaming engine
-│   │   ├── client.go           # ExecuteRequestWithStream, retry loop, backoff, auth
+│   │   ├── client.go           # ExecuteRequestWithStream, retry/429 Retry-After, policy checks
 │   │   └── stream.go           # SSE / NDJSON / raw incremental stream reader & TTFB/TTFE/TTFT tracking
-│   ├── config/                 # Flag parsing, env var, and secret-safety system
+│   ├── config/                 # Flag parsing, env var, policy, and secret-safety system
 │   │   ├── config.go           # Config struct, ParseFlags, ApplyOverrides
-│   │   ├── env.go              # LoadEnv, Interpolate ({{VAR}} system)
+│   │   ├── env.go              # LoadEnv, BuildEnvMap, Interpolate ({{VAR}} system)
 │   │   ├── global.go           # Global config (default env)
+│   │   ├── policy.go           # --read-only, HTTLI_ALLOWED_HOSTS, capture/assert parsing
 │   │   └── secrets.go          # Placeholder validation and URL sanitization
-│   ├── collections/            # Collection storage (save/get/list/import/export)
-│   │   └── collections.go
+│   ├── collections/            # Collection storage, curl sanitization, & skill export
+│   │   ├── collections.go
+│   │   └── curl.go
 │   ├── history/                # Request history (record/load/list/show/clear)
 │   │   └── history.go
-│   ├── output/                 # Response & stream rendering (pretty/raw/json/extract)
+│   ├── output/                 # Response, stream, diff, and agent rendering
+│   │   ├── agent.go            # --shape, --max-bytes, HTML error digest
+│   │   ├── assertions.go       # --assert evaluation & --capture extraction
+│   │   ├── diff.go             # Structural JSON & text response diffing
 │   │   ├── output.go
 │   │   └── stream.go           # StreamRenderer & protocol-specific metric formatting
 │   ├── storage/                # Path resolution (project-local vs global)

@@ -3,6 +3,7 @@ package client
 import (
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -236,5 +237,65 @@ func TestExecuteRequest_DurationIncludesBodyRead_And_TTFB(t *testing.T) {
 	}
 	if resp.TTFB >= resp.Duration {
 		t.Errorf("expected TTFB (%v) < Duration (%v)", resp.TTFB, resp.Duration)
+	}
+}
+
+func TestExecuteRequest_429_HonorsRetryAfterAndReadOnlyAndAllowlist(t *testing.T) {
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if calls == 1 {
+			w.Header().Set("Retry-After", "0")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":"rate limited"}`))
+			return
+		}
+		w.WriteHeader(200)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+
+	cfg := makeConfig(srv.URL)
+	cfg.Retry = 1
+	cfg.RetryDelay = 10 // Retry-After: 0 should override the 10s default delay
+	resp, err := ExecuteRequest(cfg)
+	if err != nil {
+		t.Fatalf("unexpected error on 429 retry: %v", err)
+	}
+	if resp.StatusCode != 200 || calls != 2 {
+		t.Fatalf("expected 429 retry -> 200 on attempt 2, got status=%d calls=%d", resp.StatusCode, calls)
+	}
+
+	// ReadOnly blocks POST without touching network
+	postCfg := makeConfig(srv.URL)
+	postCfg.Method = "POST"
+	postCfg.ReadOnly = true
+	if _, err := ExecuteRequest(postCfg); err == nil {
+		t.Fatal("expected --read-only to block POST")
+	}
+
+	// Host allowlist blocks unapproved host and blocks cross-host redirect
+	blockedCfg := makeConfig(srv.URL)
+	blockedCfg.AllowedHosts = "api.allowed.example"
+	if _, err := ExecuteRequest(blockedCfg); err == nil {
+		t.Fatal("expected host allowlist to reject server host")
+	}
+
+	extSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(200)
+	}))
+	defer extSrv.Close()
+
+	redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, extSrv.URL+"/leak", http.StatusFound)
+	}))
+	defer redirSrv.Close()
+
+	redirHost := strings.TrimPrefix(redirSrv.URL, "http://")
+	redirCfg := makeConfig(redirSrv.URL)
+	redirCfg.FollowRedirects = true
+	redirCfg.AllowedHosts = redirHost
+	if _, err := ExecuteRequest(redirCfg); err == nil {
+		t.Fatal("expected redirect to non-allowlisted host to be blocked")
 	}
 }

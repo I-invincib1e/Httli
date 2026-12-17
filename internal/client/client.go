@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"os"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -57,8 +58,12 @@ func buildHeaders(cfg *config.Config) (map[string]string, error) {
 	return headers, nil
 }
 
-// maxBackoffDelay caps exponential backoff at 30 seconds
-const maxBackoffDelay = 30 * time.Second
+const (
+	// maxBackoffDelay caps exponential backoff at 30 seconds
+	maxBackoffDelay = 30 * time.Second
+	// maxRetryAfter caps server Retry-After sleeps at 60 seconds
+	maxRetryAfter = 60 * time.Second
+)
 
 // normalizeRuntimeURL adds http:// if the user passed host:port/path without a URL scheme.
 func normalizeRuntimeURL(rawURL string) string {
@@ -79,12 +84,15 @@ func ExecuteRequest(cfg *config.Config) (*Response, error) {
 // ExecuteRequestWithStream executes an HTTP request and streams incrementally when cb != nil
 // and either cfg.Stream is enabled or the server responds with text/event-stream (status < 400).
 func ExecuteRequestWithStream(ctx context.Context, cfg *config.Config, cb *StreamCallbacks) (*Response, error) {
+	targetURL := normalizeRuntimeURL(cfg.URL)
+	if err := config.CheckRequestPolicy(cfg, targetURL); err != nil {
+		return nil, err
+	}
+
 	reqHeaders, err := buildHeaders(cfg)
 	if err != nil {
 		return nil, err
 	}
-
-	targetURL := normalizeRuntimeURL(cfg.URL)
 
 	var transport http.RoundTripper
 	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
@@ -95,9 +103,17 @@ func ExecuteRequestWithStream(ctx context.Context, cfg *config.Config, cb *Strea
 		transport = tr
 	}
 	httpClient := &http.Client{Transport: transport}
+	allowedHosts := config.EffectiveAllowedHosts(cfg)
 	if !cfg.FollowRedirects {
 		httpClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 			return http.ErrUseLastResponse
+		}
+	} else if allowedHosts != "" {
+		httpClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return fmt.Errorf("stopped after 10 redirects")
+			}
+			return config.CheckHostAllowed(req.URL.Host, allowedHosts)
 		}
 	}
 
@@ -174,7 +190,9 @@ func ExecuteRequestWithStream(ctx context.Context, cfg *config.Config, cb *Strea
 				if cfg.Verbose {
 					fmt.Fprintf(os.Stderr, "  ↻ Retry %d/%d in %s (network error: %v)\n", i+1, retries, delay, lastErr)
 				}
-				time.Sleep(delay)
+				if sleepErr := sleepWithContext(ctx, delay); sleepErr != nil {
+					return nil, config.SanitizeError(sleepErr)
+				}
 			}
 			continue
 		}
@@ -245,21 +263,30 @@ func ExecuteRequestWithStream(ctx context.Context, cfg *config.Config, cb *Strea
 			BytesRead:  int64(len(bodyBytes)),
 		}
 
-		// Non-5xx: return immediately (success or 4xx)
-		if resp.StatusCode < 500 {
+		shouldRetry := resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests
+		if !shouldRetry {
 			return thisResp, nil
 		}
 
-		// 5xx: save as lastResp and retry if attempts remain
+		// Retryable status (5xx or 429): save as lastResp and retry if attempts remain
 		lastResp = thisResp
 		lastErr = nil // we have a real response, not a network error
 
 		if i < retries {
 			delay := calcDelay(baseDelay, i, cfg.RetryBackoff)
-			if cfg.Verbose {
-				fmt.Fprintf(os.Stderr, "  ↻ Retry %d/%d in %s (HTTP %d)\n", i+1, retries, delay, resp.StatusCode)
+			source := fmt.Sprintf("HTTP %d", resp.StatusCode)
+			if resp.StatusCode == http.StatusTooManyRequests {
+				if ra, ok := parseRetryAfter(resp.Header.Get("Retry-After"), time.Now()); ok {
+					delay = ra
+					source = "HTTP 429 Retry-After"
+				}
 			}
-			time.Sleep(delay)
+			if cfg.Verbose {
+				fmt.Fprintf(os.Stderr, "  ↻ Retry %d/%d in %s (%s)\n", i+1, retries, delay, source)
+			}
+			if sleepErr := sleepWithContext(ctx, delay); sleepErr != nil {
+				return nil, config.SanitizeError(sleepErr)
+			}
 		}
 	}
 
@@ -288,4 +315,47 @@ func calcDelay(baseDelay time.Duration, attempt int, backoff bool) time.Duration
 		}
 	}
 	return delay
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+// parseRetryAfter parses HTTP Retry-After header values (delay-seconds or HTTP-date).
+func parseRetryAfter(headerVal string, now time.Time) (time.Duration, bool) {
+	v := strings.TrimSpace(headerVal)
+	if v == "" {
+		return 0, false
+	}
+	if secs, err := strconv.Atoi(v); err == nil {
+		if secs < 0 {
+			return 0, false
+		}
+		d := time.Duration(secs) * time.Second
+		if d > maxRetryAfter {
+			d = maxRetryAfter
+		}
+		return d, true
+	}
+	if t, err := http.ParseTime(v); err == nil {
+		d := t.Sub(now)
+		if d < 0 {
+			d = 0
+		}
+		if d > maxRetryAfter {
+			d = maxRetryAfter
+		}
+		return d, true
+	}
+	return 0, false
 }

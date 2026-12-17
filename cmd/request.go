@@ -52,6 +52,11 @@ func executeAndRender(cfg *config.Config) int {
 		return 1
 	}
 
+	if err := config.CheckRequestPolicy(cfg, cfg.URL); err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		return 1
+	}
+
 	st := styles.New()
 
 	if cfg.Verbose {
@@ -87,6 +92,26 @@ func executeAndRender(cfg *config.Config) int {
 		if err := output.DisplayResponse(cfg, resp, st); err != nil {
 			fmt.Fprintf(os.Stderr, "Error displaying response: %v\n", err)
 			return 1
+		}
+	}
+
+	if len(cfg.Assert) > 0 {
+		if err := output.EvaluateAssertions(resp, cfg.Assert); err != nil {
+			fmt.Fprintf(os.Stderr, "Assertion failed: %v\n", err)
+			return 1
+		}
+	}
+
+	if len(cfg.Capture) > 0 {
+		captured, err := output.ExtractCaptures(resp, cfg.Capture)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error capturing variable: %v\n", err)
+			return 1
+		}
+		for k := range captured {
+			if cfg.Verbose {
+				fmt.Fprintf(os.Stderr, "Captured variable: %s\n", k)
+			}
 		}
 	}
 

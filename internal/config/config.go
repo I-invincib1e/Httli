@@ -33,6 +33,8 @@ type Config struct {
 	DryRun           bool
 	NoHistory        bool
 	Stream           bool
+	ReadOnly         bool
+	AllowedHosts     string
 
 	// Output control flags
 	Format   string // "json" for structured output, "" for pretty
@@ -40,29 +42,50 @@ type Config struct {
 	FailFast bool   // stop batch execution on first error
 	Raw      bool   // output raw body only, no chrome
 	Extract  string // dot-notation path to extract from JSON response
+	Shape    bool   // summarize JSON structure instead of printing full payload
+	MaxBytes int    // cap response output bytes for token budgets
+
+	// Workflow assertions & in-memory captures
+	Assert  []string
+	Capture []string
 
 	// SetFlags tracks which long flag names were explicitly passed on the CLI.
 	SetFlags map[string]bool `json:"-"`
 }
 
-// InterpolateAll substitutes all {{VAR}} templating in the Config using Env vars.
+// InterpolateAll substitutes all {{VAR}} templating in the Config using OS env vars.
 func (c *Config) InterpolateAll() error {
+	return c.InterpolateAllWithLookup(os.LookupEnv)
+}
+
+// InterpolateAllWithLookup substitutes {{VAR}} templates using the provided lookup function.
+func (c *Config) InterpolateAllWithLookup(lookup func(string) (string, bool)) error {
 	var err error
-	c.URL, err = Interpolate(c.URL, c.IgnoreMissingEnv)
-	if err != nil { return err }
+	c.URL, err = InterpolateWithLookup(c.URL, c.IgnoreMissingEnv, lookup)
+	if err != nil {
+		return err
+	}
 
-	c.Body, err = Interpolate(c.Body, c.IgnoreMissingEnv)
-	if err != nil { return err }
+	c.Body, err = InterpolateWithLookup(c.Body, c.IgnoreMissingEnv, lookup)
+	if err != nil {
+		return err
+	}
 
-	c.BearerToken, err = Interpolate(c.BearerToken, c.IgnoreMissingEnv)
-	if err != nil { return err }
+	c.BearerToken, err = InterpolateWithLookup(c.BearerToken, c.IgnoreMissingEnv, lookup)
+	if err != nil {
+		return err
+	}
 
-	c.BasicAuth, err = Interpolate(c.BasicAuth, c.IgnoreMissingEnv)
-	if err != nil { return err }
+	c.BasicAuth, err = InterpolateWithLookup(c.BasicAuth, c.IgnoreMissingEnv, lookup)
+	if err != nil {
+		return err
+	}
 
 	for k, v := range c.Headers {
-		c.Headers[k], err = Interpolate(v, c.IgnoreMissingEnv)
-		if err != nil { return err }
+		c.Headers[k], err = InterpolateWithLookup(v, c.IgnoreMissingEnv, lookup)
+		if err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -127,6 +150,24 @@ func (c *Config) ApplyOverrides(runCfg *Config) {
 		if runCfg.HasFlag("stream") {
 			c.Stream = runCfg.Stream
 		}
+		if runCfg.HasFlag("read-only") {
+			c.ReadOnly = runCfg.ReadOnly
+		}
+		if runCfg.HasFlag("allow-hosts") {
+			c.AllowedHosts = runCfg.AllowedHosts
+		}
+		if runCfg.HasFlag("shape") {
+			c.Shape = runCfg.Shape
+		}
+		if runCfg.HasFlag("max-bytes") {
+			c.MaxBytes = runCfg.MaxBytes
+		}
+		if runCfg.HasFlag("assert") {
+			c.Assert = append([]string(nil), runCfg.Assert...)
+		}
+		if runCfg.HasFlag("capture") {
+			c.Capture = append([]string(nil), runCfg.Capture...)
+		}
 		if runCfg.HasFlag("output") {
 			c.OutputFile = runCfg.OutputFile
 		}
@@ -182,6 +223,20 @@ func (c *Config) ApplyOverrides(runCfg *Config) {
 	c.Silent = runCfg.Silent
 	c.NoHistory = runCfg.NoHistory
 	c.Stream = runCfg.Stream
+	c.ReadOnly = runCfg.ReadOnly
+	c.Shape = runCfg.Shape
+	if runCfg.AllowedHosts != "" {
+		c.AllowedHosts = runCfg.AllowedHosts
+	}
+	if runCfg.MaxBytes > 0 {
+		c.MaxBytes = runCfg.MaxBytes
+	}
+	if len(runCfg.Assert) > 0 {
+		c.Assert = append([]string(nil), runCfg.Assert...)
+	}
+	if len(runCfg.Capture) > 0 {
+		c.Capture = append([]string(nil), runCfg.Capture...)
+	}
 
 	if runCfg.OutputFile != "" {
 		c.OutputFile = runCfg.OutputFile
@@ -221,13 +276,22 @@ func (c *Config) ApplyOverrides(runCfg *Config) {
 // (e.g. collection run, rerun) must call cfg.InterpolateAll() explicitly.
 // Direct requests (request send) call InterpolateAll() in the command layer.
 func ParseFlags(args []string) (*Config, error) {
+	return parseFlagsWithOptions(args, true)
+}
+
+// ParseFlagsNoEnv parses CLI flags without mutating process env vars via .env loading.
+func ParseFlagsNoEnv(args []string) (*Config, error) {
+	return parseFlagsWithOptions(args, false)
+}
+
+func parseFlagsWithOptions(args []string, loadEnv bool) (*Config, error) {
 	var method, url, body, bodyFile, bearerToken, basicAuth, outputFile, env string
-	var format, extract string
-	var headerFlags stringSliceFlag
+	var format, extract, allowHosts string
+	var headerFlags, assertFlags, captureFlags stringSliceFlag
 	var timeout time.Duration
-	var retry, retryDelay int
-	var followRedirects, silent, quiet, verbose, statusOnly, ignoreMissingEnv, dryRun, noHistory, stream bool
-	var fail, failFast, raw, retryBackoff bool
+	var retry, retryDelay, maxBytes int
+	var followRedirects, silent, quiet, verbose, statusOnly, ignoreMissingEnv, dryRun, noHistory, stream, readOnly bool
+	var fail, failFast, raw, retryBackoff, shape bool
 
 	fs := flag.NewFlagSet("httli", flag.ContinueOnError)
 	fs.Usage = PrintUsage
@@ -274,6 +338,8 @@ func ParseFlags(args []string) (*Config, error) {
 	fs.BoolVar(&dryRun, "dry-run", false, "Print request without execution")
 	fs.BoolVar(&noHistory, "no-history", false, "Do not record this request in history")
 	fs.BoolVar(&stream, "stream", false, "Stream response incrementally (SSE, NDJSON, or raw chunks)")
+	fs.BoolVar(&readOnly, "read-only", false, "Only permit GET, HEAD, and OPTIONS requests")
+	fs.StringVar(&allowHosts, "allow-hosts", "", "Comma-separated allowed host patterns (overrides HTTLI_ALLOWED_HOSTS)")
 
 	// Output control flags
 	fs.StringVar(&format, "format", "", "Output format: 'json' for structured output")
@@ -281,6 +347,12 @@ func ParseFlags(args []string) (*Config, error) {
 	fs.BoolVar(&failFast, "fail-fast", false, "Stop batch execution on first error (for run-all)")
 	fs.BoolVar(&raw, "raw", false, "Output raw response body only (no headers, colors, or formatting)")
 	registerStr("x", "extract", &extract, "", "Extract a value from JSON response (dot notation: .data.token)")
+	fs.BoolVar(&shape, "shape", false, "Summarize JSON response structure instead of printing full payload")
+	fs.IntVar(&maxBytes, "max-bytes", 0, "Cap stdout response preview size in bytes")
+
+	// Chaining & contract flags
+	fs.Var(&assertFlags, "assert", "Assert condition on response (repeatable: status=200, .ok==true)")
+	fs.Var(&captureFlags, "capture", "Capture response value into in-memory env var (repeatable: TOKEN=.data.token)")
 
 	if err := fs.Parse(args); err != nil {
 		if err == flag.ErrHelp {
@@ -309,7 +381,9 @@ func ParseFlags(args []string) (*Config, error) {
 	if env == "" && Global.DefaultEnv != "" {
 		env = Global.DefaultEnv
 	}
-	LoadEnv(env)
+	if loadEnv {
+		LoadEnv(env)
+	}
 
 	// Handle @- (stdin) and @file body syntax
 	finalBody := body
@@ -339,6 +413,20 @@ func ParseFlags(args []string) (*Config, error) {
 		return nil, err
 	}
 
+	if maxBytes < 0 {
+		return nil, fmt.Errorf("--max-bytes cannot be negative")
+	}
+	for _, expr := range assertFlags {
+		if err := ValidateAssertExpr(expr); err != nil {
+			return nil, err
+		}
+	}
+	for _, spec := range captureFlags {
+		if _, _, err := ParseCaptureSpec(spec); err != nil {
+			return nil, err
+		}
+	}
+
 	cfg := &Config{
 		Method:           strings.ToUpper(method),
 		URL:              url,
@@ -362,37 +450,53 @@ func ParseFlags(args []string) (*Config, error) {
 		DryRun:           dryRun,
 		NoHistory:        noHistory,
 		Stream:           stream,
+		ReadOnly:         readOnly,
+		AllowedHosts:     allowHosts,
 		Format:           format,
 		Fail:             fail,
 		FailFast:         failFast,
 		Raw:              raw,
 		Extract:          extract,
+		Shape:            shape,
+		MaxBytes:         maxBytes,
+		Assert:           []string(assertFlags),
+		Capture:          []string(captureFlags),
 		SetFlags:         setFlags,
 	}
 
 	return cfg, nil
 }
 
+// IsValueFlag reports whether flag consumes a separate value argument on the CLI.
+func IsValueFlag(flag string) bool {
+	switch flag {
+	case "-m", "--method",
+		"-u", "--url",
+		"-d", "--data",
+		"-f", "--file",
+		"-H", "--header",
+		"-b", "--bearer",
+		"-a", "--auth",
+		"-o", "--output",
+		"-e", "--env",
+		"-t", "--timeout",
+		"-r", "--retry",
+		"--retry-delay",
+		"--allow-hosts",
+		"--format",
+		"-x", "--extract",
+		"--max-bytes",
+		"--assert",
+		"--capture":
+		return true
+	default:
+		return false
+	}
+}
+
 // SplitPositionalAndFlags extracts the first positional argument regardless of whether
 // flags appear before or after it, returning (positional, flagArgs).
 func SplitPositionalAndFlags(args []string) (string, []string) {
-	valueFlags := map[string]bool{
-		"-m": true, "--method": true,
-		"-u": true, "--url": true,
-		"-d": true, "--data": true,
-		"-f": true, "--file": true,
-		"-H": true, "--header": true,
-		"-b": true, "--bearer": true,
-		"-a": true, "--auth": true,
-		"-o": true, "--output": true,
-		"-e": true, "--env": true,
-		"-t": true, "--timeout": true,
-		"-r": true, "--retry": true,
-		"--retry-delay": true,
-		"--format":      true,
-		"-x": true, "--extract": true,
-	}
-
 	var positional string
 	var flagArgs []string
 	for i := 0; i < len(args); i++ {
@@ -403,7 +507,7 @@ func SplitPositionalAndFlags(args []string) (string, []string) {
 		}
 		if strings.HasPrefix(arg, "-") && arg != "-" {
 			flagArgs = append(flagArgs, arg)
-			if !strings.Contains(arg, "=") && valueFlags[arg] && i+1 < len(args) {
+			if !strings.Contains(arg, "=") && IsValueFlag(arg) && i+1 < len(args) {
 				i++
 				flagArgs = append(flagArgs, args[i])
 			}
@@ -554,6 +658,8 @@ func PrintRequestFlags(w io.Writer) {
 	fmt.Fprintf(w, "      --retry-backoff       Exponential backoff for retries\n")
 	fmt.Fprintf(w, "      --stream              Stream SSE, NDJSON, or raw responses with TTFB/TTFE/TTFT\n")
 	fmt.Fprintf(w, "  -x, --extract <PATH>      Extract JSON path (.choices[0].delta.content; live when streaming)\n")
+	fmt.Fprintf(w, "      --shape               Summarize JSON response structure instead of full payload\n")
+	fmt.Fprintf(w, "      --max-bytes <N>       Cap stdout response preview size in bytes\n")
 	fmt.Fprintf(w, "      --format json         Structured JSON output (or NDJSON when streaming)\n")
 	fmt.Fprintf(w, "  -o, --output <FILE>       Save response body to file\n")
 	fmt.Fprintf(w, "      --raw                 Raw response body only\n")
@@ -563,6 +669,10 @@ func PrintRequestFlags(w io.Writer) {
 	fmt.Fprintf(w, "  -v, --verbose             Show headers, request body, and TTFB\n")
 	fmt.Fprintf(w, "  -F, --fail                Exit 22 on HTTP 4xx/5xx\n")
 	fmt.Fprintf(w, "      --fail-fast           Stop batch run-all on first failure and exit nonzero\n")
+	fmt.Fprintf(w, "      --assert <EXPR>       Assert status, timing, or JSON path (repeatable: status=200)\n")
+	fmt.Fprintf(w, "      --capture <VAR=.PATH> Capture JSON path into memory for run-all (repeatable)\n")
+	fmt.Fprintf(w, "      --read-only           Restrict execution to GET, HEAD, and OPTIONS\n")
+	fmt.Fprintf(w, "      --allow-hosts <LIST>  Allowed hosts (comma-separated, overrides HTTLI_ALLOWED_HOSTS)\n")
 	fmt.Fprintf(w, "      --no-history          Do not record this request in history\n")
 	fmt.Fprintf(w, "      --dry-run             Print resolved request without executing\n")
 	fmt.Fprintf(w, "      --ignore-missing-env  Leave unresolved {{VAR}} placeholders as-is\n")
@@ -574,6 +684,8 @@ func PrintUsage() {
 	fmt.Fprintf(os.Stderr, "  httli [flags]                         Quick request mode\n")
 	fmt.Fprintf(os.Stderr, "  httli request send [flags]            Send a request\n")
 	fmt.Fprintf(os.Stderr, "  httli collection [command] [flags]    Manage saved requests\n")
+	fmt.Fprintf(os.Stderr, "  httli import-curl <name> [\"curl...\"]  Save curl command with {{VAR}} placeholders\n")
+	fmt.Fprintf(os.Stderr, "  httli diff <targetA> [targetB]        Compare endpoints or environments\n")
 	fmt.Fprintf(os.Stderr, "  httli history                         View request history\n")
 	fmt.Fprintf(os.Stderr, "  httli rerun <index> [flags]           Re-execute from history\n")
 	fmt.Fprintf(os.Stderr, "  httli env list                        Show loaded environment\n")

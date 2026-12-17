@@ -664,3 +664,103 @@ func TestCLI_Stream_SSE_AutoDetectedAndDistinctMetrics(t *testing.T) {
 		t.Fatalf("expected nonzero exit when combining --extract with unframed raw stream, got exit 0")
 	}
 }
+
+func TestCLI_Path3_AgentErgonomics_Chaining_Diff_And_CurlImport(t *testing.T) {
+	workDir, tmpRoot := setupCLIWorkspace(t)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/login":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true,"token":"captured-jwt-999"}`))
+		case "/me":
+			if r.Header.Get("Authorization") != "Bearer captured-jwt-999" {
+				w.WriteHeader(401)
+				_, _ = w.Write([]byte(`{"ok":false,"error":"unauthorized"}`))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true,"user":{"id":7,"role":"admin"}}`))
+		case "/semantic-fail":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":false,"error":"quota exceeded"}`))
+		case "/staging/info":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"env":"staging","version":1}`))
+		case "/prod/info":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"env":"prod","version":2}`))
+		case "/bad-gateway":
+			w.Header().Set("Content-Type", "text/html")
+			w.WriteHeader(502)
+			_, _ = w.Write([]byte(`<!doctype html><html><head><title>502 Bad Gateway</title></head><body><h1>502 Bad Gateway</h1><p>upstream down</p></body></html>`))
+		}
+	}))
+	defer srv.Close()
+
+	// 1. --shape + --read-only + --assert + HTML error digest
+	shapeRes := runCLI(t, workDir, tmpRoot, nil, "-u", srv.URL+"/me", "-H", "Authorization:Bearer captured-jwt-999", "--shape", "-q", "--no-history")
+	if shapeRes.ExitCode != 0 || !strings.Contains(shapeRes.Stdout, "ok: bool") || !strings.Contains(shapeRes.Stdout, "role: string") {
+		t.Fatalf("--shape failed (exit %d): stdout=%q stderr=%q", shapeRes.ExitCode, shapeRes.Stdout, shapeRes.Stderr)
+	}
+
+	roRes := runCLI(t, workDir, tmpRoot, nil, "-m", "POST", "-u", srv.URL+"/login", "--read-only", "--no-history")
+	if roRes.ExitCode == 0 || !strings.Contains(roRes.Stderr, "--read-only") {
+		t.Fatalf("expected --read-only to block POST: exit=%d stderr=%q", roRes.ExitCode, roRes.Stderr)
+	}
+
+	allowRes := runCLI(t, workDir, tmpRoot, map[string]string{"HTTLI_ALLOWED_HOSTS": "only.allowed.example"}, "-u", srv.URL+"/login", "--no-history")
+	if allowRes.ExitCode == 0 || !strings.Contains(allowRes.Stderr, "host allowlist") {
+		t.Fatalf("expected HTTLI_ALLOWED_HOSTS to reject request: exit=%d stderr=%q", allowRes.ExitCode, allowRes.Stderr)
+	}
+
+	htmlRes := runCLI(t, workDir, tmpRoot, nil, "-u", srv.URL+"/bad-gateway", "-q", "--no-history")
+	if !strings.Contains(htmlRes.Stdout, "[HTML 502: 502 Bad Gateway]") {
+		t.Fatalf("expected condensed HTML error digest, got: %q", htmlRes.Stdout)
+	}
+
+	assertFail := runCLI(t, workDir, tmpRoot, nil, "-u", srv.URL+"/semantic-fail", "--assert", "status=200", "--assert", ".ok==true", "--no-history")
+	if assertFail.ExitCode == 0 || !strings.Contains(assertFail.Stderr, "Assertion failed") {
+		t.Fatalf("expected semantic assertion failure on HTTP 200, got exit=%d stderr=%q", assertFail.ExitCode, assertFail.Stderr)
+	}
+
+	// 2. --capture + --assert chaining across collection run-all without touching disk
+	if r := runCLI(t, workDir, tmpRoot, nil, "collection", "save", "flow/01-login", "-m", "POST", "-u", srv.URL+"/login", "--assert", "status=200", "--capture", "CHAIN_TOK=.token"); r.ExitCode != 0 {
+		t.Fatalf("save flow/01 failed: %s", r.Stderr)
+	}
+	if r := runCLI(t, workDir, tmpRoot, nil, "collection", "save", "flow/02-me", "-u", srv.URL+"/me", "-b", "{{CHAIN_TOK}}", "--assert", "status=200", "--assert", ".user.role==admin"); r.ExitCode != 0 {
+		t.Fatalf("save flow/02 failed: %s", r.Stderr)
+	}
+	runAllRes := runCLI(t, workDir, tmpRoot, nil, "collection", "run-all", "flow/", "--fail-fast", "--no-history")
+	if runAllRes.ExitCode != 0 || !strings.Contains(runAllRes.Stdout, "Failed:  0") {
+		t.Fatalf("captured chain run-all failed (exit %d):\nstdout:\n%s\nstderr:\n%s", runAllRes.ExitCode, runAllRes.Stdout, runAllRes.Stderr)
+	}
+
+	// 3. httli diff across isolated .env.staging and .env.prod
+	if err := os.WriteFile(filepath.Join(workDir, ".env.staging"), []byte("BASE_URL="+srv.URL+"\nENV_PATH=staging\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workDir, ".env.prod"), []byte("BASE_URL="+srv.URL+"\nENV_PATH=prod\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if r := runCLI(t, workDir, tmpRoot, nil, "collection", "save", "ops/info", "-u", "{{BASE_URL}}/{{ENV_PATH}}/info"); r.ExitCode != 0 {
+		t.Fatalf("save ops/info failed: %s", r.Stderr)
+	}
+	diffRes := runCLI(t, workDir, tmpRoot, nil, "diff", "ops/info", "--envs", "staging,prod", "--format", "json", "--fail-on-diff", "--no-history")
+	if diffRes.ExitCode != 1 {
+		t.Fatalf("expected --fail-on-diff exit 1 when staging != prod, got %d\nstdout:\n%s\nstderr:\n%s", diffRes.ExitCode, diffRes.Stdout, diffRes.Stderr)
+	}
+	if !strings.Contains(diffRes.Stdout, `".version"`) || !strings.Contains(diffRes.Stdout, `"equal": false`) {
+		t.Fatalf("unexpected diff JSON output:\n%s", diffRes.Stdout)
+	}
+
+	// 4. import-curl + collection skill
+	importRes := runCLI(t, workDir, tmpRoot, nil, "import-curl", "imported/ping", `curl -X POST https://api.example.com/v1/test -H "Authorization: Bearer literal-bad-tok" -d "{\"api_key\":\"literal-body-key\"}"`)
+	if importRes.ExitCode != 0 || !strings.Contains(importRes.Stdout, "{{API_TOKEN}}") {
+		t.Fatalf("import-curl failed (exit %d): stdout=%q stderr=%q", importRes.ExitCode, importRes.Stdout, importRes.Stderr)
+	}
+	skillRes := runCLI(t, workDir, tmpRoot, nil, "collection", "skill")
+	if skillRes.ExitCode != 0 || !strings.Contains(skillRes.Stdout, "imported/ping") || !strings.Contains(skillRes.Stdout, "--shape") {
+		t.Fatalf("collection skill failed (exit %d): stdout=%q stderr=%q", skillRes.ExitCode, skillRes.Stdout, skillRes.Stderr)
+	}
+}

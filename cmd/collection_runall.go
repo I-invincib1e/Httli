@@ -11,6 +11,7 @@ import (
 	"github.com/I-invincib1e/httli/internal/collections"
 	"github.com/I-invincib1e/httli/internal/config"
 	"github.com/I-invincib1e/httli/internal/history"
+	"github.com/I-invincib1e/httli/internal/output"
 	"github.com/I-invincib1e/httli/internal/styles"
 )
 
@@ -88,15 +89,20 @@ func runCollectionAll(args []string) int {
 		fmt.Fprintf(os.Stderr, "Error creating temporary directory: %v\n", err)
 		return 1
 	}
+	var capturedKeys []string
 	defer os.RemoveAll(runTmpDir)
 	defer func() {
 		os.Unsetenv("HTTLI_LAST_STATUS")
 		os.Unsetenv("HTTLI_LAST_BODY_PATH")
 		os.Unsetenv("HTTLI_LAST_JSON")
+		for _, k := range capturedKeys {
+			os.Unsetenv(k)
+		}
 	}()
 
 	tmpBodyPath := filepath.Join(runTmpDir, "last_body.json")
 	stoppedOnFailure := false
+	hasAssertionFailure := false
 
 	for i, name := range targets {
 		if !runCfg.Silent && runCfg.Format != "json" {
@@ -152,7 +158,22 @@ func runCollectionAll(args []string) int {
 			StatusCode: resp.StatusCode,
 			DurationMs: duration,
 		}
-		results = append(results, res)
+
+		if len(cfg.Assert) > 0 {
+			if aErr := output.EvaluateAssertions(resp, cfg.Assert); aErr != nil {
+				hasAssertionFailure = true
+				res.Error = "assertion failed: " + aErr.Error()
+				results = append(results, res)
+				if runCfg.FailFast {
+					stoppedOnFailure = true
+					if !runCfg.Silent && runCfg.Format != "json" {
+						fmt.Printf("  -> Stopped due to --fail-fast (%s)\n", res.Error)
+					}
+					break
+				}
+				continue
+			}
+		}
 
 		// --- Setup Chaining Env Vars ---
 		os.Setenv("HTTLI_LAST_STATUS", fmt.Sprintf("%d", resp.StatusCode))
@@ -174,12 +195,35 @@ func runCollectionAll(args []string) int {
 		}
 
 		if runCfg.FailFast && resp.StatusCode >= 400 {
+			results = append(results, res)
 			stoppedOnFailure = true
 			if !runCfg.Silent && runCfg.Format != "json" {
 				fmt.Printf("  -> Stopped due to --fail-fast (HTTP %d)\n", resp.StatusCode)
 			}
 			break
 		}
+
+		if len(cfg.Capture) > 0 {
+			captured, cErr := output.ExtractCaptures(resp, cfg.Capture)
+			if cErr != nil {
+				res.Error = "capture failed: " + cErr.Error()
+				results = append(results, res)
+				if runCfg.FailFast {
+					stoppedOnFailure = true
+					if !runCfg.Silent && runCfg.Format != "json" {
+						fmt.Printf("  -> Stopped due to --fail-fast (%s)\n", res.Error)
+					}
+					break
+				}
+				continue
+			}
+			for k, v := range captured {
+				os.Setenv(k, v)
+				capturedKeys = append(capturedKeys, k)
+			}
+		}
+
+		results = append(results, res)
 	}
 
 	// Print Summary
@@ -223,9 +267,9 @@ func runCollectionAll(args []string) int {
 		}
 	}
 
-	// Apply final failure state: --fail-fast always exits nonzero when it stops on a failure,
-	// and --fail exits nonzero if any request failed.
-	if runCfg.Fail || (runCfg.FailFast && stoppedOnFailure) {
+	// Apply final failure state: explicit assertions always fail nonzero, --fail-fast exits nonzero when
+	// stopped on a failure, and --fail exits nonzero if any request failed.
+	if hasAssertionFailure || runCfg.Fail || (runCfg.FailFast && stoppedOnFailure) {
 		hasHTTPErr := false
 		hasReqErr := false
 		for _, r := range results {
@@ -235,10 +279,10 @@ func runCollectionAll(args []string) int {
 				hasHTTPErr = true
 			}
 		}
-		if hasHTTPErr {
+		if hasHTTPErr && !hasAssertionFailure {
 			return 22
 		}
-		if hasReqErr {
+		if hasReqErr || hasAssertionFailure {
 			return 1
 		}
 	}

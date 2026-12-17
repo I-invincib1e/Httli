@@ -120,7 +120,11 @@ func DisplayResponse(cfg *config.Config, resp *client.Response, st *styles.Style
 
 	// --raw: raw body only
 	if cfg.Raw {
-		fmt.Print(string(resp.Body))
+		outStr := string(resp.Body)
+		if cfg.MaxBytes > 0 && len(outStr) > cfg.MaxBytes {
+			outStr, _ = ApplyMaxBytes(outStr, cfg.MaxBytes, len(resp.Body))
+		}
+		fmt.Print(outStr)
 		return nil
 	}
 
@@ -130,13 +134,20 @@ func DisplayResponse(cfg *config.Config, resp *client.Response, st *styles.Style
 		return nil
 	}
 
-	// --quiet: just body
+	// --quiet: just body (or shape / HTML error digest)
 	if cfg.Quiet {
 		if len(resp.Body) > 0 {
-			if isBinaryResponse(resp.Headers, resp.Body) {
+			if cfg.Shape {
+				outStr, _ := ApplyMaxBytes(SummarizeShape(resp.Headers, resp.Body), cfg.MaxBytes, len(resp.Body))
+				fmt.Println(outStr)
+			} else if resp.StatusCode >= 400 && IsHTMLResponse(resp.Headers, resp.Body) {
+				outStr, _ := ApplyMaxBytes(ExtractHTMLDigest(resp.StatusCode, resp.Body), cfg.MaxBytes, len(resp.Body))
+				fmt.Println(outStr)
+			} else if isBinaryResponse(resp.Headers, resp.Body) {
 				fmt.Fprintf(os.Stderr, "[binary response omitted (%s) — use -o <file> to save or --raw to write bytes]\n", formatSize(len(resp.Body)))
 			} else {
-				fmt.Println(FormatJSON(string(resp.Body)))
+				outStr, _ := ApplyMaxBytes(FormatJSON(string(resp.Body)), cfg.MaxBytes, len(resp.Body))
+				fmt.Println(outStr)
 			}
 		}
 		return nil
@@ -174,14 +185,23 @@ func DisplayResponse(cfg *config.Config, resp *client.Response, st *styles.Style
 
 	if len(resp.Body) > 0 {
 		fmt.Println(st.Key.Render("Body:"))
-		if isBinaryResponse(resp.Headers, resp.Body) {
+		switch {
+		case cfg.Shape:
+			outStr, _ := ApplyMaxBytes(SummarizeShape(resp.Headers, resp.Body), cfg.MaxBytes, len(resp.Body))
+			fmt.Println(st.Body.Render(outStr))
+		case resp.StatusCode >= 400 && IsHTMLResponse(resp.Headers, resp.Body):
+			outStr, _ := ApplyMaxBytes(ExtractHTMLDigest(resp.StatusCode, resp.Body), cfg.MaxBytes, len(resp.Body))
+			fmt.Println(st.Warning.Render(outStr))
+		case isBinaryResponse(resp.Headers, resp.Body):
 			ct := resp.Headers.Get("Content-Type")
 			if ct == "" {
 				ct = "application/octet-stream"
 			}
 			fmt.Printf("  [binary response omitted (%s, %s) — use -o <file> to save or --raw to write bytes]\n", formatSize(len(resp.Body)), ct)
-		} else {
-			fmt.Println(st.Body.Render(FormatJSON(string(resp.Body))))
+		default:
+			formatted := FormatJSON(string(resp.Body))
+			outStr, _ := ApplyMaxBytes(formatted, cfg.MaxBytes, len(resp.Body))
+			fmt.Println(st.Body.Render(outStr))
 		}
 	}
 	fmt.Println()
@@ -236,16 +256,30 @@ func displayResponseJSON(cfg *config.Config, resp *client.Response) error {
 		headers[k] = v
 	}
 
-	// Try to parse body as JSON for nested output; fall back to string
 	var bodyField interface{}
-	var jsonObj interface{}
-	if err := json.Unmarshal(resp.Body, &jsonObj); err == nil {
-		bodyField = jsonObj
-	} else {
-		bodyField = string(resp.Body)
+	switch {
+	case cfg.Shape:
+		bodyField = map[string]interface{}{
+			"_shape":         true,
+			"schema":         SummarizeShape(resp.Headers, resp.Body),
+			"original_bytes": len(resp.Body),
+		}
+	case resp.StatusCode >= 400 && IsHTMLResponse(resp.Headers, resp.Body):
+		bodyField = map[string]interface{}{
+			"_html_digest":   true,
+			"summary":        ExtractHTMLDigest(resp.StatusCode, resp.Body),
+			"original_bytes": len(resp.Body),
+		}
+	default:
+		var jsonObj interface{}
+		if err := json.Unmarshal(resp.Body, &jsonObj); err == nil {
+			bodyField = jsonObj
+		} else {
+			bodyField = string(resp.Body)
+		}
 	}
 
-	output := JSONResponse{
+	out := JSONResponse{
 		OK:         resp.StatusCode < 400,
 		Status:     resp.StatusCode,
 		StatusText: resp.Status,
@@ -255,9 +289,35 @@ func displayResponseJSON(cfg *config.Config, resp *client.Response) error {
 		Body:       bodyField,
 	}
 
-	data, err := marshalPrettyJSON(output)
+	data, err := marshalPrettyJSON(out)
 	if err != nil {
 		return fmt.Errorf("error marshalling JSON output: %w", err)
+	}
+	if cfg.MaxBytes > 0 && len(data) > cfg.MaxBytes {
+		out.Body = map[string]interface{}{
+			"_truncated":     true,
+			"original_bytes": len(resp.Body),
+			"preview":        "",
+		}
+		if baseBytes, bErr := marshalPrettyJSON(out); bErr == nil {
+			budget := cfg.MaxBytes - len(baseBytes)
+			if budget < 0 {
+				out.Headers = map[string][]string{}
+				if baseNoHdr, nbErr := marshalPrettyJSON(out); nbErr == nil {
+					budget = cfg.MaxBytes - len(baseNoHdr)
+				}
+			}
+			if budget > 8 {
+				out.Body = map[string]interface{}{
+					"_truncated":     true,
+					"original_bytes": len(resp.Body),
+					"preview":        truncateUTF8(string(resp.Body), budget),
+				}
+			}
+			if compact, cErr := marshalPrettyJSON(out); cErr == nil {
+				data = compact
+			}
+		}
 	}
 	fmt.Println(string(data))
 	return nil
@@ -311,7 +371,8 @@ func displayExtract(cfg *config.Config, resp *client.Response) error {
 	if err != nil {
 		return err
 	}
-	fmt.Println(formatted)
+	outStr, _ := ApplyMaxBytes(formatted, cfg.MaxBytes, len(formatted))
+	fmt.Println(outStr)
 	return nil
 }
 
