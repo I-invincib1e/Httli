@@ -32,6 +32,8 @@ type RequestData struct {
 	RetryDelay      int               `json:"retry_delay,omitempty"`
 	RetryBackoff    bool              `json:"retry_backoff,omitempty"`
 	Stream          bool              `json:"stream,omitempty"`
+	IdleTimeoutStr  string            `json:"idle_timeout,omitempty"`
+	Usage           string            `json:"usage,omitempty"`
 	Assert          []string          `json:"assert,omitempty"`
 	Capture         []string          `json:"capture,omitempty"`
 	Description     string            `json:"description,omitempty"`
@@ -107,11 +109,15 @@ func configToRequestData(cfg *config.Config) RequestData {
 		RetryDelay:      cfg.RetryDelay,
 		RetryBackoff:    cfg.RetryBackoff,
 		Stream:          cfg.Stream,
+		Usage:           cfg.Usage,
 		Assert:          append([]string(nil), cfg.Assert...),
 		Capture:         append([]string(nil), cfg.Capture...),
 	}
 	if cfg.Timeout > 0 {
 		rd.TimeoutStr = cfg.Timeout.String()
+	}
+	if cfg.IdleTimeout > 0 {
+		rd.IdleTimeoutStr = cfg.IdleTimeout.String()
 	}
 	return rd
 }
@@ -130,6 +136,7 @@ func requestDataToConfig(req RequestData) *config.Config {
 		RetryDelay:      req.RetryDelay,
 		RetryBackoff:    req.RetryBackoff,
 		Stream:          req.Stream,
+		Usage:           req.Usage,
 		Assert:          append([]string(nil), req.Assert...),
 		Capture:         append([]string(nil), req.Capture...),
 		Timeout:         30 * time.Second, // safe default
@@ -138,6 +145,11 @@ func requestDataToConfig(req RequestData) *config.Config {
 	if req.TimeoutStr != "" {
 		if d, err := time.ParseDuration(req.TimeoutStr); err == nil {
 			cfg.Timeout = d
+		}
+	}
+	if req.IdleTimeoutStr != "" {
+		if d, err := time.ParseDuration(req.IdleTimeoutStr); err == nil {
+			cfg.IdleTimeout = d
 		}
 	}
 	for k, v := range req.Headers {

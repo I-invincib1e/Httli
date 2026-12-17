@@ -40,15 +40,20 @@ func ExtractCaptures(resp *client.Response, specs []string) (map[string]string, 
 
 // EvaluateAssertions checks all --assert expressions against resp, returning the first failure.
 func EvaluateAssertions(resp *client.Response, exprs []string) error {
+	return EvaluateAssertionsWithUsage(resp, nil, exprs)
+}
+
+// EvaluateAssertionsWithUsage checks all --assert expressions against resp and extracted UsageStats.
+func EvaluateAssertionsWithUsage(resp *client.Response, usage *UsageStats, exprs []string) error {
 	for _, raw := range exprs {
-		if err := evalSingleAssertion(resp, raw); err != nil {
+		if err := evalSingleAssertion(resp, usage, raw); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func evalSingleAssertion(resp *client.Response, raw string) error {
+func evalSingleAssertion(resp *client.Response, usage *UsageStats, raw string) error {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return fmt.Errorf("empty assertion")
@@ -68,7 +73,7 @@ func evalSingleAssertion(resp *client.Response, raw string) error {
 
 	rhs = stripOptionalQuotes(rhs)
 
-	val, exists, err := resolveAssertValue(resp, lhs)
+	val, exists, err := resolveAssertValue(resp, usage, lhs)
 	if err != nil {
 		return fmt.Errorf("%s (%v)", raw, err)
 	}
@@ -126,7 +131,7 @@ func evalSingleAssertion(resp *client.Response, raw string) error {
 	return nil
 }
 
-func resolveAssertValue(resp *client.Response, target string) (interface{}, bool, error) {
+func resolveAssertValue(resp *client.Response, usage *UsageStats, target string) (interface{}, bool, error) {
 	switch target {
 	case "status":
 		return float64(resp.StatusCode), true, nil
@@ -144,6 +149,51 @@ func resolveAssertValue(resp *client.Response, target string) (interface{}, bool
 			return nil, false, nil
 		}
 		return float64(resp.TTFT.Milliseconds()), true, nil
+	case "connect_ms":
+		if !resp.HasConnectTime && !resp.ReusedConn {
+			return nil, false, nil
+		}
+		return float64(resp.ConnectTime.Milliseconds()), true, nil
+	case "events":
+		if !resp.Streamed {
+			return nil, false, nil
+		}
+		return float64(resp.EventCount), true, nil
+	case "empty_events":
+		if resp.StreamDiag == nil {
+			return nil, false, nil
+		}
+		return float64(resp.StreamDiag.EmptyEvents), true, nil
+	case "invalid_events":
+		if resp.StreamDiag == nil {
+			return nil, false, nil
+		}
+		return float64(resp.StreamDiag.InvalidEvents), true, nil
+	case "tokens":
+		if resp.StreamDiag == nil {
+			return nil, false, nil
+		}
+		return float64(resp.StreamDiag.TokenEvents), true, nil
+	case "longest_stall_ms":
+		if resp.StreamDiag == nil {
+			return nil, false, nil
+		}
+		return float64(resp.StreamDiag.LongestStall.Milliseconds()), true, nil
+	case "termination":
+		if resp.StreamDiag == nil {
+			return nil, false, nil
+		}
+		return resp.StreamDiag.Termination, true, nil
+	case "input_tokens":
+		if usage == nil || !usage.HasInput {
+			return nil, false, nil
+		}
+		return float64(usage.InputTokens), true, nil
+	case "output_tokens":
+		if usage == nil || !usage.HasOutput {
+			return nil, false, nil
+		}
+		return float64(usage.OutputTokens), true, nil
 	default:
 		if !strings.HasPrefix(target, ".") {
 			return nil, false, fmt.Errorf("unknown assertion target %q", target)

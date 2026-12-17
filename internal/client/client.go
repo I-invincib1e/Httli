@@ -21,21 +21,25 @@ import (
 
 // Response holds the HTTP response data and protocol-specific timing metrics.
 type Response struct {
-	StatusCode  int
-	Status      string
-	Headers     http.Header
-	Body        []byte
-	Duration    time.Duration
-	TTFB        time.Duration
-	TTFE        time.Duration
-	HasTTFE     bool
-	TTFT        time.Duration
-	HasTTFT     bool
-	Streamed    bool
-	StreamMode  StreamMode
-	EventCount  int
-	BytesRead   int64
-	Interrupted bool
+	StatusCode     int
+	Status         string
+	Headers        http.Header
+	Body           []byte
+	Duration       time.Duration
+	ConnectTime    time.Duration
+	HasConnectTime bool
+	ReusedConn     bool
+	TTFB           time.Duration
+	TTFE           time.Duration
+	HasTTFE        bool
+	TTFT           time.Duration
+	HasTTFT        bool
+	Streamed       bool
+	StreamMode     StreamMode
+	EventCount     int
+	BytesRead      int64
+	Interrupted    bool
+	StreamDiag     *StreamDiagnostics
 }
 
 // buildHeaders clones cfg.Headers and adds authentication headers without mutating cfg.Headers.
@@ -165,9 +169,30 @@ func ExecuteRequestWithStream(ctx context.Context, cfg *config.Config, cb *Strea
 
 		var ttfbNs atomic.Int64
 		ttfbNs.Store(-1)
+		var getConnNs atomic.Int64
+		getConnNs.Store(-1)
+		var connNs atomic.Int64
+		connNs.Store(-1)
+		var reusedConn atomic.Bool
 		var start time.Time
 
 		trace := &httptrace.ClientTrace{
+			GetConn: func(hostPort string) {
+				getConnNs.CompareAndSwap(-1, time.Since(start).Nanoseconds())
+			},
+			GotConn: func(info httptrace.GotConnInfo) {
+				if info.Reused {
+					reusedConn.Store(true)
+					return
+				}
+				if gc := getConnNs.Load(); gc >= 0 && connNs.Load() < 0 {
+					elapsed := time.Since(start).Nanoseconds() - gc
+					if elapsed < 0 {
+						elapsed = 0
+					}
+					connNs.CompareAndSwap(-1, elapsed)
+				}
+			},
 			GotFirstResponseByte: func() {
 				ttfbNs.CompareAndSwap(-1, time.Since(start).Nanoseconds())
 			},
@@ -201,16 +226,23 @@ func ExecuteRequestWithStream(ctx context.Context, cfg *config.Config, cb *Strea
 		if ns := ttfbNs.Load(); ns >= 0 {
 			ttfb = time.Duration(ns)
 		}
+		hasConn := false
+		var connDur time.Duration
+		if ns := connNs.Load(); ns >= 0 {
+			hasConn = true
+			connDur = time.Duration(ns)
+		}
+		isReused := reusedConn.Load()
 
 		if cb != nil && resp.StatusCode < 400 {
 			if mode := detectStreamMode(resp.Header, cfg.Stream); mode != StreamModeNone {
-				streamResp, streamErr := streamResponseBody(attemptCtx, resp, mode, start, ttfb, cb)
+				streamResp, streamErr := streamResponseBody(attemptCtx, cancelAttempt, resp, mode, cfg.IdleTimeout, targetURL, start, ttfb, hasConn, connDur, isReused, cb)
 				cancelAttempt()
-				if streamErr != nil {
-					return nil, fmt.Errorf("error streaming response: %w", config.SanitizeError(streamErr))
-				}
-				if streamResp.TTFB > streamResp.Duration {
+				if streamResp != nil && streamResp.TTFB > streamResp.Duration {
 					streamResp.TTFB = streamResp.Duration
+				}
+				if streamErr != nil {
+					return nil, streamErr
 				}
 				return streamResp, nil
 			}
@@ -254,13 +286,16 @@ func ExecuteRequestWithStream(ctx context.Context, cfg *config.Config, cb *Strea
 		}
 
 		thisResp := &Response{
-			StatusCode: resp.StatusCode,
-			Status:     resp.Status,
-			Headers:    resp.Header,
-			Body:       bodyBytes,
-			Duration:   duration,
-			TTFB:       ttfb,
-			BytesRead:  int64(len(bodyBytes)),
+			StatusCode:     resp.StatusCode,
+			Status:         resp.Status,
+			Headers:        resp.Header,
+			Body:           bodyBytes,
+			Duration:       duration,
+			ConnectTime:    connDur,
+			HasConnectTime: hasConn,
+			ReusedConn:     isReused,
+			TTFB:           ttfb,
+			BytesRead:      int64(len(bodyBytes)),
 		}
 
 		shouldRetry := resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests

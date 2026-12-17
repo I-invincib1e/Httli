@@ -7,7 +7,6 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"sort"
 	"strings"
 	"time"
 
@@ -27,18 +26,26 @@ type StreamJSONEvent struct {
 
 // StreamJSONSummary is the final summary record emitted when streaming with --format json.
 type StreamJSONSummary struct {
-	Type        string `json:"type"`
-	OK          bool   `json:"ok"`
-	Status      int    `json:"status"`
-	StatusText  string `json:"status_text"`
-	Mode        string `json:"mode"`
-	DurationMs  int64  `json:"duration_ms"`
-	TTFBMs      int64  `json:"ttfb_ms"`
-	TTFEMs      *int64 `json:"ttfe_ms,omitempty"`
-	TTFTMs      *int64 `json:"ttft_ms,omitempty"`
-	Events      int    `json:"events,omitempty"`
-	Bytes       int64  `json:"bytes"`
-	Interrupted bool   `json:"interrupted,omitempty"`
+	Type           string      `json:"type"`
+	OK             bool        `json:"ok"`
+	Status         int         `json:"status"`
+	StatusText     string      `json:"status_text"`
+	Mode           string      `json:"mode"`
+	DurationMs     int64       `json:"duration_ms"`
+	ConnectMs      *int64      `json:"connect_ms,omitempty"`
+	ReusedConn     bool        `json:"reused_conn,omitempty"`
+	TTFBMs         int64       `json:"ttfb_ms"`
+	TTFEMs         *int64      `json:"ttfe_ms,omitempty"`
+	TTFTMs         *int64      `json:"ttft_ms,omitempty"`
+	Events         int         `json:"events,omitempty"`
+	EmptyEvents    int         `json:"empty_events,omitempty"`
+	InvalidEvents  int         `json:"invalid_events,omitempty"`
+	TokenEvents    int         `json:"token_events,omitempty"`
+	LongestStallMs int64       `json:"longest_stall_ms,omitempty"`
+	Termination    string      `json:"termination,omitempty"`
+	Usage          *UsageStats `json:"usage,omitempty"`
+	Bytes          int64       `json:"bytes"`
+	Interrupted    bool        `json:"interrupted,omitempty"`
 }
 
 // StreamRenderer incrementally renders streamed HTTP responses and protocol-specific metrics.
@@ -48,6 +55,8 @@ type StreamRenderer struct {
 	mode                 client.StreamMode
 	respHeaders          http.Header
 	outFile              *os.File
+	usage                *UsageExtractor
+	emptyExtracted       int
 	printedInline        bool
 	lastEndedWithNewline bool
 	binaryNoticed        bool
@@ -55,12 +64,21 @@ type StreamRenderer struct {
 
 // NewStreamRenderer creates a StreamRenderer for cfg and returns client.StreamCallbacks.
 func NewStreamRenderer(cfg *config.Config, st *styles.Styles) (*StreamRenderer, *client.StreamCallbacks) {
-	sr := &StreamRenderer{cfg: cfg, st: st}
+	ue, _ := NewUsageExtractor(cfg.Usage)
+	sr := &StreamRenderer{cfg: cfg, st: st, usage: ue}
 	cb := &client.StreamCallbacks{
 		OnHeaders: sr.onHeaders,
 		OnEvent:   sr.onEvent,
 	}
 	return sr, cb
+}
+
+// UsageStats computes final usage totals from observed JSON frames and resp timing.
+func (sr *StreamRenderer) UsageStats(resp *client.Response) *UsageStats {
+	if sr == nil || sr.usage == nil {
+		return nil
+	}
+	return sr.usage.Finalize(resp)
 }
 
 func (sr *StreamRenderer) onHeaders(statusCode int, status string, headers http.Header, mode client.StreamMode, ttfb time.Duration) (io.Writer, error) {
@@ -103,7 +121,7 @@ func (sr *StreamRenderer) handleHeaders(statusCode int, status string, headers h
 		return multiSink(sinks), nil
 	}
 
-	if sr.cfg.Extract != "" || sr.cfg.Format == "json" || sr.cfg.Quiet {
+	if sr.cfg.Extract != "" || sr.cfg.Format == "json" || sr.cfg.Quiet || (sr.cfg.Diag && !sr.cfg.Verbose) {
 		return multiSink(sinks), nil
 	}
 
@@ -120,21 +138,7 @@ func (sr *StreamRenderer) handleHeaders(statusCode int, status string, headers h
 	fmt.Println()
 
 	if len(headers) > 0 && sr.cfg.Verbose {
-		keys := make([]string, 0, len(headers))
-		for k := range headers {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		fmt.Println(sr.st.Key.Render("Headers:"))
-		for _, k := range keys {
-			vals := headers[k]
-			masked := make([]string, 0, len(vals))
-			for _, item := range vals {
-				masked = append(masked, config.MaskHeaderValue(k, item))
-			}
-			fmt.Printf("  %s: %s\n", sr.st.Key.Render(k), sr.st.Value.Render(strings.Join(masked, ", ")))
-		}
-		fmt.Println()
+		printMaskedHeaders(headers, sr.st)
 	}
 
 	fmt.Println(sr.st.Key.Render("Body:"))
@@ -153,6 +157,13 @@ func multiSink(sinks []io.Writer) io.Writer {
 }
 
 func (sr *StreamRenderer) onEvent(ev client.StreamEvent) (bool, error) {
+	if sr.usage != nil && (sr.mode == client.StreamModeSSE || sr.mode == client.StreamModeNDJSON) {
+		trimmed := bytes.TrimSpace(ev.Data)
+		if len(trimmed) > 0 && string(trimmed) != "[DONE]" {
+			sr.usage.ObserveJSON(trimmed)
+		}
+	}
+
 	if sr.cfg.Silent || sr.cfg.StatusOnly || (sr.cfg.Raw && sr.cfg.Extract == "") {
 		return false, nil
 	}
@@ -172,6 +183,7 @@ func (sr *StreamRenderer) onEvent(ev client.StreamEvent) (bool, error) {
 		}
 		if s, ok := val.(string); ok {
 			if s == "" {
+				sr.emptyExtracted++
 				return false, nil
 			}
 			_, _ = os.Stdout.WriteString(s)
@@ -185,6 +197,10 @@ func (sr *StreamRenderer) onEvent(ev client.StreamEvent) (bool, error) {
 		}
 		fmt.Println(formatted)
 		return true, nil
+	}
+
+	if sr.cfg.Diag && !sr.cfg.Verbose && sr.cfg.Format != "json" {
+		return false, nil
 	}
 
 	if sr.cfg.Format == "json" {
@@ -280,6 +296,68 @@ func (sr *StreamRenderer) Close() {
 	}
 }
 
+// FinishAborted finalizes output cleanly when a stream aborts (idle timeout, disguised HTML, or network drop).
+func (sr *StreamRenderer) FinishAborted(resp *client.Response, streamErr error) {
+	sr.Close()
+	if resp == nil || sr.cfg.Silent {
+		return
+	}
+	usageStats := sr.UsageStats(resp)
+	if sr.cfg.Format == "json" {
+		summary := sr.buildJSONSummary(resp, usageStats)
+		if line, err := marshalCompactJSON(summary); err == nil {
+			fmt.Println(string(line))
+		}
+		return
+	}
+	if sr.cfg.Diag || (resp.StreamDiag != nil && resp.StreamDiag.SawHTML) {
+		targetW := os.Stderr
+		if sr.cfg.Diag && sr.cfg.Extract == "" {
+			targetW = os.Stdout
+		}
+		DisplayDiagnosticsReport(targetW, sr.cfg, resp, usageStats, streamErr, sr.st)
+	}
+}
+
+func (sr *StreamRenderer) buildJSONSummary(resp *client.Response, usageStats *UsageStats) StreamJSONSummary {
+	summary := StreamJSONSummary{
+		Type:        "summary",
+		OK:          resp.StatusCode < 400 && (resp.StreamDiag == nil || (!resp.StreamDiag.SawHTML && resp.StreamDiag.InvalidEvents == 0)),
+		Status:      resp.StatusCode,
+		StatusText:  resp.Status,
+		Mode:        string(resp.StreamMode),
+		DurationMs:  resp.Duration.Milliseconds(),
+		TTFBMs:      resp.TTFB.Milliseconds(),
+		Events:      resp.EventCount,
+		Usage:       usageStats,
+		Bytes:       resp.BytesRead,
+		Interrupted: resp.Interrupted,
+	}
+	if resp.HasConnectTime {
+		v := resp.ConnectTime.Milliseconds()
+		summary.ConnectMs = &v
+	}
+	if resp.ReusedConn {
+		summary.ReusedConn = true
+	}
+	if resp.StreamDiag != nil && (sr.cfg.Diag || resp.StreamDiag.InvalidEvents > 0 || resp.StreamDiag.LongestStall > 0 || resp.StreamDiag.Termination != "") {
+		summary.EmptyEvents = resp.StreamDiag.EmptyEvents
+		summary.InvalidEvents = resp.StreamDiag.InvalidEvents
+		summary.TokenEvents = resp.StreamDiag.TokenEvents
+		summary.LongestStallMs = resp.StreamDiag.LongestStall.Milliseconds()
+		summary.Termination = resp.StreamDiag.Termination
+	}
+	if resp.HasTTFE {
+		v := resp.TTFE.Milliseconds()
+		summary.TTFEMs = &v
+	}
+	if resp.HasTTFT {
+		v := resp.TTFT.Milliseconds()
+		summary.TTFTMs = &v
+	}
+	return summary
+}
+
 // Finish closes any output file and prints protocol-specific stream timing metrics.
 func (sr *StreamRenderer) Finish(resp *client.Response) error {
 	if sr.outFile != nil {
@@ -289,31 +367,18 @@ func (sr *StreamRenderer) Finish(resp *client.Response) error {
 		sr.outFile = nil
 	}
 
+	if resp.StreamDiag != nil && sr.emptyExtracted > 0 {
+		resp.StreamDiag.EmptyEvents += sr.emptyExtracted
+	}
+
 	if sr.cfg.Silent || sr.cfg.StatusOnly || (sr.cfg.Raw && sr.cfg.Extract == "") {
 		return nil
 	}
 
+	usageStats := sr.UsageStats(resp)
+
 	if sr.cfg.Format == "json" {
-		summary := StreamJSONSummary{
-			Type:        "summary",
-			OK:          resp.StatusCode < 400,
-			Status:      resp.StatusCode,
-			StatusText:  resp.Status,
-			Mode:        string(resp.StreamMode),
-			DurationMs:  resp.Duration.Milliseconds(),
-			TTFBMs:      resp.TTFB.Milliseconds(),
-			Events:      resp.EventCount,
-			Bytes:       resp.BytesRead,
-			Interrupted: resp.Interrupted,
-		}
-		if resp.HasTTFE {
-			v := resp.TTFE.Milliseconds()
-			summary.TTFEMs = &v
-		}
-		if resp.HasTTFT {
-			v := resp.TTFT.Milliseconds()
-			summary.TTFTMs = &v
-		}
+		summary := sr.buildJSONSummary(resp, usageStats)
 		line, err := marshalCompactJSON(summary)
 		if err != nil {
 			return err
@@ -326,7 +391,19 @@ func (sr *StreamRenderer) Finish(resp *client.Response) error {
 		if sr.printedInline && !sr.lastEndedWithNewline {
 			fmt.Println()
 		}
-		fmt.Fprintln(os.Stderr, FormatStreamMetrics(resp))
+		if sr.cfg.Diag {
+			DisplayDiagnosticsReport(os.Stderr, sr.cfg, resp, usageStats, nil, sr.st)
+		} else {
+			fmt.Fprintln(os.Stderr, FormatStreamMetrics(resp))
+		}
+		return nil
+	}
+
+	if sr.cfg.Diag {
+		if sr.printedInline && !sr.lastEndedWithNewline {
+			fmt.Println()
+		}
+		DisplayDiagnosticsReport(os.Stdout, sr.cfg, resp, usageStats, nil, sr.st)
 		return nil
 	}
 

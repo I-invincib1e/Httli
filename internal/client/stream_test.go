@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -236,5 +237,53 @@ func TestExecuteRequestWithStream_SingleJSONStaysBuffered(t *testing.T) {
 	}
 	if !strings.Contains(string(resp.Body), `"buffered"`) {
 		t.Errorf("unexpected body: %q", resp.Body)
+	}
+}
+
+func TestExecuteRequestWithStream_IdleTimeoutStallAndHTMLDisguise(t *testing.T) {
+	// 1. Stalled stream aborts on --idle-timeout while preserving partial diagnostics
+	stalledSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(200)
+		_, _ = w.Write([]byte("data: {\"delta\":\"first\"}\n\n"))
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		time.Sleep(600 * time.Millisecond)
+	}))
+	defer stalledSrv.Close()
+
+	cfg := makeConfig(stalledSrv.URL)
+	cfg.Stream = true
+	cfg.IdleTimeout = 100 * time.Millisecond
+
+	_, err := ExecuteRequestWithStream(context.Background(), cfg, &StreamCallbacks{})
+	if err == nil {
+		t.Fatal("expected idle timeout error on stalled stream")
+	}
+	var aborted *StreamAbortedError
+	if !errors.As(err, &aborted) || aborted.Resp == nil || aborted.Resp.StreamDiag == nil {
+		t.Fatalf("expected StreamAbortedError with partial diagnostics, got: %T %v", err, err)
+	}
+	if aborted.Resp.EventCount != 1 || !strings.Contains(aborted.Resp.StreamDiag.Termination, "idle stall timeout") {
+		t.Errorf("unexpected stall diagnostics: events=%d term=%q", aborted.Resp.EventCount, aborted.Resp.StreamDiag.Termination)
+	}
+
+	// 2. HTML error page masquerading behind HTTP 200 text/event-stream
+	htmlSSESrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(200)
+		_, _ = w.Write([]byte("<!doctype html><html><head><title>502 Bad Gateway</title></head><body>origin down</body></html>"))
+	}))
+	defer htmlSSESrv.Close()
+
+	htmlCfg := makeConfig(htmlSSESrv.URL)
+	_, err = ExecuteRequestWithStream(context.Background(), htmlCfg, &StreamCallbacks{})
+	if err == nil {
+		t.Fatal("expected error for HTML disguised under text/event-stream")
+	}
+	aborted = nil
+	if !errors.As(err, &aborted) || aborted.Resp == nil || aborted.Resp.StreamDiag == nil || !aborted.Resp.StreamDiag.SawHTML {
+		t.Fatalf("expected SawHTML=true in StreamAbortedError, got %+v", err)
 	}
 }

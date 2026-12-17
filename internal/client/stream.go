@@ -5,11 +5,17 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"encoding/json"
+	"fmt"
 	"io"
 	"mime"
 	"net/http"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
+
+	"github.com/I-invincib1e/httli/internal/config"
 )
 
 // StreamMode identifies the wire framing detected or requested for a streamed response.
@@ -21,6 +27,34 @@ const (
 	StreamModeNDJSON StreamMode = "ndjson"
 	StreamModeRaw    StreamMode = "raw"
 )
+
+// StreamDiagnostics captures stream health, stall gaps, termination mode, and protocol anomalies.
+type StreamDiagnostics struct {
+	Endpoint      string        `json:"endpoint,omitempty"`
+	EmptyEvents   int           `json:"empty_events"`
+	InvalidEvents int           `json:"invalid_events"`
+	TokenEvents   int           `json:"token_events"`
+	SawDone       bool          `json:"saw_done,omitempty"`
+	SawHTML       bool          `json:"saw_html,omitempty"`
+	UnframedBody  string        `json:"unframed_body,omitempty"`
+	LongestStall  time.Duration `json:"longest_stall"`
+	Termination   string        `json:"termination"`
+}
+
+// StreamAbortedError preserves partial Response & StreamDiagnostics telemetry when a stream stalls,
+// hits disguised HTML, or drops mid-transfer.
+type StreamAbortedError struct {
+	Resp *Response
+	Err  error
+}
+
+func (e *StreamAbortedError) Error() string {
+	return fmt.Sprintf("error streaming response: %v", e.Err)
+}
+
+func (e *StreamAbortedError) Unwrap() error {
+	return e.Err
+}
 
 // StreamEvent represents one parsed SSE event, NDJSON record, or raw chunk.
 type StreamEvent struct {
@@ -54,14 +88,14 @@ func detectStreamMode(headers http.Header, forceStream bool) StreamMode {
 		strings.Contains(ct, "application/json-seq") {
 		return StreamModeNDJSON
 	}
-	if isSingleJSONContentType(ct) {
-		// Bounded single JSON payloads (e.g. non-stream fallbacks) stay buffered so --extract / --format json work cleanly.
+	if isBufferedNonStreamContentType(ct) {
+		// Bounded single JSON / HTML payloads stay buffered so --extract / --format json / HTML digest work cleanly.
 		return StreamModeNone
 	}
 	return StreamModeRaw
 }
 
-func isSingleJSONContentType(rawCT string) bool {
+func isBufferedNonStreamContentType(rawCT string) bool {
 	if strings.TrimSpace(rawCT) == "" {
 		return false
 	}
@@ -70,7 +104,10 @@ func isSingleJSONContentType(rawCT string) bool {
 		mediaType = strings.TrimSpace(strings.Split(rawCT, ";")[0])
 	}
 	mediaType = strings.ToLower(strings.TrimSpace(mediaType))
-	return mediaType == "application/json" || strings.HasSuffix(mediaType, "+json")
+	return mediaType == "application/json" ||
+		strings.HasSuffix(mediaType, "+json") ||
+		mediaType == "text/html" ||
+		mediaType == "application/xhtml+xml"
 }
 
 type byteCounter struct {
@@ -82,12 +119,67 @@ func (bc *byteCounter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+type idleTimeoutReader struct {
+	inner    io.Reader
+	timeout  time.Duration
+	onFire   context.CancelFunc
+	timedOut *atomic.Bool
+	mu       sync.Mutex
+	timer    *time.Timer
+	stopped  bool
+}
+
+func newIdleTimeoutReader(r io.Reader, timeout time.Duration, cancel context.CancelFunc, timedOut *atomic.Bool) *idleTimeoutReader {
+	ir := &idleTimeoutReader{
+		inner:    r,
+		timeout:  timeout,
+		onFire:   cancel,
+		timedOut: timedOut,
+	}
+	ir.timer = time.AfterFunc(timeout, func() {
+		timedOut.Store(true)
+		cancel()
+	})
+	return ir
+}
+
+func (ir *idleTimeoutReader) reset() {
+	ir.mu.Lock()
+	defer ir.mu.Unlock()
+	if !ir.stopped && ir.timer != nil {
+		ir.timer.Reset(ir.timeout)
+	}
+}
+
+func (ir *idleTimeoutReader) stop() {
+	ir.mu.Lock()
+	defer ir.mu.Unlock()
+	ir.stopped = true
+	if ir.timer != nil {
+		ir.timer.Stop()
+	}
+}
+
+func (ir *idleTimeoutReader) Read(p []byte) (int, error) {
+	n, err := ir.inner.Read(p)
+	if n > 0 {
+		ir.reset()
+	}
+	return n, err
+}
+
 func streamResponseBody(
 	ctx context.Context,
+	cancel context.CancelFunc,
 	resp *http.Response,
 	mode StreamMode,
+	idleTimeout time.Duration,
+	targetURL string,
 	start time.Time,
 	ttfb time.Duration,
+	hasConn bool,
+	connDur time.Duration,
+	reusedConn bool,
 	cb *StreamCallbacks,
 ) (*Response, error) {
 	var rawSink io.Writer
@@ -96,13 +188,22 @@ func streamResponseBody(
 		rawSink, err = cb.OnHeaders(resp.StatusCode, resp.Status, resp.Header, mode, ttfb)
 		if err != nil {
 			_ = resp.Body.Close()
-			return nil, err
+			return nil, fmt.Errorf("error streaming response: %w", config.SanitizeError(err))
 		}
 	}
 
-	var reader io.Reader = resp.Body
+	var idleTimedOut atomic.Bool
+	var bodyReader io.Reader = resp.Body
+	var idleReader *idleTimeoutReader
+	if idleTimeout > 0 && cancel != nil {
+		idleReader = newIdleTimeoutReader(resp.Body, idleTimeout, cancel, &idleTimedOut)
+		defer idleReader.stop()
+		bodyReader = idleReader
+	}
+
+	var reader io.Reader = bodyReader
 	if !resp.Uncompressed && strings.EqualFold(strings.TrimSpace(resp.Header.Get("Content-Encoding")), "gzip") {
-		gzReader, err := gzip.NewReader(resp.Body)
+		gzReader, err := gzip.NewReader(bodyReader)
 		if err == nil {
 			defer gzReader.Close()
 			reader = gzReader
@@ -117,28 +218,56 @@ func streamResponseBody(
 	}
 	streamReader := io.TeeReader(reader, io.MultiWriter(teeWriters...))
 
+	diag := &StreamDiagnostics{
+		Endpoint: config.MaskURLForDisplay(targetURL),
+	}
 	result := &Response{
-		StatusCode: resp.StatusCode,
-		Status:     resp.Status,
-		Headers:    resp.Header,
-		TTFB:       ttfb,
-		Streamed:   true,
-		StreamMode: mode,
+		StatusCode:     resp.StatusCode,
+		Status:         resp.Status,
+		Headers:        resp.Header,
+		ConnectTime:    connDur,
+		HasConnectTime: hasConn,
+		ReusedConn:     reusedConn,
+		TTFB:           ttfb,
+		Streamed:       true,
+		StreamMode:     mode,
+		StreamDiag:     diag,
 	}
 
+	prevActivityAt := ttfb
 	emit := func(ev StreamEvent) error {
+		if gap := ev.At - prevActivityAt; gap > diag.LongestStall {
+			diag.LongestStall = gap
+		}
+		prevActivityAt = ev.At
+
 		if !result.HasTTFE && (mode == StreamModeSSE || mode == StreamModeNDJSON) {
 			result.HasTTFE = true
 			result.TTFE = ev.At
 		}
 		if mode == StreamModeSSE || mode == StreamModeNDJSON {
 			result.EventCount++
+			trimmed := bytes.TrimSpace(ev.Data)
+			switch {
+			case len(trimmed) == 0:
+				diag.EmptyEvents++
+			case string(trimmed) == "[DONE]":
+				diag.SawDone = true
+			case mode == StreamModeNDJSON || bytes.HasPrefix(trimmed, []byte("{")) || bytes.HasPrefix(trimmed, []byte("[")):
+				if !json.Valid(trimmed) {
+					diag.InvalidEvents++
+				}
+			}
 		}
+
 		if cb != nil && cb.OnEvent != nil {
 			emittedToken, err := cb.OnEvent(ev)
-			if emittedToken && !result.HasTTFT {
-				result.HasTTFT = true
-				result.TTFT = ev.At
+			if emittedToken {
+				diag.TokenEvents++
+				if !result.HasTTFT {
+					result.HasTTFT = true
+					result.TTFT = ev.At
+				}
 			}
 			if err != nil {
 				return err
@@ -147,10 +276,13 @@ func streamResponseBody(
 		return nil
 	}
 
-	var streamErr error
+	var (
+		streamErr error
+		unframed  string
+	)
 	switch mode {
 	case StreamModeSSE:
-		streamErr = readSSEStream(streamReader, start, emit)
+		unframed, streamErr = readSSEStream(streamReader, start, emit)
 	case StreamModeNDJSON:
 		streamErr = readNDJSONStream(streamReader, start, emit)
 	default:
@@ -158,26 +290,79 @@ func streamResponseBody(
 	}
 
 	_ = resp.Body.Close()
+	if idleReader != nil {
+		idleReader.stop()
+	}
 	result.Duration = time.Since(start)
 	result.BytesRead = counter.n
+	if tailGap := result.Duration - prevActivityAt; tailGap > diag.LongestStall {
+		diag.LongestStall = tailGap
+	}
+
+	if idleTimedOut.Load() {
+		diag.Termination = fmt.Sprintf("idle stall timeout (%s)", idleTimeout)
+		return nil, &StreamAbortedError{
+			Resp: result,
+			Err:  fmt.Errorf("stream stalled: no data received within %s", idleTimeout),
+		}
+	}
 
 	if ctx.Err() != nil {
 		result.Interrupted = true
+		diag.Termination = "interrupted (SIGINT)"
 		return result, nil
 	}
+
 	if streamErr != nil {
-		return nil, streamErr
+		diag.Termination = fmt.Sprintf("aborted (%v)", config.SanitizeError(streamErr))
+		return nil, &StreamAbortedError{
+			Resp: result,
+			Err:  config.SanitizeError(streamErr),
+		}
 	}
+
+	// Detect HTML or unframed error responses masquerading under HTTP 200 text/event-stream
+	if mode == StreamModeSSE && result.EventCount == 0 && strings.TrimSpace(unframed) != "" {
+		diag.UnframedBody = strings.TrimSpace(unframed)
+		diag.InvalidEvents++
+		lowerUnframed := strings.ToLower(diag.UnframedBody)
+		if strings.Contains(lowerUnframed, "<html") || strings.Contains(lowerUnframed, "<!doctype html") {
+			diag.SawHTML = true
+			diag.Termination = "HTML response (not SSE)"
+			return nil, &StreamAbortedError{
+				Resp: result,
+				Err:  fmt.Errorf("server returned HTML instead of SSE events"),
+			}
+		}
+		diag.Termination = "unframed response (not SSE)"
+		return nil, &StreamAbortedError{
+			Resp: result,
+			Err:  fmt.Errorf("server returned non-SSE payload on text/event-stream response"),
+		}
+	}
+
+	switch {
+	case diag.SawDone:
+		diag.Termination = "[DONE]"
+	case mode == StreamModeRaw:
+		diag.Termination = "EOF"
+	case result.EventCount == 0:
+		diag.Termination = "EOF (0 events)"
+	default:
+		diag.Termination = "EOF"
+	}
+
 	return result, nil
 }
 
-func readSSEStream(r io.Reader, start time.Time, emit func(StreamEvent) error) error {
+func readSSEStream(r io.Reader, start time.Time, emit func(StreamEvent) error) (string, error) {
 	br := bufio.NewReaderSize(r, 16*1024)
 	var (
-		eventName string
-		eventID   string
-		dataBuf   bytes.Buffer
-		hasData   bool
+		eventName   string
+		eventID     string
+		dataBuf     bytes.Buffer
+		hasData     bool
+		unframedBuf bytes.Buffer
 	)
 
 	flush := func() error {
@@ -206,32 +391,43 @@ func readSSEStream(r io.Reader, start time.Time, emit func(StreamEvent) error) e
 			line = strings.TrimRight(line, "\r\n")
 			if line == "" {
 				if fErr := flush(); fErr != nil {
-					return fErr
+					return unframedBuf.String(), fErr
 				}
 			} else if strings.HasPrefix(line, ":") {
 				// SSE comment / keep-alive heartbeat: ignore so TTFE is not triggered prematurely.
 			} else {
 				field := line
 				val := ""
+				hasColon := false
 				if colon := strings.IndexByte(line, ':'); colon != -1 {
+					hasColon = true
 					field = line[:colon]
 					val = line[colon+1:]
 					if strings.HasPrefix(val, " ") {
 						val = val[1:]
 					}
 				}
-				switch field {
-				case "event":
+				switch {
+				case hasColon && field == "event":
 					eventName = val
-				case "data":
+				case hasColon && field == "data":
 					if hasData {
 						dataBuf.WriteByte('\n')
 					}
 					dataBuf.WriteString(val)
 					hasData = true
-				case "id":
+				case hasColon && field == "id":
 					if !strings.ContainsRune(val, '\x00') {
 						eventID = val
+					}
+				case hasColon && field == "retry":
+					// Known SSE reconnect directive; ignore safely
+				default:
+					if unframedBuf.Len() < 4096 {
+						if unframedBuf.Len() > 0 {
+							unframedBuf.WriteByte('\n')
+						}
+						unframedBuf.WriteString(line)
 					}
 				}
 			}
@@ -239,9 +435,9 @@ func readSSEStream(r io.Reader, start time.Time, emit func(StreamEvent) error) e
 
 		if err != nil {
 			if err == io.EOF {
-				return flush()
+				return unframedBuf.String(), flush()
 			}
-			return err
+			return unframedBuf.String(), err
 		}
 	}
 }

@@ -33,8 +33,8 @@ func DisplayRequest(cfg *config.Config, st *styles.Styles) {
 	if cfg.Silent {
 		return
 	}
-	// Suppress request display for JSON/raw/extract/quiet/status-only modes
-	if cfg.Quiet || cfg.StatusOnly || cfg.Format == "json" || cfg.Raw || cfg.Extract != "" {
+	// Suppress request display for JSON/raw/extract/quiet/status-only or focused --diag modes
+	if cfg.Quiet || cfg.StatusOnly || cfg.Format == "json" || cfg.Raw || cfg.Extract != "" || (cfg.Diag && !cfg.Verbose) {
 		return
 	}
 
@@ -166,21 +166,7 @@ func DisplayResponse(cfg *config.Config, resp *client.Response, st *styles.Style
 	fmt.Println()
 
 	if len(resp.Headers) > 0 && cfg.Verbose {
-		keys := make([]string, 0, len(resp.Headers))
-		for k := range resp.Headers {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		fmt.Println(st.Key.Render("Headers:"))
-		for _, k := range keys {
-			vals := resp.Headers[k]
-			masked := make([]string, 0, len(vals))
-			for _, item := range vals {
-				masked = append(masked, config.MaskHeaderValue(k, item))
-			}
-			fmt.Printf("  %s: %s\n", st.Key.Render(k), st.Value.Render(strings.Join(masked, ", ")))
-		}
-		fmt.Println()
+		printMaskedHeaders(resp.Headers, st)
 	}
 
 	if len(resp.Body) > 0 {
@@ -249,12 +235,35 @@ func marshalPrettyJSON(v interface{}) ([]byte, error) {
 	return bytes.TrimRight(buf.Bytes(), "\r\n"), nil
 }
 
+func maskResponseHeaders(h http.Header) map[string][]string {
+	maskedHeaders := make(map[string][]string, len(h))
+	for k, vals := range h {
+		masked := make([]string, 0, len(vals))
+		for _, item := range vals {
+			masked = append(masked, config.MaskHeaderValue(k, item))
+		}
+		maskedHeaders[k] = masked
+	}
+	return maskedHeaders
+}
+
+func printMaskedHeaders(h http.Header, st *styles.Styles) {
+	masked := maskResponseHeaders(h)
+	keys := make([]string, 0, len(masked))
+	for k := range masked {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	fmt.Println(st.Key.Render("Headers:"))
+	for _, k := range keys {
+		fmt.Printf("  %s: %s\n", st.Key.Render(k), st.Value.Render(strings.Join(masked[k], ", ")))
+	}
+	fmt.Println()
+}
+
 // displayResponseJSON outputs a structured JSON representation of the response
 func displayResponseJSON(cfg *config.Config, resp *client.Response) error {
-	headers := make(map[string][]string)
-	for k, v := range resp.Headers {
-		headers[k] = v
-	}
+	headers := maskResponseHeaders(resp.Headers)
 
 	var bodyField interface{}
 	switch {

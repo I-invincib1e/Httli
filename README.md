@@ -176,6 +176,9 @@ echo '{"key":"val"}' | httli -m POST -u https://api.example.com/data -d @-
 | `-o` | `--output` | Save response body to file *(always runs, even with `--raw`)* |
 | `-x` | `--extract` | Extract a field from JSON response using dot notation (`.data.token`, `.items[0].id`; streams per-event when `--stream` or `text/event-stream`) |
 | | `--stream` | Incrementally stream SSE, NDJSON, or chunked responses (auto-enabled on `text/event-stream`) with separate `TTFB` / `TTFE` / `TTFT` metrics |
+| | `--idle-timeout` | Abort stalled streams if no bytes arrive within duration (e.g. `10s`) |
+| | `--diag` | Print `HTTLI · Stream Diagnostics` report (connection, stalls, empty/invalid events, termination) |
+| | `--usage` | Explicit token usage extractor (`openai`, `anthropic`, `ollama`, `gemini`, or `.in,.out` paths) |
 | | `--shape` | Summarize JSON schema structure instead of printing large payloads |
 | | `--max-bytes` | Cap stdout response preview bytes (keeps `--format json` valid with `_truncated`) |
 | | `--format json` | Output structured JSON (`duration_ms`, `ttfb_ms`, `headers`, `body`, or NDJSON events when streaming) for piping to `jq` |
@@ -459,9 +462,23 @@ httli -u https://api.example.com/events --stream --format json | jq -c .
 # Stream SSE with pretty terminal formatting (TTFB + TTFE only, no inferred TTFT)
 httli -u https://api.example.com/sse --stream
 
+# Diagnose an AI router (9Router / OmniRoute) stream with stall detection and explicit usage extraction
+httli -m POST -u http://localhost:20128/v1/chat/completions \
+  -b '{{ROUTER_KEY}}' \
+  -d '{"model":"gpt-4o","stream":true,"messages":[{"role":"user","content":"Hello"}]}' \
+  --stream --diag --idle-timeout 15s -x .choices[0].delta.content --usage openai \
+  --assert status=200 --assert tokens>0 --assert invalid_events==0
+
 # Stream raw chunked text while simultaneously saving bytes to disk
 httli -u https://api.example.com/logs/live --stream -o live.log
 ```
+
+### Stream Diagnostics (`--diag`)
+
+For debugging routers and gateways (e.g. streaming stalls, HTML error responses masquerading as SSE, empty HTTP `200` completions, or token spend), `--diag` emits a clean breakdown:
+- **Timing:** TCP/TLS `Connection` (or `reused`), `First byte` (TTFB), `First event` (TTFE on SSE/NDJSON), `First token` (when `--extract` is active), and `Total`.
+- **Stream health:** `Events`, `Empty events`, `Invalid events`, `Extracted tokens`, `Longest stall`, and explicit `Termination` (`[DONE]`, `EOF`, `idle stall timeout`, `HTML response (not SSE)`, etc.).
+- **Usage (`--usage`):** `Input tokens`, `Output tokens`, and decode `tok/s` — reported only when explicit preset/path extraction matches fields in the response.
 
 > **Note on HTTP errors:** If an endpoint responds with HTTP `4xx`/`5xx` while `--stream` is set, Httli falls back to buffered error rendering so error payloads and `--fail` (`exit 22`) behave consistently.
 
@@ -653,6 +670,7 @@ httli/
 │   ├── output/                 # Response, stream, diff, and agent rendering
 │   │   ├── agent.go            # --shape, --max-bytes, HTML error digest
 │   │   ├── assertions.go       # --assert evaluation & --capture extraction
+│   │   ├── diag.go             # HTTLI · Stream Diagnostics & --usage token extraction
 │   │   ├── diff.go             # Structural JSON & text response diffing
 │   │   ├── output.go
 │   │   └── stream.go           # StreamRenderer & protocol-specific metric formatting

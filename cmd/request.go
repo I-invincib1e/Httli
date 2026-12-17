@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/signal"
@@ -76,27 +77,56 @@ func executeAndRender(cfg *config.Config) int {
 	renderer, streamCB := output.NewStreamRenderer(cfg, st)
 	resp, err := client.ExecuteRequestWithStream(ctx, cfg, streamCB)
 	if err != nil {
-		renderer.Close()
+		var aborted *client.StreamAbortedError
+		if errors.As(err, &aborted) && aborted.Resp != nil {
+			history.Record(cfg, aborted.Resp.StatusCode, aborted.Resp.Duration.Milliseconds())
+			renderer.FinishAborted(aborted.Resp, aborted.Err)
+		} else {
+			renderer.Close()
+		}
 		fmt.Fprintf(os.Stderr, "Error executing request: %v\n", err)
 		return 1
 	}
 
 	history.Record(cfg, resp.StatusCode, resp.Duration.Milliseconds())
 
+	var usageStats *output.UsageStats
 	if resp.Streamed {
+		usageStats = renderer.UsageStats(resp)
 		if err := renderer.Finish(resp); err != nil {
 			fmt.Fprintf(os.Stderr, "Error finalizing stream output: %v\n", err)
 			return 1
 		}
 	} else {
-		if err := output.DisplayResponse(cfg, resp, st); err != nil {
-			fmt.Fprintf(os.Stderr, "Error displaying response: %v\n", err)
-			return 1
+		if ue, uErr := output.NewUsageExtractor(cfg.Usage); uErr == nil && ue != nil {
+			ue.ObserveJSON(resp.Body)
+			usageStats = ue.Finalize(resp)
+		}
+		if cfg.Diag && !cfg.Verbose && cfg.Format != "json" && cfg.Extract == "" && !cfg.Quiet {
+			if cfg.OutputFile != "" {
+				if err := os.WriteFile(cfg.OutputFile, resp.Body, 0644); err != nil {
+					fmt.Fprintf(os.Stderr, "Error saving file: %v\n", err)
+					return 1
+				}
+			}
+			output.DisplayDiagnosticsReport(os.Stdout, cfg, resp, usageStats, nil, st)
+		} else {
+			if err := output.DisplayResponse(cfg, resp, st); err != nil {
+				fmt.Fprintf(os.Stderr, "Error displaying response: %v\n", err)
+				return 1
+			}
+			if cfg.Diag && cfg.Format != "json" && !cfg.Silent && !cfg.StatusOnly && !(cfg.Raw && cfg.Extract == "") {
+				targetW := os.Stderr
+				if cfg.Extract == "" {
+					targetW = os.Stdout
+				}
+				output.DisplayDiagnosticsReport(targetW, cfg, resp, usageStats, nil, st)
+			}
 		}
 	}
 
 	if len(cfg.Assert) > 0 {
-		if err := output.EvaluateAssertions(resp, cfg.Assert); err != nil {
+		if err := output.EvaluateAssertionsWithUsage(resp, usageStats, cfg.Assert); err != nil {
 			fmt.Fprintf(os.Stderr, "Assertion failed: %v\n", err)
 			return 1
 		}

@@ -764,3 +764,78 @@ func TestCLI_Path3_AgentErgonomics_Chaining_Diff_And_CurlImport(t *testing.T) {
 		t.Fatalf("collection skill failed (exit %d): stdout=%q stderr=%q", skillRes.ExitCode, skillRes.Stdout, skillRes.Stderr)
 	}
 }
+
+func TestCLI_StreamDiagnostics_RouterFailureModes(t *testing.T) {
+	workDir, tmpRoot := setupCLIWorkspace(t)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/ok":
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(200)
+			flusher, _ := w.(http.Flusher)
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n"))
+			if flusher != nil {
+				flusher.Flush()
+			}
+			time.Sleep(30 * time.Millisecond)
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}\n\n"))
+			_, _ = w.Write([]byte("data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":20}}\n\ndata: [DONE]\n\n"))
+		case "/empty-completion":
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(200)
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\ndata: [DONE]\n\n"))
+		case "/html-sse":
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(200)
+			_, _ = w.Write([]byte("<!doctype html><html><title>503 Router Unavailable</title><body>restarting</body></html>"))
+		case "/stall":
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(200)
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n"))
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			time.Sleep(500 * time.Millisecond)
+		}
+	}))
+	defer srv.Close()
+
+	// 1. Healthy stream with --diag --usage openai --extract --assert
+	okRes := runCLI(t, workDir, tmpRoot, nil,
+		"-u", srv.URL+"/ok",
+		"--stream", "--diag", "--usage", "openai",
+		"-x", ".choices[0].delta.content",
+		"--assert", "status=200", "--assert", "tokens>0", "--assert", "output_tokens==20", "--assert", "termination==[DONE]",
+		"--no-history",
+	)
+	if okRes.ExitCode != 0 || strings.TrimSpace(okRes.Stdout) != "Hello" {
+		t.Fatalf("healthy --diag stream failed (exit %d): stdout=%q stderr=%q", okRes.ExitCode, okRes.Stdout, okRes.Stderr)
+	}
+	for _, want := range []string{"HTTLI · Stream Diagnostics", "Input tokens", "10", "Output tokens", "20", "Termination", "[DONE]", "Stream completed successfully"} {
+		if !strings.Contains(okRes.Stderr, want) {
+			t.Errorf("expected %q in diag stderr:\n%s", want, okRes.Stderr)
+		}
+	}
+
+	// 2. HTTP 200 with 0 generated tokens caught by --assert tokens>0 + warning in --diag
+	emptyRes := runCLI(t, workDir, tmpRoot, nil,
+		"-u", srv.URL+"/empty-completion",
+		"--diag", "-x", ".choices[0].delta.content", "--assert", "tokens>0", "--no-history",
+	)
+	if emptyRes.ExitCode == 0 || !strings.Contains(emptyRes.Stderr, "0 extracted tokens") {
+		t.Fatalf("expected 0 extracted tokens failure, got exit=%d stderr=%q", emptyRes.ExitCode, emptyRes.Stderr)
+	}
+
+	// 3. Disguised HTML on HTTP 200 SSE surfaces HTML digest and fails nonzero
+	htmlRes := runCLI(t, workDir, tmpRoot, nil, "-u", srv.URL+"/html-sse", "--diag", "--no-history")
+	if htmlRes.ExitCode == 0 || !strings.Contains(htmlRes.Stdout, "503 Router Unavailable") || !strings.Contains(htmlRes.Stdout, "HTML response (not SSE)") {
+		t.Fatalf("expected disguised HTML detection, got exit=%d stdout=%q stderr=%q", htmlRes.ExitCode, htmlRes.Stdout, htmlRes.Stderr)
+	}
+
+	// 4. Mid-stream stall caught by --idle-timeout
+	stallRes := runCLI(t, workDir, tmpRoot, nil, "-u", srv.URL+"/stall", "--stream", "--diag", "--idle-timeout", "100ms", "--no-history")
+	if stallRes.ExitCode == 0 || !strings.Contains(stallRes.Stdout, "idle stall timeout") {
+		t.Fatalf("expected idle stall timeout diagnostic, got exit=%d stdout=%q stderr=%q", stallRes.ExitCode, stallRes.Stdout, stallRes.Stderr)
+	}
+}

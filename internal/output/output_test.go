@@ -298,7 +298,7 @@ func TestDisplayResponse_JSONIncludesTTFBMs(t *testing.T) {
 		Status:     "200 OK",
 		Duration:   95 * time.Millisecond,
 		TTFB:       18 * time.Millisecond,
-		Headers:    http.Header{},
+		Headers:    http.Header{"Set-Cookie": {"__cf_bm=secret_cookie_val; HttpOnly"}},
 		Body:       []byte(`{"ok":true}`),
 	}
 
@@ -307,6 +307,13 @@ func TestDisplayResponse_JSONIncludesTTFBMs(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
+
+	if strings.Contains(out, "secret_cookie_val") {
+		t.Fatalf("--format json leaked Set-Cookie value:\n%s", out)
+	}
+	if !strings.Contains(out, `"__cf_bm=***; HttpOnly"`) {
+		t.Errorf("expected masked Set-Cookie in JSON headers:\n%s", out)
+	}
 
 	var parsed JSONResponse
 	if err := json.Unmarshal([]byte(out), &parsed); err != nil {

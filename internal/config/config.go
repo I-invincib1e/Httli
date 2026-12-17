@@ -33,6 +33,9 @@ type Config struct {
 	DryRun           bool
 	NoHistory        bool
 	Stream           bool
+	IdleTimeout      time.Duration
+	Diag             bool
+	Usage            string
 	ReadOnly         bool
 	AllowedHosts     string
 
@@ -150,6 +153,15 @@ func (c *Config) ApplyOverrides(runCfg *Config) {
 		if runCfg.HasFlag("stream") {
 			c.Stream = runCfg.Stream
 		}
+		if runCfg.HasFlag("idle-timeout") {
+			c.IdleTimeout = runCfg.IdleTimeout
+		}
+		if runCfg.HasFlag("diag") {
+			c.Diag = runCfg.Diag
+		}
+		if runCfg.HasFlag("usage") {
+			c.Usage = runCfg.Usage
+		}
 		if runCfg.HasFlag("read-only") {
 			c.ReadOnly = runCfg.ReadOnly
 		}
@@ -223,6 +235,13 @@ func (c *Config) ApplyOverrides(runCfg *Config) {
 	c.Silent = runCfg.Silent
 	c.NoHistory = runCfg.NoHistory
 	c.Stream = runCfg.Stream
+	c.Diag = runCfg.Diag
+	if runCfg.IdleTimeout > 0 {
+		c.IdleTimeout = runCfg.IdleTimeout
+	}
+	if runCfg.Usage != "" {
+		c.Usage = runCfg.Usage
+	}
 	c.ReadOnly = runCfg.ReadOnly
 	c.Shape = runCfg.Shape
 	if runCfg.AllowedHosts != "" {
@@ -286,11 +305,11 @@ func ParseFlagsNoEnv(args []string) (*Config, error) {
 
 func parseFlagsWithOptions(args []string, loadEnv bool) (*Config, error) {
 	var method, url, body, bodyFile, bearerToken, basicAuth, outputFile, env string
-	var format, extract, allowHosts string
+	var format, extract, allowHosts, usage string
 	var headerFlags, assertFlags, captureFlags stringSliceFlag
-	var timeout time.Duration
+	var timeout, idleTimeout time.Duration
 	var retry, retryDelay, maxBytes int
-	var followRedirects, silent, quiet, verbose, statusOnly, ignoreMissingEnv, dryRun, noHistory, stream, readOnly bool
+	var followRedirects, silent, quiet, verbose, statusOnly, ignoreMissingEnv, dryRun, noHistory, stream, diag, readOnly bool
 	var fail, failFast, raw, retryBackoff, shape bool
 
 	fs := flag.NewFlagSet("httli", flag.ContinueOnError)
@@ -338,6 +357,9 @@ func parseFlagsWithOptions(args []string, loadEnv bool) (*Config, error) {
 	fs.BoolVar(&dryRun, "dry-run", false, "Print request without execution")
 	fs.BoolVar(&noHistory, "no-history", false, "Do not record this request in history")
 	fs.BoolVar(&stream, "stream", false, "Stream response incrementally (SSE, NDJSON, or raw chunks)")
+	fs.DurationVar(&idleTimeout, "idle-timeout", 0, "Abort stream if no bytes arrive within duration (e.g. 5s)")
+	fs.BoolVar(&diag, "diag", false, "Print stream/router diagnostics report (timing, stalls, termination)")
+	fs.StringVar(&usage, "usage", "", "Extract token usage preset (openai, anthropic, ollama, gemini) or .in,.out JSON paths")
 	fs.BoolVar(&readOnly, "read-only", false, "Only permit GET, HEAD, and OPTIONS requests")
 	fs.StringVar(&allowHosts, "allow-hosts", "", "Comma-separated allowed host patterns (overrides HTTLI_ALLOWED_HOSTS)")
 
@@ -416,6 +438,12 @@ func parseFlagsWithOptions(args []string, loadEnv bool) (*Config, error) {
 	if maxBytes < 0 {
 		return nil, fmt.Errorf("--max-bytes cannot be negative")
 	}
+	if idleTimeout < 0 {
+		return nil, fmt.Errorf("--idle-timeout cannot be negative")
+	}
+	if _, err := ParseUsageSpec(usage); err != nil {
+		return nil, err
+	}
 	for _, expr := range assertFlags {
 		if err := ValidateAssertExpr(expr); err != nil {
 			return nil, err
@@ -450,6 +478,9 @@ func parseFlagsWithOptions(args []string, loadEnv bool) (*Config, error) {
 		DryRun:           dryRun,
 		NoHistory:        noHistory,
 		Stream:           stream,
+		IdleTimeout:      idleTimeout,
+		Diag:             diag,
+		Usage:            usage,
 		ReadOnly:         readOnly,
 		AllowedHosts:     allowHosts,
 		Format:           format,
@@ -482,6 +513,8 @@ func IsValueFlag(flag string) bool {
 		"-t", "--timeout",
 		"-r", "--retry",
 		"--retry-delay",
+		"--idle-timeout",
+		"--usage",
 		"--allow-hosts",
 		"--format",
 		"-x", "--extract",
@@ -657,6 +690,9 @@ func PrintRequestFlags(w io.Writer) {
 	fmt.Fprintf(w, "      --retry-delay <S>     Seconds between retries (default: 2)\n")
 	fmt.Fprintf(w, "      --retry-backoff       Exponential backoff for retries\n")
 	fmt.Fprintf(w, "      --stream              Stream SSE, NDJSON, or raw responses with TTFB/TTFE/TTFT\n")
+	fmt.Fprintf(w, "      --idle-timeout <DUR>  Abort stalled streams after inactivity (e.g. 5s)\n")
+	fmt.Fprintf(w, "      --diag                Print stream & connection diagnostics card\n")
+	fmt.Fprintf(w, "      --usage <SPEC>        Extract token usage (openai|anthropic|ollama|gemini|.in,.out)\n")
 	fmt.Fprintf(w, "  -x, --extract <PATH>      Extract JSON path (.choices[0].delta.content; live when streaming)\n")
 	fmt.Fprintf(w, "      --shape               Summarize JSON response structure instead of full payload\n")
 	fmt.Fprintf(w, "      --max-bytes <N>       Cap stdout response preview size in bytes\n")

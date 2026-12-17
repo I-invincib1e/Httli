@@ -143,12 +143,75 @@ func ValidateAssertExpr(expr string) error {
 
 func validateAssertTarget(lhs, full string) error {
 	switch lhs {
-	case "status", "duration_ms", "ttfb_ms", "ttfe_ms", "ttft_ms":
+	case "status", "duration_ms", "ttfb_ms", "ttfe_ms", "ttft_ms",
+		"connect_ms", "events", "empty_events", "invalid_events",
+		"tokens", "longest_stall_ms", "termination", "input_tokens", "output_tokens":
 		return nil
 	default:
 		if strings.HasPrefix(lhs, ".") && len(lhs) > 1 {
 			return nil
 		}
-		return fmt.Errorf("invalid --assert target %q in %q (use status, duration_ms, ttfb_ms, ttfe_ms, ttft_ms, or .json.path)", lhs, full)
+		return fmt.Errorf("invalid --assert target %q in %q", lhs, full)
 	}
+}
+
+// UsageSpec defines JSON paths used to extract input/output token counts from responses or streams.
+type UsageSpec struct {
+	InputPaths  []string
+	OutputPaths []string
+}
+
+// ParseUsageSpec resolves a --usage adapter preset (openai, anthropic, ollama, gemini)
+// or explicit comma-separated JSON dot-paths (.in.path,.out.path or .out.path).
+func ParseUsageSpec(raw string) (*UsageSpec, error) {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return nil, nil
+	}
+	switch strings.ToLower(v) {
+	case "openai":
+		return &UsageSpec{
+			InputPaths:  []string{".usage.prompt_tokens", ".usage.input_tokens"},
+			OutputPaths: []string{".usage.completion_tokens", ".usage.output_tokens"},
+		}, nil
+	case "anthropic":
+		return &UsageSpec{
+			InputPaths:  []string{".message.usage.input_tokens", ".usage.input_tokens"},
+			OutputPaths: []string{".usage.output_tokens"},
+		}, nil
+	case "ollama":
+		return &UsageSpec{
+			InputPaths:  []string{".prompt_eval_count"},
+			OutputPaths: []string{".eval_count"},
+		}, nil
+	case "gemini":
+		return &UsageSpec{
+			InputPaths:  []string{".usageMetadata.promptTokenCount"},
+			OutputPaths: []string{".usageMetadata.candidatesTokenCount"},
+		}, nil
+	}
+
+	if strings.Contains(v, ",") {
+		inPath, outPath, _ := strings.Cut(v, ",")
+		inPath = strings.TrimSpace(inPath)
+		outPath = strings.TrimSpace(outPath)
+		if (inPath == "" && outPath == "") ||
+			(inPath != "" && !strings.HasPrefix(inPath, ".")) ||
+			(outPath != "" && !strings.HasPrefix(outPath, ".")) {
+			return nil, fmt.Errorf("invalid --usage spec %q: use preset (openai, anthropic, ollama, gemini) or '.in.path,.out.path'", raw)
+		}
+		spec := &UsageSpec{}
+		if inPath != "" {
+			spec.InputPaths = []string{inPath}
+		}
+		if outPath != "" {
+			spec.OutputPaths = []string{outPath}
+		}
+		return spec, nil
+	}
+
+	if strings.HasPrefix(v, ".") && len(v) > 1 {
+		return &UsageSpec{OutputPaths: []string{v}}, nil
+	}
+	return nil, fmt.Errorf("invalid --usage spec %q: use openai, anthropic, ollama, gemini, or '.in.path,.out.path'", raw)
 }
