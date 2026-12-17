@@ -3,6 +3,7 @@ package cmd
 import (
 	"fmt"
 	"os"
+	"sort"
 	"strings"
 
 	"github.com/I-invincib1e/httli/internal/config"
@@ -14,10 +15,10 @@ type Command struct {
 	Long             string // optional detailed description
 	ShowRequestFlags bool
 	Run              func(args []string)
-	PreRun  func(args []string) error // optional: runs before Run, aborts on error
-	PostRun func(args []string)       // optional: runs after Run
-	Subs    map[string]*Command
-	Aliases []string
+	PreRun           func(args []string) error // optional: runs before Run, aborts on error
+	PostRun          func(args []string)       // optional: runs after Run
+	Subs             map[string]*Command
+	Aliases          []string
 }
 
 func (c *Command) AddCommand(sub *Command) {
@@ -41,16 +42,10 @@ func (c *Command) PrintHelp() {
 
 	if len(c.Subs) > 0 {
 		fmt.Fprintf(os.Stderr, "Commands:\n")
-		visited := make(map[*Command]bool)
-		for k, sub := range c.Subs {
-			if visited[sub] {
-				continue
-			}
-			visited[sub] = true
-			primary := strings.Split(sub.Use, " ")[0]
-			if k != primary {
-				continue
-			}
+		names := collectCommandNames(c)
+		sort.Strings(names)
+		for _, primary := range names {
+			sub := c.Subs[primary]
 			aliasStr := ""
 			if len(sub.Aliases) > 0 {
 				aliasStr = fmt.Sprintf(" (alias: %s)", strings.Join(sub.Aliases, ", "))

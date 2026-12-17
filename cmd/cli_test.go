@@ -1057,3 +1057,18 @@ func TestCLI_HardeningSprintRegressions(t *testing.T) {
 		t.Errorf("expected host allowlist error, got stderr=%q", r9.Stderr)
 	}
 }
+
+func TestCLI_HelpCommandsSortedDeterministically(t *testing.T) {
+	workDir, tmpRoot := setupCLIWorkspace(t)
+	res := runCLI(t, workDir, tmpRoot, nil, "collection", "--help")
+	if res.ExitCode != 0 {
+		t.Fatalf("collection --help failed: exit=%d stderr=%q", res.ExitCode, res.Stderr)
+	}
+	idxDescribe := strings.Index(res.Stderr, "  describe ")
+	idxList := strings.Index(res.Stderr, "  list ")
+	idxRunAll := strings.Index(res.Stderr, "  run-all ")
+	idxSave := strings.Index(res.Stderr, "  save ")
+	if !(idxDescribe > 0 && idxDescribe < idxList && idxList < idxRunAll && idxRunAll < idxSave) {
+		t.Errorf("expected commands sorted alphabetically, got:\n%s", res.Stderr)
+	}
+}

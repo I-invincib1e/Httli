@@ -9,7 +9,9 @@ This guide walks you through installing, configuring, and making your first API 
 - [Go 1.21+](https://go.dev/dl/) installed
 - Git installed
 
-### Build from source
+### Prebuilt binaries or build from source
+Prebuilt Windows (`.zip`), macOS, and Linux (`.tar.gz`) archives are available on [GitHub Releases](https://github.com/I-invincib1e/Httli/releases/latest), or install via `install.sh` / `go install` in [README.md](../README.md#install).
+
 ```bash
 git clone https://github.com/I-invincib1e/Httli.git
 cd Httli
@@ -127,6 +129,7 @@ source <(./httli completion zsh)
 
 ## Next Steps
 
-- 📁 [Collections Guide](COLLECTIONS.md) — Save, organize, and share API workflows
+- 📖 [Full Reference](REFERENCE.md) — Complete commands, flags, telemetry, and safety reference
+- 📁 [Collections Guide](COLLECTIONS.md) — Save, organize, order, and share API workflows
 - 🌍 [Environments Guide](ENVIRONMENTS.md) — Master variable interpolation
 - 🤝 [Contributing](../CONTRIBUTING.md) — Help improve Httli

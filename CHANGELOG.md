@@ -4,6 +4,21 @@ All notable changes to Httli are documented here.
 
 ---
 
+## [v1.3.2] — 2026-12-17
+
+Phase 7 dogfooding & Phase 8 ship polish.
+
+### 📖 Documentation & Positioning
+
+- **Lean README overhaul** — Refocused `README.md` around Httli's primary workflow (terminal HTTP client and AI/SSE stream diagnostics) with a single-screen problem/solution walkthrough, `screenshot.png`, install instructions for macOS/Linux/Windows, and memory limitations for buffered downloads.
+- **Dedicated Reference (`docs/REFERENCE.md`)** — Extracted the complete command overview, full flag tables, telemetry definitions, safety defaults, exit codes, and architecture/storage internals into `docs/REFERENCE.md`, linked from `README.md` and `docs/GETTING_STARTED.md`.
+
+### 🛠 Polish
+
+- **Deterministic `--help` command ordering** — Sorted `Commands:` listings alphabetically in `Command.PrintHelp()` instead of iterating an unordered map.
+
+---
+
 ## [v1.3.1] — 2026-12-17
 
 Phase 6 hardening sprint: reliability, security, predictability, and CLI polish fixes.
