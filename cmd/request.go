@@ -1,8 +1,10 @@
 package cmd
 
 import (
+	"context"
 	"fmt"
 	"os"
+	"os/signal"
 	"strings"
 
 	"github.com/I-invincib1e/httli/internal/client"
@@ -13,14 +15,16 @@ import (
 )
 
 var RequestCmd = &Command{
-	Use:   "request",
-	Short: "Make HTTP requests directly",
-	Long:  "Send one-time HTTP requests to any URL with full flag support.",
+	Use:              "request",
+	Short:            "Make HTTP requests directly",
+	Long:             "Send one-time HTTP requests to any URL with full flag support.",
+	ShowRequestFlags: true,
 }
 
 var RequestSendCmd = &Command{
-	Use:   "send",
-	Short: "Send a new raw request",
+	Use:              "send",
+	Short:            "Send a new raw request",
+	ShowRequestFlags: true,
 	Run: func(args []string) {
 		parseArgs := args
 		if pos, flagArgs := config.SplitPositionalAndFlags(args); pos != "" &&
@@ -38,44 +42,60 @@ var RequestSendCmd = &Command{
 			os.Exit(1)
 		}
 
-		if err := cfg.InterpolateAll(); err != nil {
-			fmt.Fprintf(os.Stderr, "Error interpolating: %v\n", err)
-			os.Exit(1)
+		os.Exit(executeAndRender(cfg))
+	},
+}
+
+func executeAndRender(cfg *config.Config) int {
+	if err := cfg.InterpolateAll(); err != nil {
+		fmt.Fprintf(os.Stderr, "Error interpolating: %v\n", err)
+		return 1
+	}
+
+	st := styles.New()
+
+	if cfg.Verbose {
+		fmt.Fprintf(os.Stderr, "Loaded env file(s) internally.\n")
+	}
+
+	output.DisplayRequest(cfg, st)
+
+	if cfg.DryRun {
+		fmt.Println("\n[Dry Run] Request fully interpolated, no network call made.")
+		return 0
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+
+	renderer, streamCB := output.NewStreamRenderer(cfg, st)
+	resp, err := client.ExecuteRequestWithStream(ctx, cfg, streamCB)
+	if err != nil {
+		renderer.Close()
+		fmt.Fprintf(os.Stderr, "Error executing request: %v\n", err)
+		return 1
+	}
+
+	history.Record(cfg, resp.StatusCode, resp.Duration.Milliseconds())
+
+	if resp.Streamed {
+		if err := renderer.Finish(resp); err != nil {
+			fmt.Fprintf(os.Stderr, "Error finalizing stream output: %v\n", err)
+			return 1
 		}
-
-		st := styles.New()
-
-		if cfg.Verbose {
-			fmt.Fprintf(os.Stderr, "Loaded env file(s) internally.\n")
-		}
-
-		output.DisplayRequest(cfg, st)
-
-		if cfg.DryRun {
-			fmt.Println("\n[Dry Run] Request fully interpolated, no network call made.")
-			os.Exit(0)
-		}
-
-		resp, err := client.ExecuteRequest(cfg)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error executing request: %v\n", err)
-			os.Exit(1)
-		}
-
-		history.Record(cfg, resp.StatusCode, resp.Duration.Milliseconds())
-
+	} else {
 		if err := output.DisplayResponse(cfg, resp, st); err != nil {
 			fmt.Fprintf(os.Stderr, "Error displaying response: %v\n", err)
-			os.Exit(1)
+			return 1
 		}
+	}
 
-		// --fail: exit 22 on HTTP 4xx/5xx (curl convention)
-		if cfg.Fail && resp.StatusCode >= 400 {
-			os.Exit(22)
-		}
+	// --fail: exit 22 on HTTP 4xx/5xx (curl convention)
+	if cfg.Fail && resp.StatusCode >= 400 {
+		return 22
+	}
 
-		os.Exit(0)
-	},
+	return 0
 }
 
 func init() {

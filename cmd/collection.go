@@ -5,10 +5,8 @@ import (
 	"os"
 	"strings"
 
-	"github.com/I-invincib1e/httli/internal/client"
 	"github.com/I-invincib1e/httli/internal/collections"
 	"github.com/I-invincib1e/httli/internal/config"
-	"github.com/I-invincib1e/httli/internal/history"
 	"github.com/I-invincib1e/httli/internal/output"
 	"github.com/I-invincib1e/httli/internal/styles"
 )
@@ -138,42 +136,7 @@ var CollectionRunCmd = &Command{
 		}
 
 		cfg.ApplyOverrides(runCfg)
-
-		if err := cfg.InterpolateAll(); err != nil {
-			fmt.Fprintf(os.Stderr, "Error interpolating: %v\n", err)
-			os.Exit(1)
-		}
-
-		if runCfg.Verbose {
-			fmt.Fprintf(os.Stderr, "Loaded env file(s) intentionally.\n")
-		}
-
-		st := styles.New()
-		output.DisplayRequest(cfg, st)
-
-		if cfg.DryRun {
-			fmt.Println("\n[Dry Run] Request fully interpolated, no network call made.")
-			os.Exit(0)
-		}
-
-		resp, err := client.ExecuteRequest(cfg)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error executing request: %v\n", err)
-			os.Exit(1)
-		}
-
-		history.Record(cfg, resp.StatusCode, resp.Duration.Milliseconds())
-
-		if err := output.DisplayResponse(cfg, resp, st); err != nil {
-			fmt.Fprintf(os.Stderr, "Error displaying response: %v\n", err)
-			os.Exit(1)
-		}
-
-		if cfg.Fail && resp.StatusCode >= 400 {
-			os.Exit(22)
-		}
-
-		os.Exit(0)
+		os.Exit(executeAndRender(cfg))
 	},
 }
 

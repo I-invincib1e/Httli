@@ -30,6 +30,8 @@ type RequestData struct {
 	FollowRedirects bool              `json:"follow_redirects,omitempty"`
 	Retry           int               `json:"retry,omitempty"`
 	RetryDelay      int               `json:"retry_delay,omitempty"`
+	RetryBackoff    bool              `json:"retry_backoff,omitempty"`
+	Stream          bool              `json:"stream,omitempty"`
 	Description     string            `json:"description,omitempty"`
 	CreatedAt       string            `json:"created_at,omitempty"`
 	UpdatedAt       string            `json:"updated_at,omitempty"`
@@ -101,6 +103,8 @@ func configToRequestData(cfg *config.Config) RequestData {
 		FollowRedirects: cfg.FollowRedirects,
 		Retry:           cfg.Retry,
 		RetryDelay:      cfg.RetryDelay,
+		RetryBackoff:    cfg.RetryBackoff,
+		Stream:          cfg.Stream,
 	}
 	if cfg.Timeout > 0 {
 		rd.TimeoutStr = cfg.Timeout.String()
@@ -120,6 +124,8 @@ func requestDataToConfig(req RequestData) *config.Config {
 		FollowRedirects: req.FollowRedirects,
 		Retry:           req.Retry,
 		RetryDelay:      req.RetryDelay,
+		RetryBackoff:    req.RetryBackoff,
+		Stream:          req.Stream,
 		Timeout:         30 * time.Second, // safe default
 	}
 	// Parse stored timeout string (e.g. "10s", "1m")

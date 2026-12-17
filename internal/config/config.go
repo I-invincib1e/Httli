@@ -32,6 +32,7 @@ type Config struct {
 	RetryBackoff     bool // opt-in exponential backoff
 	DryRun           bool
 	NoHistory        bool
+	Stream           bool
 
 	// Output control flags
 	Format   string // "json" for structured output, "" for pretty
@@ -123,6 +124,9 @@ func (c *Config) ApplyOverrides(runCfg *Config) {
 		if runCfg.HasFlag("no-history") {
 			c.NoHistory = runCfg.NoHistory
 		}
+		if runCfg.HasFlag("stream") {
+			c.Stream = runCfg.Stream
+		}
 		if runCfg.HasFlag("output") {
 			c.OutputFile = runCfg.OutputFile
 		}
@@ -177,6 +181,7 @@ func (c *Config) ApplyOverrides(runCfg *Config) {
 	c.Verbose = runCfg.Verbose
 	c.Silent = runCfg.Silent
 	c.NoHistory = runCfg.NoHistory
+	c.Stream = runCfg.Stream
 
 	if runCfg.OutputFile != "" {
 		c.OutputFile = runCfg.OutputFile
@@ -221,7 +226,7 @@ func ParseFlags(args []string) (*Config, error) {
 	var headerFlags stringSliceFlag
 	var timeout time.Duration
 	var retry, retryDelay int
-	var followRedirects, silent, quiet, verbose, statusOnly, ignoreMissingEnv, dryRun, noHistory bool
+	var followRedirects, silent, quiet, verbose, statusOnly, ignoreMissingEnv, dryRun, noHistory, stream bool
 	var fail, failFast, raw, retryBackoff bool
 
 	fs := flag.NewFlagSet("httli", flag.ContinueOnError)
@@ -268,6 +273,7 @@ func ParseFlags(args []string) (*Config, error) {
 	fs.BoolVar(&retryBackoff, "retry-backoff", false, "Use exponential backoff for retries (delay doubles each attempt, capped at 30s)")
 	fs.BoolVar(&dryRun, "dry-run", false, "Print request without execution")
 	fs.BoolVar(&noHistory, "no-history", false, "Do not record this request in history")
+	fs.BoolVar(&stream, "stream", false, "Stream response incrementally (SSE, NDJSON, or raw chunks)")
 
 	// Output control flags
 	fs.StringVar(&format, "format", "", "Output format: 'json' for structured output")
@@ -355,6 +361,7 @@ func ParseFlags(args []string) (*Config, error) {
 		RetryBackoff:     retryBackoff,
 		DryRun:           dryRun,
 		NoHistory:        noHistory,
+		Stream:           stream,
 		Format:           format,
 		Fail:             fail,
 		FailFast:         failFast,
@@ -529,6 +536,38 @@ func isHeaderToken(s string) bool {
 	return true
 }
 
+// PrintRequestFlags writes a concise grouped reference of request and output flags.
+func PrintRequestFlags(w io.Writer) {
+	fmt.Fprintf(w, "Request & Output Flags:\n")
+	fmt.Fprintf(w, "  -m, --method <METHOD>     HTTP method (default: GET)\n")
+	fmt.Fprintf(w, "  -u, --url <URL>           URL to request\n")
+	fmt.Fprintf(w, "  -d, --data <BODY>         Request body (string, @file, or @- for stdin)\n")
+	fmt.Fprintf(w, "  -f, --file <PATH>         Read request body from file\n")
+	fmt.Fprintf(w, "  -H, --header <Key:Val>    Request header (repeatable)\n")
+	fmt.Fprintf(w, "  -b, --bearer <TOKEN>      Bearer token\n")
+	fmt.Fprintf(w, "  -a, --auth <user:pass>    Basic authentication\n")
+	fmt.Fprintf(w, "  -e, --env <NAME>          Environment name (loads .env.<name>)\n")
+	fmt.Fprintf(w, "  -t, --timeout <DUR>       Request / response-header timeout (default: 30s)\n")
+	fmt.Fprintf(w, "  -L, --follow              Follow HTTP redirects\n")
+	fmt.Fprintf(w, "  -r, --retry <N>           Retries on network error or 5xx\n")
+	fmt.Fprintf(w, "      --retry-delay <S>     Seconds between retries (default: 2)\n")
+	fmt.Fprintf(w, "      --retry-backoff       Exponential backoff for retries\n")
+	fmt.Fprintf(w, "      --stream              Stream SSE, NDJSON, or raw responses with TTFB/TTFE/TTFT\n")
+	fmt.Fprintf(w, "  -x, --extract <PATH>      Extract JSON path (.choices[0].delta.content; live when streaming)\n")
+	fmt.Fprintf(w, "      --format json         Structured JSON output (or NDJSON when streaming)\n")
+	fmt.Fprintf(w, "  -o, --output <FILE>       Save response body to file\n")
+	fmt.Fprintf(w, "      --raw                 Raw response body only\n")
+	fmt.Fprintf(w, "  -s, --status-only         Print only HTTP status code\n")
+	fmt.Fprintf(w, "  -q, --quiet               Print response body only\n")
+	fmt.Fprintf(w, "  -S, --silent              Suppress all output\n")
+	fmt.Fprintf(w, "  -v, --verbose             Show headers, request body, and TTFB\n")
+	fmt.Fprintf(w, "  -F, --fail                Exit 22 on HTTP 4xx/5xx\n")
+	fmt.Fprintf(w, "      --fail-fast           Stop batch run-all on first failure and exit nonzero\n")
+	fmt.Fprintf(w, "      --no-history          Do not record this request in history\n")
+	fmt.Fprintf(w, "      --dry-run             Print resolved request without executing\n")
+	fmt.Fprintf(w, "      --ignore-missing-env  Leave unresolved {{VAR}} placeholders as-is\n")
+}
+
 func PrintUsage() {
 	fmt.Fprintf(os.Stderr, "Httli - A single Go binary HTTP client and developer workflow CLI\n\n")
 	fmt.Fprintf(os.Stderr, "Usage:\n")
@@ -540,5 +579,6 @@ func PrintUsage() {
 	fmt.Fprintf(os.Stderr, "  httli env list                        Show loaded environment\n")
 	fmt.Fprintf(os.Stderr, "  httli completion <shell>              Generate shell completions\n")
 	fmt.Fprintf(os.Stderr, "  httli version                         Print version\n\n")
-	fmt.Fprintf(os.Stderr, "Run 'httli --help' or 'httli <command> --help' for details.\n")
+	PrintRequestFlags(os.Stderr)
+	fmt.Fprintf(os.Stderr, "\nRun 'httli --help' or 'httli <command> --help' for details.\n")
 }

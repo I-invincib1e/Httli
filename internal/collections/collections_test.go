@@ -285,3 +285,42 @@ func TestUpdateRequest_PartialFlagUpdatePreservesExistingFields(t *testing.T) {
 func ParseTestConfig(args []string) (*config.Config, error) {
 	return config.ParseFlags(args)
 }
+
+func TestSaveUpdateGet_PreservesStreamAndBackoff(t *testing.T) {
+	setupLocalCollectionDir(t)
+
+	initial, err := ParseTestConfig([]string{"-m", "POST", "-u", "{{BASE}}/chat", "--stream", "--retry-backoff"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveRequest("ai/chat", initial); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := GetRequest("ai/chat")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.Stream || !got.RetryBackoff {
+		t.Fatalf("expected Stream=true and RetryBackoff=true after GetRequest, got %+v", got)
+	}
+
+	patch, err := ParseTestConfig([]string{"--stream=false"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := UpdateRequest("ai/chat", patch); err != nil {
+		t.Fatal(err)
+	}
+
+	updated, err := GetRequest("ai/chat")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.Stream {
+		t.Errorf("expected Stream=false after partial --stream=false update")
+	}
+	if !updated.RetryBackoff || updated.URL != "{{BASE}}/chat" {
+		t.Errorf("partial update clobbered unrelated fields: %+v", updated)
+	}
+}

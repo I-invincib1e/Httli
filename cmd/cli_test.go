@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 var testBinPath string
@@ -535,5 +536,131 @@ func TestCLI_RealUseErgonomics_UpdatePreserves_FlagOrdering_And_ErrorSanitizatio
 		if strings.Contains(errRes.Stderr, secret) || strings.Contains(errRes.Stdout, secret) {
 			t.Fatalf("error output leaked %q:\nstderr:\n%s\nstdout:\n%s", secret, errRes.Stderr, errRes.Stdout)
 		}
+	}
+}
+
+func TestCLI_Stream_SSE_AutoDetectedAndDistinctMetrics(t *testing.T) {
+	workDir, tmpRoot := setupCLIWorkspace(t)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/raw" {
+			w.Header().Set("Content-Type", "text/plain")
+			w.WriteHeader(200)
+			_, _ = w.Write([]byte("raw-part-1 "))
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			time.Sleep(25 * time.Millisecond)
+			_, _ = w.Write([]byte("raw-part-2"))
+			return
+		}
+		if r.URL.Path == "/ndjson" {
+			w.Header().Set("Content-Type", "application/x-ndjson")
+			w.WriteHeader(200)
+			_, _ = w.Write([]byte("{\"message\":{\"content\":\"Saved \"}}\n{\"message\":{\"content\":\"OK\"}}\n"))
+			return
+		}
+		if r.URL.Path == "/json" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(200)
+			_, _ = w.Write([]byte(`{"nested":{"val":"buffered-ok"}}`))
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(200)
+		flusher, _ := w.(http.Flusher)
+
+		_, _ = w.Write([]byte(": heartbeat\n\n"))
+		if flusher != nil {
+			flusher.Flush()
+		}
+		time.Sleep(30 * time.Millisecond)
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n"))
+		if flusher != nil {
+			flusher.Flush()
+		}
+		time.Sleep(30 * time.Millisecond)
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\n"))
+		if flusher != nil {
+			flusher.Flush()
+		}
+		time.Sleep(20 * time.Millisecond)
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"!\"}}]}\n\ndata: [DONE]\n\n"))
+		if flusher != nil {
+			flusher.Flush()
+		}
+	}))
+	defer srv.Close()
+
+	// 1. Auto-detected SSE with --extract: assembled tokens on stdout, TTFB/TTFE/TTFT on stderr
+	sseExtract := runCLI(t, workDir, tmpRoot, nil,
+		"-u", srv.URL+"/sse",
+		"--extract", ".choices[0].delta.content",
+		"--no-history",
+	)
+	if sseExtract.ExitCode != 0 {
+		t.Fatalf("SSE extract failed (exit %d): %s", sseExtract.ExitCode, sseExtract.Stderr)
+	}
+	if strings.TrimSpace(sseExtract.Stdout) != "Hi!" {
+		t.Errorf("expected assembled tokens 'Hi!', got %q", sseExtract.Stdout)
+	}
+	for _, metric := range []string{"TTFB:", "TTFE:", "TTFT:", "Events: 4"} {
+		if !strings.Contains(sseExtract.Stderr, metric) {
+			t.Errorf("expected %q in stderr metrics:\n%s", metric, sseExtract.Stderr)
+		}
+	}
+
+	// 2. SSE with --format json (no --extract): summary must have ttfe_ms and NOT ttft_ms
+	sseJSON := runCLI(t, workDir, tmpRoot, nil,
+		"-u", srv.URL+"/sse",
+		"--stream",
+		"--format", "json",
+		"--no-history",
+	)
+	if sseJSON.ExitCode != 0 {
+		t.Fatalf("SSE json failed: %s", sseJSON.Stderr)
+	}
+	if !strings.Contains(sseJSON.Stdout, `"ttfb_ms"`) || !strings.Contains(sseJSON.Stdout, `"ttfe_ms"`) {
+		t.Errorf("expected ttfb_ms and ttfe_ms in NDJSON summary:\n%s", sseJSON.Stdout)
+	}
+	if strings.Contains(sseJSON.Stdout, `"ttft_ms"`) {
+		t.Errorf("unexpected ttft_ms when no token extraction was used:\n%s", sseJSON.Stdout)
+	}
+
+	// 3. Raw --stream: must show Time and TTFB, and NOT TTFE or TTFT
+	rawRes := runCLI(t, workDir, tmpRoot, nil,
+		"-u", srv.URL+"/raw",
+		"--stream",
+		"--no-history",
+	)
+	if rawRes.ExitCode != 0 {
+		t.Fatalf("raw stream failed: %s", rawRes.Stderr)
+	}
+	if !strings.Contains(rawRes.Stdout, "raw-part-1 raw-part-2") || !strings.Contains(rawRes.Stdout, "TTFB:") {
+		t.Errorf("unexpected raw stream stdout:\n%s", rawRes.Stdout)
+	}
+	if strings.Contains(rawRes.Stdout, "TTFE:") || strings.Contains(rawRes.Stdout, "TTFT:") {
+		t.Errorf("raw stream must not report TTFE or TTFT:\n%s", rawRes.Stdout)
+	}
+
+	// 4. Collection saved with --stream persists stream mode for NDJSON runs
+	if saveRes := runCLI(t, workDir, tmpRoot, nil, "collection", "save", "ai/ndjson", "-u", srv.URL+"/ndjson", "--stream"); saveRes.ExitCode != 0 {
+		t.Fatalf("collection save --stream failed: %s", saveRes.Stderr)
+	}
+	colRun := runCLI(t, workDir, tmpRoot, nil, "collection", "run", "ai/ndjson", "-x", ".message.content", "--no-history")
+	if colRun.ExitCode != 0 || strings.TrimSpace(colRun.Stdout) != "Saved OK" {
+		t.Fatalf("collection run --stream failed (exit %d): stdout=%q stderr=%q", colRun.ExitCode, colRun.Stdout, colRun.Stderr)
+	}
+
+	// 5. --stream against single application/json falls back to buffered --extract
+	jsonFallback := runCLI(t, workDir, tmpRoot, nil, "-u", srv.URL+"/json", "--stream", "-x", ".nested.val", "--no-history")
+	if jsonFallback.ExitCode != 0 || strings.TrimSpace(jsonFallback.Stdout) != "buffered-ok" {
+		t.Fatalf("--stream on single JSON failed (exit %d): stdout=%q stderr=%q", jsonFallback.ExitCode, jsonFallback.Stdout, jsonFallback.Stderr)
+	}
+
+	// 6. --stream -x against unframed text/plain fails explicitly rather than printing blank stdout
+	rawExtractErr := runCLI(t, workDir, tmpRoot, nil, "-u", srv.URL+"/raw", "--stream", "-x", ".missing", "--no-history")
+	if rawExtractErr.ExitCode == 0 {
+		t.Fatalf("expected nonzero exit when combining --extract with unframed raw stream, got exit 0")
 	}
 }

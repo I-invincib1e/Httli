@@ -263,44 +263,55 @@ func displayResponseJSON(cfg *config.Config, resp *client.Response) error {
 	return nil
 }
 
+// ExtractValue parses rawJSON and resolves expr using dot-notation path syntax.
+func ExtractValue(rawJSON []byte, expr string) (interface{}, error) {
+	var root interface{}
+	if err := json.Unmarshal(rawJSON, &root); err != nil {
+		return nil, fmt.Errorf("--extract requires JSON response body, got: %s", err)
+	}
+	path := strings.TrimPrefix(expr, ".")
+	result, err := walkPath(root, path)
+	if err != nil {
+		return nil, fmt.Errorf("extract %q: %w", expr, err)
+	}
+	return result, nil
+}
+
+// FormatExtractedValue converts an extracted JSON value into a printable string.
+func FormatExtractedValue(val interface{}) (string, error) {
+	switch v := val.(type) {
+	case string:
+		return v, nil
+	case float64:
+		if v == float64(int64(v)) {
+			return fmt.Sprintf("%d", int64(v)), nil
+		}
+		return fmt.Sprintf("%v", v), nil
+	case bool:
+		return fmt.Sprintf("%t", v), nil
+	case nil:
+		return "null", nil
+	default:
+		data, err := marshalPrettyJSON(v)
+		if err != nil {
+			return "", fmt.Errorf("error formatting extracted value: %w", err)
+		}
+		return string(data), nil
+	}
+}
+
 // displayExtract extracts a value from JSON response body using dot notation
 // Supports: .data.token, .items[0].id, .count
 func displayExtract(cfg *config.Config, resp *client.Response) error {
-	var root interface{}
-	if err := json.Unmarshal(resp.Body, &root); err != nil {
-		return fmt.Errorf("--extract requires JSON response body, got: %s", err)
-	}
-
-	path := strings.TrimPrefix(cfg.Extract, ".")
-
-	result, err := walkPath(root, path)
+	result, err := ExtractValue(resp.Body, cfg.Extract)
 	if err != nil {
-		return fmt.Errorf("extract %q: %w", cfg.Extract, err)
+		return err
 	}
-
-	// Print the extracted value
-	switch v := result.(type) {
-	case string:
-		fmt.Println(v)
-	case float64:
-		// Print integers without decimal point
-		if v == float64(int64(v)) {
-			fmt.Println(int64(v))
-		} else {
-			fmt.Println(v)
-		}
-	case bool:
-		fmt.Println(v)
-	case nil:
-		fmt.Println("null")
-	default:
-		// Complex types: re-marshal as JSON
-		data, err := json.MarshalIndent(v, "", "  ")
-		if err != nil {
-			return fmt.Errorf("error formatting extracted value: %w", err)
-		}
-		fmt.Println(string(data))
+	formatted, err := FormatExtractedValue(result)
+	if err != nil {
+		return err
 	}
+	fmt.Println(formatted)
 	return nil
 }
 

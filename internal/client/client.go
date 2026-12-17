@@ -3,6 +3,7 @@ package client
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -17,14 +18,23 @@ import (
 	"github.com/I-invincib1e/httli/internal/config"
 )
 
-// Response holds the HTTP response data
+// Response holds the HTTP response data and protocol-specific timing metrics.
 type Response struct {
-	StatusCode int
-	Status     string
-	Headers    http.Header
-	Body       []byte
-	Duration   time.Duration
-	TTFB       time.Duration
+	StatusCode  int
+	Status      string
+	Headers     http.Header
+	Body        []byte
+	Duration    time.Duration
+	TTFB        time.Duration
+	TTFE        time.Duration
+	HasTTFE     bool
+	TTFT        time.Duration
+	HasTTFT     bool
+	Streamed    bool
+	StreamMode  StreamMode
+	EventCount  int
+	BytesRead   int64
+	Interrupted bool
 }
 
 // buildHeaders clones cfg.Headers and adds authentication headers without mutating cfg.Headers.
@@ -59,10 +69,16 @@ func normalizeRuntimeURL(rawURL string) string {
 	return "http://" + trimmed
 }
 
-// ExecuteRequest executes an HTTP request based on the provided config.
+// ExecuteRequest executes an HTTP request based on the provided config (buffered).
 // On 5xx responses, the body is always read. After exhausting retries on 5xx,
 // the last response is returned (not an error), so callers can inspect the body.
 func ExecuteRequest(cfg *config.Config) (*Response, error) {
+	return ExecuteRequestWithStream(context.Background(), cfg, nil)
+}
+
+// ExecuteRequestWithStream executes an HTTP request and streams incrementally when cb != nil
+// and either cfg.Stream is enabled or the server responds with text/event-stream (status < 400).
+func ExecuteRequestWithStream(ctx context.Context, cfg *config.Config, cb *StreamCallbacks) (*Response, error) {
 	reqHeaders, err := buildHeaders(cfg)
 	if err != nil {
 		return nil, err
@@ -70,7 +86,15 @@ func ExecuteRequest(cfg *config.Config) (*Response, error) {
 
 	targetURL := normalizeRuntimeURL(cfg.URL)
 
-	httpClient := &http.Client{Timeout: cfg.Timeout}
+	var transport http.RoundTripper
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
+		tr := dt.Clone()
+		if cfg.Timeout > 0 {
+			tr.ResponseHeaderTimeout = cfg.Timeout
+		}
+		transport = tr
+	}
+	httpClient := &http.Client{Transport: transport}
 	if !cfg.FollowRedirects {
 		httpClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 			return http.ErrUseLastResponse
@@ -108,8 +132,10 @@ func ExecuteRequest(cfg *config.Config) (*Response, error) {
 			bodyReader = strings.NewReader(cfg.Body)
 		}
 
-		req, err := http.NewRequest(cfg.Method, targetURL, bodyReader)
+		attemptCtx, cancelAttempt := context.WithCancel(ctx)
+		req, err := http.NewRequestWithContext(attemptCtx, cfg.Method, targetURL, bodyReader)
 		if err != nil {
+			cancelAttempt()
 			return nil, fmt.Errorf("error creating request: %w", config.SanitizeError(err))
 		}
 
@@ -137,8 +163,12 @@ func ExecuteRequest(cfg *config.Config) (*Response, error) {
 		headersAt := time.Since(start)
 
 		if err != nil {
+			cancelAttempt()
 			// Network error — sanitize URL credentials before logging or returning
 			lastErr = config.SanitizeError(err)
+			if ctx.Err() != nil {
+				return nil, lastErr
+			}
 			if i < retries {
 				delay := calcDelay(baseDelay, i, cfg.RetryBackoff)
 				if cfg.Verbose {
@@ -149,9 +179,43 @@ func ExecuteRequest(cfg *config.Config) (*Response, error) {
 			continue
 		}
 
+		ttfb := headersAt
+		if ns := ttfbNs.Load(); ns >= 0 {
+			ttfb = time.Duration(ns)
+		}
+
+		if cb != nil && resp.StatusCode < 400 {
+			if mode := detectStreamMode(resp.Header, cfg.Stream); mode != StreamModeNone {
+				streamResp, streamErr := streamResponseBody(attemptCtx, resp, mode, start, ttfb, cb)
+				cancelAttempt()
+				if streamErr != nil {
+					return nil, fmt.Errorf("error streaming response: %w", config.SanitizeError(streamErr))
+				}
+				if streamResp.TTFB > streamResp.Duration {
+					streamResp.TTFB = streamResp.Duration
+				}
+				return streamResp, nil
+			}
+		}
+
+		// Buffered read: enforce remaining request timeout over the full body transfer.
+		var bodyTimer *time.Timer
+		if cfg.Timeout > 0 {
+			remaining := cfg.Timeout - headersAt
+			if remaining <= 0 {
+				cancelAttempt()
+			} else {
+				bodyTimer = time.AfterFunc(remaining, cancelAttempt)
+			}
+		}
+
 		// Always read the full body (even on 5xx) before measuring total duration
 		bodyBytes, errRead := io.ReadAll(resp.Body)
 		resp.Body.Close() // immediate close, not deferred in loop
+		if bodyTimer != nil {
+			bodyTimer.Stop()
+		}
+		cancelAttempt()
 		duration := time.Since(start)
 
 		if errRead != nil {
@@ -167,10 +231,6 @@ func ExecuteRequest(cfg *config.Config) (*Response, error) {
 			}
 		}
 
-		ttfb := headersAt
-		if ns := ttfbNs.Load(); ns >= 0 {
-			ttfb = time.Duration(ns)
-		}
 		if ttfb > duration {
 			ttfb = duration
 		}
@@ -182,6 +242,7 @@ func ExecuteRequest(cfg *config.Config) (*Response, error) {
 			Body:       bodyBytes,
 			Duration:   duration,
 			TTFB:       ttfb,
+			BytesRead:  int64(len(bodyBytes)),
 		}
 
 		// Non-5xx: return immediately (success or 4xx)

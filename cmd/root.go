@@ -9,10 +9,11 @@ import (
 )
 
 type Command struct {
-	Use     string
-	Short   string
-	Long    string // optional detailed description
-	Run     func(args []string)
+	Use              string
+	Short            string
+	Long             string // optional detailed description
+	ShowRequestFlags bool
+	Run              func(args []string)
 	PreRun  func(args []string) error // optional: runs before Run, aborts on error
 	PostRun func(args []string)       // optional: runs after Run
 	Subs    map[string]*Command
@@ -61,6 +62,10 @@ func (c *Command) PrintHelp() {
 
 	fmt.Fprintf(os.Stderr, "Usage:\n  %s [command] [flags]\n\n", c.Use)
 	fmt.Fprintf(os.Stderr, "Flags:\n  -h, --help   Show help for this command\n")
+	if c.ShowRequestFlags {
+		fmt.Fprintln(os.Stderr)
+		config.PrintRequestFlags(os.Stderr)
+	}
 	fmt.Fprintf(os.Stderr, "\nUse \"%s [command] --help\" for more information.\n", c.Use)
 }
 
@@ -124,9 +129,10 @@ func collectCommandNames(c *Command) []string {
 }
 
 var RootCmd = &Command{
-	Use:   "httli",
-	Short: "A single Go binary, colorful HTTP CLI tool",
-	Long:  "Httli is a single Go binary, colorful command-line HTTP client\nfor developers who want Postman-like workflows in the terminal.",
+	Use:              "httli",
+	Short:            "A single Go binary, colorful HTTP CLI tool",
+	Long:             "Httli is a single Go binary, colorful command-line HTTP client\nfor developers who want Postman-like workflows in the terminal.",
+	ShowRequestFlags: true,
 }
 
 func Execute(args []string) {

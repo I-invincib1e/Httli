@@ -171,8 +171,9 @@ echo '{"key":"val"}' | httli -m POST -u https://api.example.com/data -d @-
 | Short | Long | Description |
 |-------|------|-------------|
 | `-o` | `--output` | Save response body to file *(always runs, even with `--raw`)* |
-| `-x` | `--extract` | Extract a field from JSON response using dot notation (`.data.token`, `.items[0].id`) |
-| | `--format json` | Output structured JSON (`duration_ms`, `ttfb_ms`, `headers`, `body`) for piping to `jq` |
+| `-x` | `--extract` | Extract a field from JSON response using dot notation (`.data.token`, `.items[0].id`; streams per-event when `--stream` or `text/event-stream`) |
+| | `--stream` | Incrementally stream SSE, NDJSON, or chunked responses (auto-enabled on `text/event-stream`) with separate `TTFB` / `TTFE` / `TTFT` metrics |
+| | `--format json` | Output structured JSON (`duration_ms`, `ttfb_ms`, `headers`, `body`, or NDJSON events when streaming) for piping to `jq` |
 | | `--raw` | Print raw body only — no colors, headers, or formatting |
 | `-s` | `--status-only` | Print only the numeric status code |
 | `-q` | `--quiet` | Print only the response body |
@@ -416,6 +417,47 @@ httli history clear
 
 ---
 
+## ⚡ Streaming & AI Telemetry
+
+Httli supports incremental streaming for Server-Sent Events (SSE), NDJSON, and raw chunked responses via `--stream` (and automatically enables streaming when the server responds with `Content-Type: text/event-stream`).
+
+### Protocol-honest timing metrics
+
+Instead of conflating different streaming layers into a single number, Httli measures and reports only the metrics that apply to the response you received:
+
+| Metric | Meaning | When reported |
+|--------|---------|---------------|
+| `Time` | Total end-to-end duration through body completion | Always |
+| `TTFB` | Time to First Byte (transport response headers received) | Always |
+| `TTFE` | Time to First Event (first framed SSE or NDJSON event, ignoring SSE `:keep-alive` comments) | Framed SSE / NDJSON streams |
+| `TTFT` | Time to First Token (first non-empty value matched by `--extract`) | Only when `--extract` produces a non-empty value |
+
+### Examples
+
+```bash
+# Stream an OpenAI-compatible SSE endpoint and print token deltas live to stdout
+# Timing summary (TTFB, TTFE, TTFT) prints to stderr so stdout stays clean for piping
+httli -m POST -u https://api.openai.com/v1/chat/completions \
+  -b '{{OPENAI_API_KEY}}' \
+  -H 'Content-Type:application/json' \
+  -d '{"model":"gpt-4o-mini","stream":true,"messages":[{"role":"user","content":"Hello"}]}' \
+  --stream \
+  --extract .choices[0].delta.content
+
+# Stream structured NDJSON events for scripting / jq pipelines
+httli -u https://api.example.com/events --stream --format json | jq -c .
+
+# Stream SSE with pretty terminal formatting (TTFB + TTFE only, no inferred TTFT)
+httli -u https://api.example.com/sse --stream
+
+# Stream raw chunked text while simultaneously saving bytes to disk
+httli -u https://api.example.com/logs/live --stream -o live.log
+```
+
+> **Note on HTTP errors:** If an endpoint responds with HTTP `4xx`/`5xx` while `--stream` is set, Httli falls back to buffered error rendering so error payloads and `--fail` (`exit 22`) behave consistently.
+
+---
+
 ## 🤖 Scripting & CI
 
 Httli is designed for headless use in scripts and pipelines.
@@ -521,8 +563,9 @@ httli/
 │   ├── completion.go           # shell autocomplete
 │   └── version.go              # version
 ├── internal/
-│   ├── client/                 # HTTP execution engine
-│   │   └── client.go           # ExecuteRequest, retry loop, backoff, auth
+│   ├── client/                 # HTTP execution & streaming engine
+│   │   ├── client.go           # ExecuteRequestWithStream, retry loop, backoff, auth
+│   │   └── stream.go           # SSE / NDJSON / raw incremental stream reader & TTFB/TTFE/TTFT tracking
 │   ├── config/                 # Flag parsing, env var, and secret-safety system
 │   │   ├── config.go           # Config struct, ParseFlags, ApplyOverrides
 │   │   ├── env.go              # LoadEnv, Interpolate ({{VAR}} system)
@@ -532,8 +575,9 @@ httli/
 │   │   └── collections.go
 │   ├── history/                # Request history (record/load/list/show/clear)
 │   │   └── history.go
-│   ├── output/                 # Response rendering (pretty/raw/json/extract)
-│   │   └── output.go
+│   ├── output/                 # Response & stream rendering (pretty/raw/json/extract)
+│   │   ├── output.go
+│   │   └── stream.go           # StreamRenderer & protocol-specific metric formatting
 │   ├── storage/                # Path resolution (project-local vs global)
 │   │   └── resolver.go
 │   └── styles/                 # Terminal color styles (lipgloss)
