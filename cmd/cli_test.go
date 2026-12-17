@@ -495,9 +495,9 @@ func TestCLI_RealUseErgonomics_UpdatePreserves_FlagOrdering_And_ErrorSanitizatio
 	}))
 	defer srv.Close()
 
-	// --version works
+	// --version works with consistent dev formatting
 	ver := runCLI(t, workDir, tmpRoot, nil, "--version")
-	if ver.ExitCode != 0 || !strings.Contains(ver.Stdout, "httli v") {
+	if ver.ExitCode != 0 || strings.TrimSpace(ver.Stdout) != "httli dev" {
 		t.Fatalf("--version failed: exit=%d out=%q err=%q", ver.ExitCode, ver.Stdout, ver.Stderr)
 	}
 
@@ -872,5 +872,188 @@ func TestCLI_StreamDiagnostics_RouterFailureModes(t *testing.T) {
 	)
 	if diffStream.ExitCode != 1 || !strings.Contains(diffStream.Stdout, `"stream_mode": "sse"`) || !strings.Contains(diffStream.Stdout, `"output_tokens": 25`) {
 		t.Fatalf("expected streaming diff exit 1 with SSE telemetry, got exit=%d stdout=%q stderr=%q", diffStream.ExitCode, diffStream.Stdout, diffStream.Stderr)
+	}
+}
+
+func TestCLI_HardeningSprintRegressions(t *testing.T) {
+	workDir, tmpRoot := setupCLIWorkspace(t)
+
+	var mu sync.Mutex
+	var redirCalls int
+	var destHeaders http.Header
+	var textBodyReceived string
+	var textCTReceived string
+
+	destSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		destHeaders = r.Header.Clone()
+		mu.Unlock()
+		w.WriteHeader(200)
+		_, _ = w.Write([]byte(`{"dest":true}`))
+	}))
+	defer destSrv.Close()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/file":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"saved":"silent-ok"}`))
+		case "/stream-file":
+			w.Header().Set("Content-Type", "text/plain")
+			_, _ = w.Write([]byte("line1\n"))
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			_, _ = w.Write([]byte("line2\n"))
+		case "/active-stream":
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(200)
+			flusher, _ := w.(http.Flusher)
+			for i := 0; i < 12; i++ {
+				select {
+				case <-r.Context().Done():
+					return
+				default:
+				}
+				_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n"))
+				if flusher != nil {
+					flusher.Flush()
+				}
+				time.Sleep(30 * time.Millisecond)
+			}
+		case "/redir":
+			mu.Lock()
+			redirCalls++
+			mu.Unlock()
+			http.Redirect(w, r, destSrv.URL+"/land", http.StatusFound)
+		case "/text":
+			b, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			textBodyReceived = string(b)
+			textCTReceived = r.Header.Get("Content-Type")
+			mu.Unlock()
+			w.WriteHeader(200)
+			_, _ = w.Write([]byte("ok"))
+		case "/auth/login":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"token":"ordered-jwt"}`))
+		case "/api/me":
+			if r.Header.Get("Authorization") != "Bearer ordered-jwt" {
+				w.WriteHeader(401)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"user":"alice"}`))
+		case "/z/first":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"step":"first"}`))
+		case "/a/second":
+			b, _ := io.ReadAll(r.Body)
+			if !strings.Contains(string(b), `"step":"first"`) {
+				w.WriteHeader(400)
+				return
+			}
+			w.WriteHeader(200)
+			_, _ = w.Write([]byte(`{"chained":true}`))
+		}
+	}))
+	defer srv.Close()
+
+	// P0-1: -o file -S saves buffered & streamed responses without terminal output, and errors on write failure.
+	bufOut := filepath.Join(workDir, "silent.json")
+	r1 := runCLI(t, workDir, tmpRoot, nil, "-u", srv.URL+"/file", "-o", bufOut, "-S", "--no-history")
+	if r1.ExitCode != 0 || r1.Stdout != "" || r1.Stderr != "" {
+		t.Fatalf("-o -S buffered unexpected output: exit=%d out=%q err=%q", r1.ExitCode, r1.Stdout, r1.Stderr)
+	}
+	if b, err := os.ReadFile(bufOut); err != nil || string(b) != `{"saved":"silent-ok"}` {
+		t.Fatalf("unexpected buffered -o -S file: err=%v body=%q", err, string(b))
+	}
+
+	streamOut := filepath.Join(workDir, "silent_stream.txt")
+	r1s := runCLI(t, workDir, tmpRoot, nil, "-u", srv.URL+"/stream-file", "--stream", "-o", streamOut, "-S", "--no-history")
+	if r1s.ExitCode != 0 || r1s.Stdout != "" || r1s.Stderr != "" {
+		t.Fatalf("-o -S streamed unexpected output: exit=%d out=%q err=%q", r1s.ExitCode, r1s.Stdout, r1s.Stderr)
+	}
+	if b, err := os.ReadFile(streamOut); err != nil || string(b) != "line1\nline2\n" {
+		t.Fatalf("unexpected streamed -o -S file: err=%v body=%q", err, string(b))
+	}
+
+	badOut := filepath.Join(workDir, "missing-dir", "out.json")
+	r1err := runCLI(t, workDir, tmpRoot, nil, "-u", srv.URL+"/file", "-o", badOut, "-S", "--no-history")
+	if r1err.ExitCode == 0 || !strings.Contains(r1err.Stderr, "error saving file") {
+		t.Fatalf("expected error on failed file write in silent mode, got exit=%d stderr=%q", r1err.ExitCode, r1err.Stderr)
+	}
+
+	// P0-2: Total request timeout aborts continuously active streams and surfaces partial diagnostics.
+	r2 := runCLI(t, workDir, tmpRoot, nil, "-u", srv.URL+"/active-stream", "--stream", "--diag", "-t", "120ms", "--idle-timeout", "500ms", "--no-history")
+	if r2.ExitCode == 0 || !strings.Contains(r2.Stdout, "request timeout") || !strings.Contains(r2.Stderr, "request timeout") {
+		t.Fatalf("expected active stream timeout with diagnostics, got exit=%d stdout=%q stderr=%q", r2.ExitCode, r2.Stdout, r2.Stderr)
+	}
+
+	// P0-3: Cross-origin redirect strips standard and custom credential headers.
+	r3 := runCLI(t, workDir, tmpRoot, nil, "-u", srv.URL+"/redir", "-L", "-b", "secret-tok", "-H", "X-API-Key: secret-key", "-H", "X-Keep: ok", "--no-history")
+	if r3.ExitCode != 0 {
+		t.Fatalf("redirect request failed: exit=%d stderr=%q", r3.ExitCode, r3.Stderr)
+	}
+	mu.Lock()
+	gotDestHeaders := destHeaders.Clone()
+	mu.Unlock()
+	if gotDestHeaders.Get("Authorization") != "" || gotDestHeaders.Get("X-API-Key") != "" {
+		t.Fatalf("redirect leaked credentials: Auth=%q X-API-Key=%q", gotDestHeaders.Get("Authorization"), gotDestHeaders.Get("X-API-Key"))
+	}
+	if gotDestHeaders.Get("X-Keep") != "ok" {
+		t.Errorf("expected non-sensitive header preserved across redirect, got %q", gotDestHeaders.Get("X-Keep"))
+	}
+
+	// P1-4: Legitimate plain-text bodies starting with '{' or '[' succeed with non-JSON Content-Type.
+	r4 := runCLI(t, workDir, tmpRoot, nil, "-m", "POST", "-u", srv.URL+"/text", "-H", "Content-Type: text/plain", "-d", "[INFO] starting {ok}", "--no-history")
+	mu.Lock()
+	gotTextBody := textBodyReceived
+	gotTextCT := textCTReceived
+	mu.Unlock()
+	if r4.ExitCode != 0 || gotTextBody != "[INFO] starting {ok}" || gotTextCT != "text/plain" {
+		t.Fatalf("plain-text body starting with [ failed: exit=%d ct=%q body=%q stderr=%q", r4.ExitCode, gotTextCT, gotTextBody, r4.Stderr)
+	}
+
+	// P1-5: Collection execution order handles capture dependencies and explicit --order.
+	_ = runCLI(t, workDir, tmpRoot, nil, "collection", "save", "auth/login", "-m", "POST", "-u", srv.URL+"/auth/login", "--capture", "ORD_TOK=.token")
+	_ = runCLI(t, workDir, tmpRoot, nil, "collection", "save", "api/me", "-u", srv.URL+"/api/me", "-b", "{{ORD_TOK}}")
+	r5cap := runCLI(t, workDir, tmpRoot, nil, "collection", "run-all", "--fail-fast", "--no-history")
+	if r5cap.ExitCode != 0 || !strings.Contains(r5cap.Stdout, "Failed:  0") {
+		t.Fatalf("capture-ordered run-all failed: exit=%d stdout=%q stderr=%q", r5cap.ExitCode, r5cap.Stdout, r5cap.Stderr)
+	}
+
+	_ = runCLI(t, workDir, tmpRoot, nil, "collection", "save", "seq/z-first", "-u", srv.URL+"/z/first", "--order", "1")
+	_ = runCLI(t, workDir, tmpRoot, nil, "collection", "save", "seq/a-second", "-m", "POST", "-u", srv.URL+"/a/second", "-d", "{{HTTLI_LAST_JSON}}", "--order", "2")
+	r5ord := runCLI(t, workDir, tmpRoot, nil, "collection", "run-all", "seq/", "--fail-fast", "--no-history")
+	if r5ord.ExitCode != 0 || !strings.Contains(r5ord.Stdout, "Failed:  0") {
+		t.Fatalf("explicit --order run-all failed: exit=%d stdout=%q stderr=%q", r5ord.ExitCode, r5ord.Stdout, r5ord.Stderr)
+	}
+
+	// P2-6: --dry-run includes request body while redacting sensitive values.
+	r6 := runCLI(t, workDir, tmpRoot, nil, "-m", "POST", "-u", srv.URL+"/text", "-d", `{"user":"demo","password":"super-secret-dryrun"}`, "--dry-run")
+	if r6.ExitCode != 0 || !strings.Contains(r6.Stdout, "Body:") || !strings.Contains(r6.Stdout, `"password": "***"`) || strings.Contains(r6.Stdout, "super-secret-dryrun") {
+		t.Fatalf("unexpected dry-run output: exit=%d stdout=%q stderr=%q", r6.ExitCode, r6.Stdout, r6.Stderr)
+	}
+
+	// P3-9 & P3-10: Policy failure must not retry or print misleading retry/internal-env messages.
+	mu.Lock()
+	redirCalls = 0
+	mu.Unlock()
+	srvHost := strings.TrimPrefix(srv.URL, "http://")
+	r9 := runCLI(t, workDir, tmpRoot, nil, "-u", srv.URL+"/redir", "-L", "--allow-hosts", srvHost, "-r", "2", "-v", "--no-history")
+	mu.Lock()
+	gotRedirCalls := redirCalls
+	mu.Unlock()
+	if r9.ExitCode == 0 || gotRedirCalls != 1 {
+		t.Fatalf("expected policy block without retries (calls=%d), got exit=%d stderr=%q", gotRedirCalls, r9.ExitCode, r9.Stderr)
+	}
+	for _, unwanted := range []string{"↻ Retry", "network error", "retries", "Loaded env file(s) internally"} {
+		if strings.Contains(r9.Stderr, unwanted) {
+			t.Errorf("policy stderr contained misleading message %q:\n%s", unwanted, r9.Stderr)
+		}
+	}
+	if !strings.Contains(r9.Stderr, "blocked by host allowlist") {
+		t.Errorf("expected host allowlist error, got stderr=%q", r9.Stderr)
 	}
 }

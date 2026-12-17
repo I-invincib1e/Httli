@@ -4,6 +4,31 @@ All notable changes to Httli are documented here.
 
 ---
 
+## [v1.3.1] — 2026-12-17
+
+Phase 6 hardening sprint: reliability, security, predictability, and CLI polish fixes.
+
+### 🔒 Security & Redirects
+
+- **Cross-origin & downgrade redirect protection** — Strips all sensitive/credential-bearing headers (`Authorization`, `Proxy-Authorization`, `Cookie`, `X-API-Key`, and custom secret/token headers via `IsSensitiveHeader`) on redirects crossing `(scheme, host, port)` origin boundaries or downgrading `https` -> `http`, preventing credential re-attachment across multi-hop chains while preserving host allowlist checks.
+- **No retries on policy failures** — `--read-only` and `--allow-hosts` / `HTTLI_ALLOWED_HOSTS` rejections (`*config.PolicyError`) abort immediately without retrying or printing misleading retry/network-error messages.
+- **Safer `--dry-run` redaction** — `--dry-run` now displays request bodies (summarizing binary bodies and masking JSON camelCase/snake_case secrets, form secrets, and inline `Bearer`/`Basic`/`key=val` credentials).
+
+### ⚡ Reliability & Correctness
+
+- **Silent file output (`-o <file> -S`)** — Buffered responses now write `-o` output files even when `--silent` is set (returning write errors properly without emitting terminal chrome).
+- **Total request timeout on streams** — `--timeout` (`cfg.Timeout`) now enforces a full-lifecycle deadline across connection, redirects, headers, and streamed body consumption (`SSE`, `NDJSON`, `raw`), closing response bodies cleanly and preserving partial `StreamDiagnostics` while keeping `--idle-timeout` independent.
+- **Effective `Content-Type` JSON validation** — Validates JSON bodies according to effective `Content-Type` (`application/json`, `text/json`, `*+json`, or default JSON-shaped bodies) so legitimate `text/plain` or `application/x-ndjson` payloads beginning with `{` or `[` are accepted.
+- **Explicit & predictable collection execution order** — Added `--order <N>` (`"order"` in `collections.json`) and automatic topological ordering of `--capture` producers before dependent `{{VAR}}` consumers in `collection run-all`, preserving alphabetical order as a backward-compatible fallback and failing cleanly on circular dependencies.
+
+### 🛠 Polish & Documentation
+
+- **Consistent dev version output** — `httli version` / `--version` now prints `httli dev` (or `httli main`) instead of `httli vdev` and avoids double `v` prefixes on `v`-tagged builds.
+- **Cleaner verbose stderr** — Removed the internal `Loaded env file(s) internally.` message from verbose output.
+- **Documentation** — Documented the collection execution ordering contract in `docs/COLLECTIONS.md` and `README.md`, documented large buffered download memory limits (and `--stream -o` workaround) in `README.md`, and removed the README hero banner image.
+
+---
+
 ## [v1.3.0] — 2026-12-17
 
 Protocol-honest streaming, router & LLM diagnostics, AI-agent workflow primitives, and real-world live verification fixes.

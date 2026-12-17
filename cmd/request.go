@@ -58,14 +58,12 @@ func executeAndRender(cfg *config.Config) int {
 
 	st := styles.New()
 
-	if cfg.Verbose {
-		fmt.Fprintf(os.Stderr, "Loaded env file(s) internally.\n")
-	}
-
 	output.DisplayRequest(cfg, st)
 
 	if cfg.DryRun {
-		fmt.Println("\n[Dry Run] Request fully interpolated, no network call made.")
+		if !cfg.Silent {
+			fmt.Println("\n[Dry Run] Request fully interpolated, no network call made.")
+		}
 		return 0
 	}
 
@@ -100,7 +98,7 @@ func executeAndRender(cfg *config.Config) int {
 			ue.ObserveJSON(resp.Body)
 			usageStats = ue.Finalize(resp)
 		}
-		if cfg.Diag && !cfg.Verbose && cfg.Format != "json" && cfg.Extract == "" && !cfg.Quiet {
+		if cfg.Diag && !cfg.Verbose && cfg.Format != "json" && cfg.Extract == "" && !cfg.Quiet && !cfg.Silent {
 			if cfg.OutputFile != "" {
 				if err := os.WriteFile(cfg.OutputFile, resp.Body, 0644); err != nil {
 					fmt.Fprintf(os.Stderr, "Error saving file: %v\n", err)
@@ -137,7 +135,7 @@ func executeAndRender(cfg *config.Config) int {
 			return 1
 		}
 		for k := range captured {
-			if cfg.Verbose {
+			if cfg.Verbose && !cfg.Silent {
 				fmt.Fprintf(os.Stderr, "Captured variable: %s\n", k)
 			}
 		}

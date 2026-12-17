@@ -577,9 +577,13 @@ func BuildSkillMarkdown(prefix string) (string, error) {
 			names = append(names, name)
 		}
 	}
-	sort.Strings(names)
 	if len(names) == 0 {
 		return "", fmt.Errorf("no saved requests found matching %q", prefix)
+	}
+	if ordered, oErr := resolveStorageExecutionOrder(s, names); oErr == nil {
+		names = ordered
+	} else {
+		sort.Strings(names)
 	}
 
 	var b strings.Builder

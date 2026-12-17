@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"regexp"
 	"sort"
 	"strings"
 )
@@ -71,10 +72,12 @@ func IsSensitiveParam(name string) bool {
 func IsSensitiveJSONKey(name string) bool {
 	lower := strings.ToLower(strings.TrimSpace(name))
 	switch lower {
-	case "password", "passwd", "pass", "secret", "secret_key", "client_secret",
-		"api_key", "apikey", "x_api_key", "access_token", "refresh_token", "id_token",
-		"private_key", "token", "auth_token", "bearer_token", "session_token", "session_id",
-		"jwt", "authorization", "basic_auth":
+	case "password", "passwd", "pass", "secret", "secret_key", "secretkey", "client_secret", "clientsecret",
+		"api_key", "apikey", "api-key", "x_api_key", "x-api-key", "access_token", "accesstoken",
+		"refresh_token", "refreshtoken", "id_token", "idtoken",
+		"private_key", "privatekey", "token", "auth_token", "authtoken", "bearer_token", "bearertoken",
+		"session_token", "sessiontoken", "session_id", "sessionid",
+		"jwt", "authorization", "basic_auth", "basicauth":
 		return true
 	}
 	return false
@@ -284,14 +287,24 @@ func maskCookiePairs(value string, setCookie bool) string {
 	return strings.Join(parts, ";")
 }
 
-// MaskBodyForDisplay masks sensitive values in JSON or form-urlencoded request bodies for terminal display.
+var (
+	inlineAuthSchemeRe = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+([^\s"'` + "`" + `,;]+)`)
+	inlineJSONKVRe     = regexp.MustCompile(`"([A-Za-z0-9_-]+)"\s*:\s*"([^"]*)"`)
+	inlineFormKVRe     = regexp.MustCompile(`\b([A-Za-z0-9_.-]+)=([^\s&"'` + "`" + `;]+)`)
+)
+
+// MaskBodyForDisplay masks sensitive values in JSON, form-urlencoded, or plain-text request bodies for terminal display.
 func MaskBodyForDisplay(body string, headers map[string]string) string {
 	trimmed := strings.TrimSpace(body)
 	if trimmed == "" {
 		return body
 	}
 	if strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
-		return MaskJSONBody(body)
+		masked := MaskJSONBody(body)
+		if masked != body {
+			return masked
+		}
+		return maskInlineSecrets(body)
 	}
 	isForm := false
 	for k, v := range headers {
@@ -303,7 +316,32 @@ func MaskBodyForDisplay(body string, headers map[string]string) string {
 	if isForm || (!strings.ContainsAny(trimmed, "\r\n ") && strings.Contains(trimmed, "=")) {
 		return maskFormBody(body)
 	}
-	return body
+	return maskInlineSecrets(body)
+}
+
+func maskInlineSecrets(body string) string {
+	masked := inlineAuthSchemeRe.ReplaceAllStringFunc(body, func(m string) string {
+		parts := inlineAuthSchemeRe.FindStringSubmatch(m)
+		if len(parts) != 3 || IsPlaceholderOnly(parts[2]) {
+			return m
+		}
+		return parts[1] + " ***"
+	})
+	masked = inlineJSONKVRe.ReplaceAllStringFunc(masked, func(m string) string {
+		parts := inlineJSONKVRe.FindStringSubmatch(m)
+		if len(parts) != 3 || !IsSensitiveJSONKey(parts[1]) || strings.TrimSpace(parts[2]) == "" || IsPlaceholderOnly(parts[2]) {
+			return m
+		}
+		return strings.Replace(m, `"`+parts[2]+`"`, `"***"`, 1)
+	})
+	masked = inlineFormKVRe.ReplaceAllStringFunc(masked, func(m string) string {
+		parts := inlineFormKVRe.FindStringSubmatch(m)
+		if len(parts) != 3 || !IsSensitiveParam(parts[1]) || strings.TrimSpace(parts[2]) == "" || IsPlaceholderOnly(parts[2]) {
+			return m
+		}
+		return parts[1] + "=***"
+	})
+	return masked
 }
 
 func maskFormBody(body string) string {

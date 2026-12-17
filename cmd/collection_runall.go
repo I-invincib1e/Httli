@@ -19,10 +19,19 @@ var CollectionRunAllCmd = &Command{
 	Use:   "run-all",
 	Short: "Run multiple saved requests sequentially",
 	Long: `Run all saved requests matching an optional prefix (e.g. 'auth/').
-Supports passing state between requests via HTTLI_LAST_STATUS and HTTLI_LAST_BODY_PATH.
+
+Ordering contract:
+  1. Requests with explicit --order <N> (or "order" in collections.json) run first in
+     ascending numeric order (ties broken alphabetically by name), followed by
+     unordered requests sorted alphabetically by name.
+  2. Within a batch, --capture producers automatically run before requests whose
+     {{VAR}} placeholders depend on them.
+
+Supports passing state between requests via --capture, HTTLI_LAST_STATUS,
+HTTLI_LAST_BODY_PATH, and HTTLI_LAST_JSON.
 
 Examples:
-  httli col run-all              # runs everything
+  httli col run-all              # runs everything in resolved order
   httli col run-all auth         # runs auth/*
   httli col run-all --fail-fast  # stop on first error and exit nonzero`,
 	Run: func(args []string) {
@@ -66,6 +75,12 @@ func runCollectionAll(args []string) int {
 			fmt.Printf("No collections found matching prefix '%s'\n", prefix)
 		}
 		return 0
+	}
+
+	targets, err = collections.ResolveExecutionOrder(targets)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		return 1
 	}
 
 	type runResult struct {

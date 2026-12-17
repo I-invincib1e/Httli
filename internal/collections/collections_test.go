@@ -324,3 +324,106 @@ func TestSaveUpdateGet_PreservesStreamAndBackoff(t *testing.T) {
 		t.Errorf("partial update clobbered unrelated fields: %+v", updated)
 	}
 }
+
+func TestResolveExecutionOrder_ExplicitOrderAndCaptures(t *testing.T) {
+	setupLocalCollectionDir(t)
+
+	// 1. Legacy requests without Order or captures preserve alphabetical order.
+	for _, name := range []string{"z/step", "a/step", "m/step"} {
+		if err := SaveRequest(name, &config.Config{Method: "GET", URL: "https://example.com/" + name}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	legacyOrder, err := ResolveExecutionOrder([]string{"z/step", "a/step", "m/step"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(legacyOrder, ",") != "a/step,m/step,z/step" {
+		t.Errorf("expected alphabetical fallback for legacy collection, got %v", legacyOrder)
+	}
+
+	// 2. Explicit --order runs ordered requests first ascending, then unordered alphabetically.
+	ord1 := 1
+	ord2 := 2
+	if err := UpdateRequest("z/step", &config.Config{Method: "GET", URL: "https://example.com/z/step", Order: &ord1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := UpdateRequest("m/step", &config.Config{Method: "GET", URL: "https://example.com/m/step", Order: &ord2}); err != nil {
+		t.Fatal(err)
+	}
+	explicitOrder, err := ResolveExecutionOrder([]string{"a/step", "m/step", "z/step"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(explicitOrder, ",") != "z/step,m/step,a/step" {
+		t.Errorf("expected explicit order [z/step m/step a/step], got %v", explicitOrder)
+	}
+
+	// 3. Capture dependency runs producer before dependent consumer even when name sorts later.
+	if err := SaveRequest("auth/login", &config.Config{
+		Method:  "POST",
+		URL:     "https://example.com/login",
+		Capture: []string{"API_TOKEN=.token"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveRequest("api/me", &config.Config{
+		Method:      "GET",
+		URL:         "https://example.com/me",
+		BearerToken: "{{API_TOKEN}}",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	depOrder, err := ResolveExecutionOrder([]string{"api/me", "auth/login"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(depOrder, ",") != "auth/login,api/me" {
+		t.Errorf("expected producer auth/login before consumer api/me, got %v", depOrder)
+	}
+
+	// 4. Multiple producers of same variable preserve intended sequential scopes.
+	o1, o2, o3, o4 := 1, 2, 3, 4
+	multi := Storage{
+		Requests: map[string]RequestData{
+			"login-admin": {Method: "POST", URL: "https://example.com/a", Order: &o1, Capture: []string{"TOK=.t"}},
+			"check-admin": {Method: "GET", URL: "https://example.com/ca", Order: &o2, BearerToken: "{{TOK}}"},
+			"login-guest": {Method: "POST", URL: "https://example.com/g", Order: &o3, Capture: []string{"TOK=.t"}},
+			"check-guest": {Method: "GET", URL: "https://example.com/cg", Order: &o4, BearerToken: "{{TOK}}"},
+		},
+	}
+	multiOrder, err := resolveStorageExecutionOrder(multi, []string{"check-guest", "login-guest", "check-admin", "login-admin"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(multiOrder, ",") != "login-admin,check-admin,login-guest,check-guest" {
+		t.Errorf("expected multi-producer sequence preserved, got %v", multiOrder)
+	}
+
+	// 5. Circular capture dependencies fail cleanly.
+	cyclic := Storage{
+		Requests: map[string]RequestData{
+			"req-a": {Method: "GET", URL: "https://example.com/{{Y}}", Capture: []string{"X=.x"}},
+			"req-b": {Method: "GET", URL: "https://example.com/{{X}}", Capture: []string{"Y=.y"}},
+		},
+	}
+	if _, err := resolveStorageExecutionOrder(cyclic, []string{"req-a", "req-b"}); err == nil {
+		t.Error("expected cyclic capture dependency to return error")
+	}
+
+	// 6. --order 0 round-trips properly through ParseFlags + SaveRequest + GetRequest.
+	zeroCfg, err := ParseTestConfig([]string{"-u", "https://example.com/zero", "--order", "0"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveRequest("zero/step", zeroCfg); err != nil {
+		t.Fatal(err)
+	}
+	gotZero, err := GetRequest("zero/step")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotZero.Order == nil || *gotZero.Order != 0 {
+		t.Errorf("expected Order=0 persisted across Save/Get, got %v", gotZero.Order)
+	}
+}

@@ -3,9 +3,11 @@ package client
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -188,33 +190,146 @@ func TestExecuteRequestWithStream_401FallsBackToBuffered(t *testing.T) {
 	}
 }
 
-func TestExecuteRequestWithStream_ActiveStreamNotAbortedByHeaderTimeout(t *testing.T) {
+type trackingStreamBody struct {
+	r      io.ReadCloser
+	closed atomic.Bool
+}
+
+func (b *trackingStreamBody) Read(p []byte) (int, error) {
+	return b.r.Read(p)
+}
+
+func (b *trackingStreamBody) Close() error {
+	b.closed.Store(true)
+	return b.r.Close()
+}
+
+func TestExecuteRequestWithStream_ActiveStreamExceedsTotalDeadline(t *testing.T) {
+	reqCanceled := make(chan struct{}, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(200)
-		if f, ok := w.(http.Flusher); ok {
-			f.Flush()
+		flusher, _ := w.(http.Flusher)
+
+		for i := 0; i < 20; i++ {
+			select {
+			case <-r.Context().Done():
+				select {
+				case reqCanceled <- struct{}{}:
+				default:
+				}
+				return
+			default:
+			}
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\n"))
+			if flusher != nil {
+				flusher.Flush()
+			}
+			time.Sleep(25 * time.Millisecond)
 		}
-		time.Sleep(80 * time.Millisecond)
-		_, _ = w.Write([]byte("data: {\"ok\":1}\n\n"))
-		if f, ok := w.(http.Flusher); ok {
-			f.Flush()
-		}
-		time.Sleep(80 * time.Millisecond)
-		_, _ = w.Write([]byte("data: {\"ok\":2}\n\n"))
 	}))
 	defer srv.Close()
 
 	cfg := makeConfig(srv.URL)
 	cfg.Stream = true
-	cfg.Timeout = 100 * time.Millisecond // shorter than total 160ms stream, longer than header TTFB
+	cfg.Timeout = 120 * time.Millisecond     // total request deadline
+	cfg.IdleTimeout = 200 * time.Millisecond // active chunks every 25ms must not trip idle timeout
+
+	var eventsSeen int
+	cb := &StreamCallbacks{
+		OnEvent: func(ev StreamEvent) (bool, error) {
+			eventsSeen++
+			return true, nil
+		},
+	}
+
+	_, err := ExecuteRequestWithStream(context.Background(), cfg, cb)
+	if err == nil {
+		t.Fatal("expected continuously active stream exceeding total deadline to fail")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded error, got: %v", err)
+	}
+	var aborted *StreamAbortedError
+	if !errors.As(err, &aborted) || aborted.Resp == nil || aborted.Resp.StreamDiag == nil {
+		t.Fatalf("expected StreamAbortedError with partial diagnostics, got: %T %v", err, err)
+	}
+	if !strings.Contains(aborted.Resp.StreamDiag.Termination, "request timeout") {
+		t.Errorf("expected request timeout termination, got %q", aborted.Resp.StreamDiag.Termination)
+	}
+	if aborted.Resp.EventCount == 0 || aborted.Resp.BytesRead == 0 || eventsSeen == 0 {
+		t.Errorf("expected partial stream telemetry before deadline, got events=%d bytes=%d seen=%d",
+			aborted.Resp.EventCount, aborted.Resp.BytesRead, eventsSeen)
+	}
+	if aborted.Resp.EventCount >= 20 {
+		t.Errorf("expected stream to abort well before all 20 events, got %d", aborted.Resp.EventCount)
+	}
+
+	select {
+	case <-reqCanceled:
+	case <-time.After(time.Second):
+		t.Error("expected server request context to be canceled when total deadline closed body")
+	}
+}
+
+func TestExecuteRequestWithStream_ActiveStreamCompletesWithinTotalDeadline(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(200)
+		flusher, _ := w.(http.Flusher)
+		for _, msg := range []string{`{"n":1}`, `{"n":2}`, `[DONE]`} {
+			_, _ = w.Write([]byte("data: " + msg + "\n\n"))
+			if flusher != nil {
+				flusher.Flush()
+			}
+			time.Sleep(35 * time.Millisecond)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := makeConfig(srv.URL)
+	cfg.Stream = true
+	cfg.IdleTimeout = 100 * time.Millisecond // shorter than total ~105ms, longer than 35ms per-chunk gap
+	cfg.Timeout = 1 * time.Second
 
 	resp, err := ExecuteRequestWithStream(context.Background(), cfg, &StreamCallbacks{})
 	if err != nil {
-		t.Fatalf("active stream unexpectedly failed: %v", err)
+		t.Fatalf("expected active stream within total deadline to complete normally, got: %v", err)
 	}
-	if resp.EventCount != 2 {
-		t.Errorf("expected both events despite total stream duration exceeding ResponseHeaderTimeout, got %d", resp.EventCount)
+	if resp.EventCount != 3 || resp.StreamDiag == nil || resp.StreamDiag.Termination != "[DONE]" {
+		t.Errorf("unexpected normal completion result: events=%d diag=%+v", resp.EventCount, resp.StreamDiag)
+	}
+}
+
+func TestStreamResponseBody_ClosesBodyOnDeadlineCancellation(t *testing.T) {
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	body := &trackingStreamBody{r: pr}
+
+	go func() {
+		_, _ = pw.Write([]byte("data: {\"ok\":1}\n\n"))
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	defer cancel()
+
+	resp := &http.Response{
+		StatusCode: 200,
+		Status:     "200 OK",
+		Header:     http.Header{"Content-Type": {"text/event-stream"}},
+		Body:       body,
+	}
+
+	_, err := streamResponseBody(ctx, cancel, resp, StreamModeSSE, 60*time.Millisecond, 0, "http://example.test/sse", time.Now(), 5*time.Millisecond, false, 0, false, &StreamCallbacks{})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded, got: %v", err)
+	}
+	if !body.closed.Load() {
+		t.Fatal("expected response body to be closed on deadline cancellation")
+	}
+	var aborted *StreamAbortedError
+	if !errors.As(err, &aborted) || aborted.Resp == nil || aborted.Resp.EventCount != 1 {
+		t.Fatalf("expected partial event count preserved on cancellation, got err=%v", err)
 	}
 }
 

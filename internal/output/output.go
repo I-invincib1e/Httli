@@ -73,10 +73,18 @@ func DisplayRequest(cfg *config.Config, st *styles.Styles) {
 		fmt.Println()
 	}
 
-	if cfg.Body != "" && cfg.Verbose {
+	if cfg.Body != "" && (cfg.Verbose || cfg.DryRun) {
 		fmt.Println(st.Key.Render("Body:"))
-		prettyBody := FormatJSON(config.MaskBodyForDisplay(cfg.Body, cfg.Headers))
-		fmt.Println(st.Body.Render(prettyBody))
+		reqHeaders := make(http.Header, len(cfg.Headers))
+		for k, v := range cfg.Headers {
+			reqHeaders.Set(k, v)
+		}
+		if isBinaryResponse(reqHeaders, []byte(cfg.Body)) {
+			fmt.Printf("  [binary body omitted (%s)]\n", formatSize(len(cfg.Body)))
+		} else {
+			prettyBody := FormatJSON(config.MaskBodyForDisplay(cfg.Body, cfg.Headers))
+			fmt.Println(st.Body.Render(prettyBody))
+		}
 		fmt.Println()
 	}
 }
@@ -94,18 +102,18 @@ func renderStatus(statusCode int, statusText string) string {
 // DisplayResponse decides which output mode to use based on config flags.
 // --output is orthogonal: it always saves to file regardless of display mode.
 func DisplayResponse(cfg *config.Config, resp *client.Response, st *styles.Styles) error {
-	if cfg.Silent {
-		return nil
-	}
-
-	// --output: always save body to file, independent of display mode
+	// --output: always save body to file, independent of display mode (including --silent)
 	if cfg.OutputFile != "" {
 		if err := os.WriteFile(cfg.OutputFile, resp.Body, 0644); err != nil {
 			return fmt.Errorf("error saving file: %w", err)
 		}
-		if !cfg.Quiet && !cfg.StatusOnly && !cfg.Raw && cfg.Format != "json" && cfg.Extract == "" {
+		if !cfg.Silent && !cfg.Quiet && !cfg.StatusOnly && !cfg.Raw && cfg.Format != "json" && cfg.Extract == "" {
 			fmt.Printf("%s %s\n", st.Success.Render("Response saved to:"), cfg.OutputFile)
 		}
+	}
+
+	if cfg.Silent {
+		return nil
 	}
 
 	// --extract: print just the extracted value

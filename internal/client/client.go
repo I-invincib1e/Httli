@@ -6,13 +6,17 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"net/http/httptrace"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -88,6 +92,10 @@ func ExecuteRequest(cfg *config.Config) (*Response, error) {
 // ExecuteRequestWithStream executes an HTTP request and streams incrementally when cb != nil
 // and either cfg.Stream is enabled or the server responds with text/event-stream (status < 400).
 func ExecuteRequestWithStream(ctx context.Context, cfg *config.Config, cb *StreamCallbacks) (*Response, error) {
+	return executeRequestWithTransport(ctx, cfg, cb, http.DefaultTransport)
+}
+
+func executeRequestWithTransport(ctx context.Context, cfg *config.Config, cb *StreamCallbacks, baseTransport http.RoundTripper) (*Response, error) {
 	targetURL := normalizeRuntimeURL(cfg.URL)
 	if err := config.CheckRequestPolicy(cfg, targetURL); err != nil {
 		return nil, err
@@ -98,43 +106,46 @@ func ExecuteRequestWithStream(ctx context.Context, cfg *config.Config, cb *Strea
 		return nil, err
 	}
 
-	var transport http.RoundTripper
-	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
+	transport := baseTransport
+	if transport == nil {
+		transport = http.DefaultTransport
+	}
+	if dt, ok := transport.(*http.Transport); ok {
 		tr := dt.Clone()
 		if cfg.Timeout > 0 {
 			tr.ResponseHeaderTimeout = cfg.Timeout
 		}
 		transport = tr
 	}
-	httpClient := &http.Client{Transport: transport}
 	allowedHosts := config.EffectiveAllowedHosts(cfg)
-	if !cfg.FollowRedirects {
-		httpClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-			return http.ErrUseLastResponse
-		}
-	} else if allowedHosts != "" {
-		httpClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 10 {
-				return fmt.Errorf("stopped after 10 redirects")
-			}
-			return config.CheckHostAllowed(req.URL.Host, allowedHosts)
-		}
+	httpClient := &http.Client{
+		Transport:     transport,
+		CheckRedirect: buildCheckRedirect(cfg, allowedHosts),
 	}
 
-	// JSON validation
-	isJsonContent := false
+	// Validate JSON according to effective Content-Type while allowing non-JSON text payloads
+	// starting with '{' or '['.
+	contentType := ""
+	hasExplicitContentType := false
 	for k, v := range reqHeaders {
-		if strings.ToLower(k) == "content-type" && strings.Contains(strings.ToLower(v), "application/json") {
-			isJsonContent = true
+		if strings.EqualFold(strings.TrimSpace(k), "content-type") {
+			contentType = v
+			hasExplicitContentType = strings.TrimSpace(v) != ""
 			break
 		}
 	}
 
 	trimmedBody := strings.TrimSpace(cfg.Body)
-	if trimmedBody != "" && (isJsonContent || strings.HasPrefix(trimmedBody, "{") || strings.HasPrefix(trimmedBody, "[")) {
-		if !json.Valid([]byte(trimmedBody)) {
-			return nil, fmt.Errorf("invalid JSON body provided")
+	shouldValidateJSON := false
+	if trimmedBody != "" {
+		if hasExplicitContentType {
+			shouldValidateJSON = isJSONMediaType(contentType)
+		} else if strings.HasPrefix(trimmedBody, "{") || strings.HasPrefix(trimmedBody, "[") {
+			shouldValidateJSON = true
 		}
+	}
+	if shouldValidateJSON && !json.Valid([]byte(trimmedBody)) {
+		return nil, fmt.Errorf("invalid JSON body provided")
 	}
 
 	retries := cfg.Retry
@@ -152,7 +163,13 @@ func ExecuteRequestWithStream(ctx context.Context, cfg *config.Config, cb *Strea
 			bodyReader = strings.NewReader(cfg.Body)
 		}
 
-		attemptCtx, cancelAttempt := context.WithCancel(ctx)
+		var attemptCtx context.Context
+		var cancelAttempt context.CancelFunc
+		if cfg.Timeout > 0 {
+			attemptCtx, cancelAttempt = context.WithTimeout(ctx, cfg.Timeout)
+		} else {
+			attemptCtx, cancelAttempt = context.WithCancel(ctx)
+		}
 		req, err := http.NewRequestWithContext(attemptCtx, cfg.Method, targetURL, bodyReader)
 		if err != nil {
 			cancelAttempt()
@@ -205,8 +222,12 @@ func ExecuteRequestWithStream(ctx context.Context, cfg *config.Config, cb *Strea
 
 		if err != nil {
 			cancelAttempt()
-			// Network error — sanitize URL credentials before logging or returning
+			// Network or policy error — sanitize URL credentials before logging or returning
 			lastErr = config.SanitizeError(err)
+			var policyErr *config.PolicyError
+			if errors.As(err, &policyErr) {
+				return nil, lastErr
+			}
 			if ctx.Err() != nil {
 				return nil, lastErr
 			}
@@ -236,7 +257,7 @@ func ExecuteRequestWithStream(ctx context.Context, cfg *config.Config, cb *Strea
 
 		if cb != nil && resp.StatusCode < 400 {
 			if mode := detectStreamMode(resp.Header, cfg.Stream); mode != StreamModeNone {
-				streamResp, streamErr := streamResponseBody(attemptCtx, cancelAttempt, resp, mode, cfg.IdleTimeout, targetURL, start, ttfb, hasConn, connDur, isReused, cb)
+				streamResp, streamErr := streamResponseBody(attemptCtx, cancelAttempt, resp, mode, cfg.Timeout, cfg.IdleTimeout, targetURL, start, ttfb, hasConn, connDur, isReused, cb)
 				cancelAttempt()
 				if streamResp != nil && streamResp.TTFB > streamResp.Duration {
 					streamResp.TTFB = streamResp.Duration
@@ -248,23 +269,11 @@ func ExecuteRequestWithStream(ctx context.Context, cfg *config.Config, cb *Strea
 			}
 		}
 
-		// Buffered read: enforce remaining request timeout over the full body transfer.
-		var bodyTimer *time.Timer
-		if cfg.Timeout > 0 {
-			remaining := cfg.Timeout - headersAt
-			if remaining <= 0 {
-				cancelAttempt()
-			} else {
-				bodyTimer = time.AfterFunc(remaining, cancelAttempt)
-			}
-		}
-
-		// Always read the full body (even on 5xx) before measuring total duration
+		// Buffered read: enforce attemptCtx request timeout over the full body transfer.
+		stopBodyWatcher := closeBodyOnContextDone(attemptCtx, resp.Body)
 		bodyBytes, errRead := io.ReadAll(resp.Body)
+		stopBodyWatcher()
 		resp.Body.Close() // immediate close, not deferred in loop
-		if bodyTimer != nil {
-			bodyTimer.Stop()
-		}
 		cancelAttempt()
 		duration := time.Since(start)
 
@@ -332,7 +341,130 @@ func ExecuteRequestWithStream(ctx context.Context, cfg *config.Config, cb *Strea
 	}
 
 	// Pure network failure (no response ever received)
+	if retries == 0 {
+		return nil, lastErr
+	}
+	if retries == 1 {
+		return nil, fmt.Errorf("request failed after 1 retry: %v", lastErr)
+	}
 	return nil, fmt.Errorf("request failed after %d retries: %v", retries, lastErr)
+}
+
+func normalizedMediaType(rawCT string) string {
+	if strings.TrimSpace(rawCT) == "" {
+		return ""
+	}
+	mediaType, _, err := mime.ParseMediaType(rawCT)
+	if err != nil {
+		mediaType = strings.TrimSpace(strings.Split(rawCT, ";")[0])
+	}
+	return strings.ToLower(strings.TrimSpace(mediaType))
+}
+
+func isJSONMediaType(rawCT string) bool {
+	mt := normalizedMediaType(rawCT)
+	return mt == "application/json" || mt == "text/json" || strings.HasSuffix(mt, "+json")
+}
+
+func closeBodyOnContextDone(ctx context.Context, body io.Closer) func() {
+	done := make(chan struct{})
+	finished := make(chan struct{})
+	var once sync.Once
+	go func() {
+		defer close(finished)
+		select {
+		case <-ctx.Done():
+			_ = body.Close()
+		case <-done:
+		}
+	}()
+	return func() {
+		once.Do(func() {
+			close(done)
+		})
+		<-finished
+	}
+}
+
+func buildCheckRedirect(cfg *config.Config, allowedHosts string) func(req *http.Request, via []*http.Request) error {
+	if !cfg.FollowRedirects {
+		return func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		}
+	}
+	return func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return fmt.Errorf("stopped after 10 redirects")
+		}
+		if allowedHosts != "" {
+			if err := config.CheckHostAllowed(req.URL.Host, allowedHosts); err != nil {
+				return err
+			}
+		}
+		if shouldStripRedirectCredentials(via, req) {
+			for k := range req.Header {
+				if config.IsSensitiveHeader(k) {
+					delete(req.Header, k)
+				}
+			}
+		}
+		return nil
+	}
+}
+
+func canonicalOrigin(u *url.URL) (scheme, host, port string) {
+	if u == nil {
+		return "", "", ""
+	}
+	scheme = strings.ToLower(strings.TrimSpace(u.Scheme))
+	host = strings.ToLower(strings.TrimSpace(u.Hostname()))
+	port = u.Port()
+	if port == "" {
+		switch scheme {
+		case "http":
+			port = "80"
+		case "https":
+			port = "443"
+		}
+	}
+	return scheme, host, port
+}
+
+func isSameOrigin(a, b *url.URL) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	sa, ha, pa := canonicalOrigin(a)
+	sb, hb, pb := canonicalOrigin(b)
+	return sa != "" && ha != "" && sa == sb && ha == hb && pa == pb
+}
+
+func isSchemeDowngrade(prev, next *url.URL) bool {
+	if prev == nil || next == nil {
+		return true
+	}
+	return strings.EqualFold(prev.Scheme, "https") && strings.EqualFold(next.Scheme, "http")
+}
+
+func shouldStripRedirectCredentials(via []*http.Request, next *http.Request) bool {
+	if len(via) == 0 || next == nil || next.URL == nil {
+		return true
+	}
+	origin := via[0].URL
+	if !isSameOrigin(origin, next.URL) {
+		return true
+	}
+	prev := origin
+	for _, hop := range via[1:] {
+		if hop == nil || hop.URL == nil {
+			return true
+		}
+		if !isSameOrigin(origin, hop.URL) || isSchemeDowngrade(prev, hop.URL) {
+			return true
+		}
+		prev = hop.URL
+	}
+	return isSchemeDowngrade(prev, next.URL)
 }
 
 // calcDelay calculates the delay for a given retry attempt.

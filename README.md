@@ -1,7 +1,5 @@
 <div align="center">
 
-![Httli Banner](assets/hero_banner.png)
-
 # Httli
 
 **A single Go binary, colorful command-line HTTP client and developer workflow platform.**
@@ -176,7 +174,7 @@ echo '{"key":"val"}' | httli -m POST -u https://api.example.com/data -d @-
 | `-H` | `--header` | — | Headers as `Key:Value` *(repeatable: `-H 'A:1' -H 'B:2'`; commas in values preserved)* |
 | `-b` | `--bearer` | — | Bearer token (sets `Authorization: Bearer <token>`) |
 | `-a` | `--auth` | — | Basic auth as `user:pass` (sets `Authorization: Basic ...`) |
-| `-t` | `--timeout` | `30s` | Request timeout (Go duration: `5s`, `1m30s`) |
+| `-t` | `--timeout` | `30s` | Total request timeout including streamed bodies (Go duration: `5s`, `1m30s`) |
 | `-L` | `--follow` | `false` | Follow HTTP redirects |
 | `-e` | `--env` | — | Load `.env.<name>` in addition to `.env` and `.env.local` |
 
@@ -280,6 +278,7 @@ Every field is persisted — nothing is silently dropped:
 | Retry count, delay & backoff | ✅ (`retry`, `retry_delay`, `retry_backoff`) |
 | Streaming & diagnostics | ✅ (`stream`, `extract`, `idle_timeout`, `usage`) |
 | Assertions & captures | ✅ (`assert`, `capture`) |
+| Execution order | ✅ (`order` via `--order`) |
 | Description | ✅ |
 | Created / Updated timestamps | ✅ |
 
@@ -308,6 +307,11 @@ httli collection run-all --fail-fast
 # Apply runtime overrides to all
 httli collection run-all --timeout 10s --retry 1 --format json
 ```
+
+**Execution ordering contract** — `run-all` determines request sequence deterministically:
+1. **Explicit `--order <N>` (`"order"` in `collections.json`):** Requests with an explicit numeric `order` execute first in ascending order (ties broken alphabetically), followed by unordered requests sorted alphabetically by normalized name.
+2. **Automatic `--capture` dependencies:** If request A captures `VAR` (`--capture VAR=.path`) and request B references `{{VAR}}`, A runs before B within the batch; circular dependencies fail fast.
+3. **Backward compatibility:** Collections without `order` or `--capture` dependencies run in deterministic alphabetical order.
 
 **State chaining between requests** — `run-all` automatically sets env vars after each step:
 
@@ -640,7 +644,12 @@ httli collection run-all smoke-tests/ \
 # --output works with ALL display modes (raw, silent, status-only)
 httli -u https://api.example.com/report --output report.json --silent
 httli -u https://api.example.com/report --output report.json --raw
+
+# Stream large non-JSON/non-HTML files directly to disk
+httli -u https://api.example.com/archive.bin --stream --output archive.bin --silent
 ```
+
+> **Memory note for large downloads:** In default buffered mode (and for `application/json`, `*+json`, or `text/html` payloads even when `--stream` is set), Httli reads the full response body into memory before displaying or saving `-o <file>` (`--max-bytes` only caps stdout previews, not in-memory buffering). For large binary or text downloads, pass `--stream -o <file>` to write bytes incrementally to disk without buffering the full payload in RAM.
 
 ---
 

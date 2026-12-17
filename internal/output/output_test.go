@@ -346,3 +346,110 @@ func TestDisplayResponse_BinaryOmittedInPrettyMode(t *testing.T) {
 		t.Error("expected no raw NUL bytes in pretty output")
 	}
 }
+
+func TestDisplayResponse_SilentSavesOutputFileWithoutTerminalOutput(t *testing.T) {
+	outPath := t.TempDir() + "/resp.json"
+	cfg := &config.Config{
+		Silent:     true,
+		OutputFile: outPath,
+	}
+	resp := &client.Response{
+		StatusCode: 200,
+		Status:     "200 OK",
+		Duration:   10 * time.Millisecond,
+		Headers:    http.Header{"Content-Type": {"application/json"}},
+		Body:       []byte(`{"saved":true}`),
+	}
+
+	out := captureStdout(t, func() {
+		if err := DisplayResponse(cfg, resp, styles.New()); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+	if out != "" {
+		t.Fatalf("expected no stdout in silent mode, got %q", out)
+	}
+	got, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatalf("expected output file to be written: %v", err)
+	}
+	if string(got) != `{"saved":true}` {
+		t.Errorf("file body = %q, want %q", string(got), `{"saved":true}`)
+	}
+}
+
+func TestDisplayResponse_SilentReturnsErrorOnWriteFailure(t *testing.T) {
+	badPath := t.TempDir() + "/nonexistent_dir/resp.json"
+	cfg := &config.Config{
+		Silent:     true,
+		OutputFile: badPath,
+	}
+	resp := &client.Response{
+		StatusCode: 200,
+		Status:     "200 OK",
+		Body:       []byte("data"),
+	}
+
+	err := DisplayResponse(cfg, resp, styles.New())
+	if err == nil {
+		t.Fatal("expected error when writing output file in silent mode fails")
+	}
+	if !strings.Contains(err.Error(), "error saving file") {
+		t.Errorf("expected file save error, got: %v", err)
+	}
+}
+
+func TestDisplayRequest_DryRunIncludesMaskedBody(t *testing.T) {
+	cfg := &config.Config{
+		Method: "POST",
+		URL:    "https://api.example.com/login",
+		Headers: map[string]string{
+			"Content-Type": "application/json",
+		},
+		Body:   `{"user":"demo","password":"dryrun-secret-pw","nested":{"accessToken":"dryrun-tok"}}`,
+		DryRun: true,
+	}
+
+	out := captureStdout(t, func() {
+		DisplayRequest(cfg, styles.New())
+	})
+
+	for _, secret := range []string{"dryrun-secret-pw", "dryrun-tok"} {
+		if strings.Contains(out, secret) {
+			t.Fatalf("DisplayRequest dry-run leaked %q:\n%s", secret, out)
+		}
+	}
+	for _, want := range []string{"Body:", `"user": "demo"`, `"password": "***"`, `"accessToken": "***"`} {
+		if !strings.Contains(out, want) {
+			t.Errorf("expected %q in dry-run output:\n%s", want, out)
+		}
+	}
+
+	// Malformed JSON containing literal secret must still redact without leaking raw payload
+	malformedCfg := &config.Config{
+		Method: "POST",
+		URL:    "https://api.example.com/login",
+		Body:   `{"password": "malformed-secret"`,
+		DryRun: true,
+	}
+	malOut := captureStdout(t, func() {
+		DisplayRequest(malformedCfg, styles.New())
+	})
+	if strings.Contains(malOut, "malformed-secret") {
+		t.Fatalf("dry-run leaked secret from malformed JSON:\n%s", malOut)
+	}
+
+	// Binary body is summarized rather than dumped raw
+	binCfg := &config.Config{
+		Method: "POST",
+		URL:    "https://api.example.com/upload",
+		Body:   string([]byte{0x00, 0x01, 0x02, 0x03}),
+		DryRun: true,
+	}
+	binOut := captureStdout(t, func() {
+		DisplayRequest(binCfg, styles.New())
+	})
+	if !strings.Contains(binOut, "[binary body omitted (4 B)]") {
+		t.Errorf("expected binary body summary in dry-run, got:\n%s", binOut)
+	}
+}

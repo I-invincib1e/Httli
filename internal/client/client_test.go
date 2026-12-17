@@ -1,9 +1,14 @@
 package client
 
 import (
+	"context"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -295,7 +300,207 @@ func TestExecuteRequest_429_HonorsRetryAfterAndReadOnlyAndAllowlist(t *testing.T
 	redirCfg := makeConfig(redirSrv.URL)
 	redirCfg.FollowRedirects = true
 	redirCfg.AllowedHosts = redirHost
-	if _, err := ExecuteRequest(redirCfg); err == nil {
+	redirCfg.Retry = 2
+	redirCfg.RetryDelay = 0
+	_, err = ExecuteRequest(redirCfg)
+	if err == nil {
 		t.Fatal("expected redirect to non-allowlisted host to be blocked")
+	}
+	var policyErr *config.PolicyError
+	if !errors.As(err, &policyErr) {
+		t.Fatalf("expected PolicyError for blocked redirect, got %T: %v", err, err)
+	}
+	if strings.Contains(err.Error(), "retries") {
+		t.Errorf("policy validation failure must not report retry message, got: %v", err)
+	}
+}
+
+func TestExecuteRequest_BodyValidation(t *testing.T) {
+	var gotCT, gotBody string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotCT = r.Header.Get("Content-Type")
+		b, _ := io.ReadAll(r.Body)
+		gotBody = string(b)
+		w.WriteHeader(200)
+	}))
+	defer srv.Close()
+
+	// Plain-text bodies beginning with '{' or '[' must be allowed when Content-Type is non-JSON.
+	for _, body := range []string{"{not valid json", "[INFO] server started"} {
+		cfg := makeConfig(srv.URL)
+		cfg.Method = "POST"
+		cfg.Headers["Content-Type"] = "text/plain; charset=utf-8"
+		cfg.Body = body
+		resp, err := ExecuteRequest(cfg)
+		if err != nil {
+			t.Fatalf("expected text/plain body %q to succeed, got: %v", body, err)
+		}
+		if resp.StatusCode != 200 || gotBody != body || gotCT != "text/plain; charset=utf-8" {
+			t.Errorf("unexpected server observation: status=%d ct=%q body=%q", resp.StatusCode, gotCT, gotBody)
+		}
+	}
+
+	// NDJSON request bodies must be allowed.
+	ndCfg := makeConfig(srv.URL)
+	ndCfg.Method = "POST"
+	ndCfg.Headers["Content-Type"] = "application/x-ndjson"
+	ndCfg.Body = "{\"a\":1}\n{\"a\":2}\n"
+	if _, err := ExecuteRequest(ndCfg); err != nil {
+		t.Fatalf("expected NDJSON body to be allowed, got: %v", err)
+	}
+
+	// Explicit JSON Content-Type rejects invalid JSON even if it does not begin with '{' or '['.
+	for _, ct := range []string{"application/json", "application/problem+json; charset=utf-8"} {
+		badCfg := makeConfig(srv.URL)
+		badCfg.Method = "POST"
+		badCfg.Headers["Content-Type"] = ct
+		badCfg.Body = "not json"
+		if _, err := ExecuteRequest(badCfg); err == nil {
+			t.Errorf("expected %q to reject non-JSON body", ct)
+		}
+	}
+
+	// Valid JSON with default Content-Type succeeds and sends application/json.
+	okCfg := makeConfig(srv.URL)
+	okCfg.Method = "POST"
+	okCfg.Body = `{"ok":true}`
+	if _, err := ExecuteRequest(okCfg); err != nil {
+		t.Fatalf("expected valid default JSON body to succeed: %v", err)
+	}
+	if gotCT != "application/json" {
+		t.Errorf("expected default Content-Type application/json, got %q", gotCT)
+	}
+}
+
+func TestExecuteRequest_RedirectCredentialProtection(t *testing.T) {
+	// 1. Cross-origin redirect strips standard & custom credential headers while preserving safe headers.
+	var mu sync.Mutex
+	var destHeaders http.Header
+	var bounceHeaders http.Header
+	var originURL string
+
+	destSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/bounce-mid" {
+			mu.Lock()
+			target := originURL
+			mu.Unlock()
+			http.Redirect(w, r, target+"/bounce-end", http.StatusFound)
+			return
+		}
+		mu.Lock()
+		destHeaders = r.Header.Clone()
+		mu.Unlock()
+		w.WriteHeader(200)
+		_, _ = w.Write([]byte("dest"))
+	}))
+	defer destSrv.Close()
+
+	originSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/cross":
+			http.Redirect(w, r, destSrv.URL+"/target", http.StatusFound)
+		case "/same":
+			http.Redirect(w, r, "/same-dest", http.StatusFound)
+		case "/same-dest":
+			mu.Lock()
+			destHeaders = r.Header.Clone()
+			mu.Unlock()
+			w.WriteHeader(200)
+		case "/bounce-start":
+			http.Redirect(w, r, destSrv.URL+"/bounce-mid", http.StatusFound)
+		case "/bounce-end":
+			mu.Lock()
+			bounceHeaders = r.Header.Clone()
+			mu.Unlock()
+			w.WriteHeader(200)
+		}
+	}))
+	defer originSrv.Close()
+
+	mu.Lock()
+	originURL = originSrv.URL
+	mu.Unlock()
+
+	makeAuthedCfg := func(u string) *config.Config {
+		cfg := makeConfig(u)
+		cfg.FollowRedirects = true
+		cfg.BearerToken = "secret-bearer"
+		cfg.Headers["Proxy-Authorization"] = "Basic dXNlcjpwYXNz"
+		cfg.Headers["Cookie"] = "sid=secret-cookie"
+		cfg.Headers["X-API-Key"] = "secret-api-key"
+		cfg.Headers["X-Auth-Token"] = "secret-auth-tok"
+		cfg.Headers["X-Custom-Secret"] = "secret-custom"
+		cfg.Headers["Accept"] = "application/json"
+		cfg.Headers["X-Trace-Id"] = "trace-123"
+		return cfg
+	}
+
+	if _, err := ExecuteRequest(makeAuthedCfg(originSrv.URL + "/cross")); err != nil {
+		t.Fatalf("cross-origin redirect failed: %v", err)
+	}
+	for _, sensitive := range []string{"Authorization", "Proxy-Authorization", "Cookie", "X-API-Key", "X-Auth-Token", "X-Custom-Secret"} {
+		if v := destHeaders.Get(sensitive); v != "" {
+			t.Errorf("cross-origin redirect leaked %s=%q", sensitive, v)
+		}
+	}
+	if destHeaders.Get("Accept") != "application/json" || destHeaders.Get("X-Trace-Id") != "trace-123" {
+		t.Errorf("expected non-sensitive headers preserved across redirect, got Accept=%q X-Trace-Id=%q",
+			destHeaders.Get("Accept"), destHeaders.Get("X-Trace-Id"))
+	}
+
+	// 2. Same-origin redirect preserves credentials.
+	if _, err := ExecuteRequest(makeAuthedCfg(originSrv.URL + "/same")); err != nil {
+		t.Fatalf("same-origin redirect failed: %v", err)
+	}
+	if destHeaders.Get("Authorization") != "Bearer secret-bearer" || destHeaders.Get("X-API-Key") != "secret-api-key" {
+		t.Errorf("expected same-origin redirect to preserve credentials, got Auth=%q X-API-Key=%q",
+			destHeaders.Get("Authorization"), destHeaders.Get("X-API-Key"))
+	}
+
+	// 3. Multi-hop bounce (origin -> cross-origin -> origin) does NOT re-attach credentials.
+	if _, err := ExecuteRequest(makeAuthedCfg(originSrv.URL + "/bounce-start")); err != nil {
+		t.Fatalf("bounce redirect failed: %v", err)
+	}
+	for _, sensitive := range []string{"Authorization", "Cookie", "X-API-Key", "X-Custom-Secret"} {
+		if v := bounceHeaders.Get(sensitive); v != "" {
+			t.Errorf("bounce redirect resurrected %s=%q", sensitive, v)
+		}
+	}
+
+	// 4. HTTPS-to-HTTP downgrade strips credential headers conservatively (live TLS -> HTTP).
+	var downgradeHeaders http.Header
+	plainHTTP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		downgradeHeaders = r.Header.Clone()
+		w.WriteHeader(200)
+	}))
+	defer plainHTTP.Close()
+
+	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, plainHTTP.URL+"/downgraded", http.StatusFound)
+	}))
+	defer tlsSrv.Close()
+
+	downgradeCfg := makeAuthedCfg(tlsSrv.URL + "/start")
+	if _, err := executeRequestWithTransport(context.Background(), downgradeCfg, nil, tlsSrv.Client().Transport); err != nil {
+		t.Fatalf("HTTPS->HTTP redirect failed: %v", err)
+	}
+	for _, sensitive := range []string{"Authorization", "Proxy-Authorization", "Cookie", "X-API-Key", "X-Auth-Token", "X-Custom-Secret"} {
+		if v := downgradeHeaders.Get(sensitive); v != "" {
+			t.Errorf("HTTPS->HTTP downgrade leaked %s=%q", sensitive, v)
+		}
+	}
+	if downgradeHeaders.Get("X-Trace-Id") != "trace-123" {
+		t.Errorf("expected non-sensitive header preserved on downgrade redirect, got %q", downgradeHeaders.Get("X-Trace-Id"))
+	}
+
+	// 5. Same-host HTTPS -> HTTP downgrade (port 443 -> port 80) is treated conservatively.
+	httpsOrigin, _ := url.Parse("https://api.example.com/start")
+	httpDowngrade, _ := url.Parse("http://api.example.com/next")
+	httpsSameDefaultPort, _ := url.Parse("https://api.example.com:443/next")
+	if !shouldStripRedirectCredentials([]*http.Request{{URL: httpsOrigin}}, &http.Request{URL: httpDowngrade}) {
+		t.Error("expected https://api.example.com -> http://api.example.com downgrade to strip credentials")
+	}
+	if shouldStripRedirectCredentials([]*http.Request{{URL: httpsOrigin}}, &http.Request{URL: httpsSameDefaultPort}) {
+		t.Error("expected https://api.example.com -> https://api.example.com:443 to remain same-origin")
 	}
 }

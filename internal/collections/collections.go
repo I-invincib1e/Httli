@@ -37,6 +37,7 @@ type RequestData struct {
 	Usage           string            `json:"usage,omitempty"`
 	Assert          []string          `json:"assert,omitempty"`
 	Capture         []string          `json:"capture,omitempty"`
+	Order           *int              `json:"order,omitempty"`
 	Description     string            `json:"description,omitempty"`
 	CreatedAt       string            `json:"created_at,omitempty"`
 	UpdatedAt       string            `json:"updated_at,omitempty"`
@@ -114,6 +115,7 @@ func configToRequestData(cfg *config.Config) RequestData {
 		Usage:           cfg.Usage,
 		Assert:          append([]string(nil), cfg.Assert...),
 		Capture:         append([]string(nil), cfg.Capture...),
+		Order:           copyIntPtr(cfg.Order),
 	}
 	if cfg.Timeout > 0 {
 		rd.TimeoutStr = cfg.Timeout.String()
@@ -142,6 +144,7 @@ func requestDataToConfig(req RequestData) *config.Config {
 		Usage:           req.Usage,
 		Assert:          append([]string(nil), req.Assert...),
 		Capture:         append([]string(nil), req.Capture...),
+		Order:           copyIntPtr(req.Order),
 		Timeout:         30 * time.Second, // safe default
 	}
 	// Parse stored timeout string (e.g. "10s", "1m")
@@ -159,6 +162,14 @@ func requestDataToConfig(req RequestData) *config.Config {
 		cfg.Headers[k] = v
 	}
 	return cfg
+}
+
+func copyIntPtr(p *int) *int {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
 }
 
 // ValidateNoLiteralSecrets rejects collection entries containing literal credentials
@@ -411,11 +422,15 @@ func ListCollections() {
 
 	for _, name := range ungrouped {
 		req := s.Requests[name]
+		orderTag := ""
+		if req.Order != nil {
+			orderTag = fmt.Sprintf(" (order %d)", *req.Order)
+		}
 		desc := ""
 		if req.Description != "" {
 			desc = "  # " + req.Description
 		}
-		fmt.Printf("  - %s [%s %s]%s\n", name, req.Method, req.URL, desc)
+		fmt.Printf("  - %s [%s %s]%s%s\n", name, req.Method, req.URL, orderTag, desc)
 	}
 
 	var prefixes []string
@@ -429,11 +444,15 @@ func ListCollections() {
 		for _, name := range groups[prefix] {
 			req := s.Requests[name]
 			shortName := name[len(prefix)+1:]
+			orderTag := ""
+			if req.Order != nil {
+				orderTag = fmt.Sprintf(" (order %d)", *req.Order)
+			}
 			desc := ""
 			if req.Description != "" {
 				desc = "  # " + req.Description
 			}
-			fmt.Printf("    - %s [%s %s]%s\n", shortName, req.Method, req.URL, desc)
+			fmt.Printf("    - %s [%s %s]%s%s\n", shortName, req.Method, req.URL, orderTag, desc)
 		}
 	}
 
@@ -442,7 +461,7 @@ func ListCollections() {
 	}
 }
 
-// ListAllNames returns all collection names (for run-all pattern matching).
+// ListAllNames returns all collection names sorted deterministically (for run-all pattern matching).
 func ListAllNames() ([]string, error) {
 	s, err := loadStorage()
 	if err != nil {
@@ -454,6 +473,122 @@ func ListAllNames() ([]string, error) {
 	}
 	sort.Strings(names)
 	return names, nil
+}
+
+// ResolveExecutionOrder returns targets ordered deterministically for batch execution.
+// Ordering contract:
+//  1. Explicit numeric "order" runs first in ascending order (ties broken alphabetically by name),
+//     followed by unordered requests sorted alphabetically by name.
+//  2. Capture dependencies (--capture VAR=.path -> {{VAR}}) ensure producers execute before
+//     dependent consumers within the batch, preserving the base priority order among independent steps.
+func ResolveExecutionOrder(targets []string) ([]string, error) {
+	if len(targets) <= 1 {
+		return append([]string(nil), targets...), nil
+	}
+	s, err := loadStorage()
+	if err != nil {
+		return nil, err
+	}
+	return resolveStorageExecutionOrder(s, targets)
+}
+
+func resolveStorageExecutionOrder(s Storage, targets []string) ([]string, error) {
+	base := append([]string(nil), targets...)
+	sort.Slice(base, func(i, j int) bool {
+		ri := s.Requests[base[i]]
+		rj := s.Requests[base[j]]
+		if (ri.Order != nil) != (rj.Order != nil) {
+			return ri.Order != nil
+		}
+		if ri.Order != nil && *ri.Order != *rj.Order {
+			return *ri.Order < *rj.Order
+		}
+		return base[i] < base[j]
+	})
+
+	n := len(base)
+	producers := make(map[string][]int)
+	for i, name := range base {
+		rd := s.Requests[name]
+		for _, spec := range rd.Capture {
+			varName, _, err := config.ParseCaptureSpec(spec)
+			if err == nil {
+				producers[varName] = append(producers[varName], i)
+			}
+		}
+	}
+
+	adj := make([]map[int]bool, n)
+	indegree := make([]int, n)
+	for i := range adj {
+		adj[i] = make(map[int]bool)
+	}
+
+	for v, name := range base {
+		rd := s.Requests[name]
+		for _, reqVar := range collectRequestPlaceholders(rd) {
+			ps := producers[reqVar]
+			if len(ps) == 0 {
+				continue
+			}
+			u := selectProducer(ps, v)
+			if u < 0 || u == v || adj[u][v] {
+				continue
+			}
+			adj[u][v] = true
+			indegree[v]++
+		}
+	}
+
+	done := make([]bool, n)
+	ordered := make([]string, 0, n)
+	for len(ordered) < n {
+		next := -1
+		for i := 0; i < n; i++ {
+			if !done[i] && indegree[i] == 0 {
+				next = i
+				break
+			}
+		}
+		if next == -1 {
+			var cycle []string
+			for i := 0; i < n; i++ {
+				if !done[i] {
+					cycle = append(cycle, base[i])
+				}
+			}
+			return nil, fmt.Errorf("cyclic capture dependency detected among collection requests: %s", strings.Join(cycle, ", "))
+		}
+		done[next] = true
+		ordered = append(ordered, base[next])
+		for w := range adj[next] {
+			indegree[w]--
+		}
+	}
+	return ordered, nil
+}
+
+func selectProducer(producers []int, consumer int) int {
+	if len(producers) == 1 {
+		return producers[0]
+	}
+	// Multiple producers for the same variable: bind to the nearest preceding producer
+	// in base priority order; if none precedes consumer, bind to the first producer != consumer.
+	best := -1
+	for _, p := range producers {
+		if p < consumer {
+			best = p
+		}
+	}
+	if best >= 0 {
+		return best
+	}
+	for _, p := range producers {
+		if p != consumer {
+			return p
+		}
+	}
+	return -1
 }
 
 // ExportCollections writes all collections to a file.
@@ -484,9 +619,10 @@ func ExportCollections(path string) error {
 
 // ImportCollections reads a JSON file and merges into current storage.
 // mode:
-//   "merge"     — add new entries, skip existing (default)
-//   "overwrite" — replace existing entries
-//   "skip"      — skip all entries that conflict
+//
+//	"merge"     — add new entries, skip existing (default)
+//	"overwrite" — replace existing entries
+//	"skip"      — skip all entries that conflict
 func ImportCollections(path string, mode string) error {
 	if err := InitStorage(); err != nil {
 		return err

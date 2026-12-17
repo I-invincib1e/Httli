@@ -80,6 +80,18 @@ httli collection run-all auth/ --fail-fast --timeout 5s
 
 After executing a batch, `run-all` generates a summary table outlining successful attempts, failed endpoints, and cumulative response times. When `--fail-fast` stops on a failed request, `run-all` exits nonzero (`22` for HTTP 4xx/5xx, `1` for network/config errors).
 
+### Execution Ordering Contract
+`collection run-all` executes matching requests in a deterministic, predictable order:
+1. **Explicit priority (`--order <N>` / `"order"` in `collections.json`):** Requests with an explicit numeric `order` execute first in ascending order (`0`, `1`, `2`, ...; ties broken alphabetically by normalized name), followed by unordered requests sorted alphabetically by name.
+2. **Capture dependencies (`--capture` -> `{{VAR}}`):** Within a batch, if request A defines `--capture VAR=.path` and request B references `{{VAR}}`, A is scheduled before B even if B sorts earlier alphabetically. Circular `--capture` dependencies fail immediately before any request runs.
+3. **Backward compatibility:** Collections without `"order"` or `--capture` dependencies execute in deterministic alphabetical order by normalized request name.
+
+Use `--order` when saving or updating requests that depend on `HTTLI_LAST_JSON`, `HTTLI_LAST_BODY_PATH`, or `HTTLI_LAST_STATUS` across non-alphabetical names:
+```bash
+httli collection save auth/login -m POST -u {{BASE_URL}}/login --order 1 --capture TOKEN=.token
+httli collection save api/me -u {{BASE_URL}}/me -b '{{TOKEN}}' --order 2
+```
+
 ### State Chaining
 `run-all` automatically handles passing data between sequences via environment variables:
 - `HTTLI_LAST_STATUS` (e.g. "200")

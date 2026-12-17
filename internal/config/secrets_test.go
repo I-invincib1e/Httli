@@ -179,3 +179,23 @@ func TestSanitizeError_MasksURLUserAndQuery(t *testing.T) {
 		t.Errorf("unexpected sanitized error string: %s", s)
 	}
 }
+
+func TestMaskBodyForDisplay_CamelCaseAndFallbackRedaction(t *testing.T) {
+	camel := MaskBodyForDisplay(`{"user":"demo","accessToken":"tok_abc","clientSecret":"sec_xyz"}`, nil)
+	if strings.Contains(camel, "tok_abc") || strings.Contains(camel, "sec_xyz") {
+		t.Fatalf("camelCase secrets leaked: %s", camel)
+	}
+	if !strings.Contains(camel, `"accessToken": "***"`) || !strings.Contains(camel, `"clientSecret": "***"`) {
+		t.Errorf("expected camelCase secrets masked: %s", camel)
+	}
+
+	malformed := MaskBodyForDisplay(`{"password":"raw_pw", Authorization: Bearer raw_tok`, nil)
+	if strings.Contains(malformed, "raw_pw") || strings.Contains(malformed, "raw_tok") {
+		t.Fatalf("malformed body leaked secret: %s", malformed)
+	}
+
+	plain := MaskBodyForDisplay("[INFO] starting service {ok}", map[string]string{"Content-Type": "text/plain"})
+	if plain != "[INFO] starting service {ok}" {
+		t.Errorf("legitimate plain text was altered: %q", plain)
+	}
+}

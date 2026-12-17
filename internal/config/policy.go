@@ -11,6 +11,15 @@ import (
 
 var validVarNameRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
+// PolicyError indicates a request was blocked by a configured safety policy
+// (--read-only or host allowlist) rather than a transient network error.
+type PolicyError struct {
+	Err error
+}
+
+func (e *PolicyError) Error() string { return e.Err.Error() }
+func (e *PolicyError) Unwrap() error { return e.Err }
+
 // IsReadOnlyMethod reports whether method is safe for --read-only execution.
 func IsReadOnlyMethod(method string) bool {
 	switch strings.ToUpper(strings.TrimSpace(method)) {
@@ -35,7 +44,7 @@ func CheckRequestPolicy(cfg *Config, targetURL string) error {
 		return nil
 	}
 	if cfg.ReadOnly && !IsReadOnlyMethod(cfg.Method) {
-		return fmt.Errorf("blocked by --read-only: method %s is not permitted (allowed: GET, HEAD, OPTIONS)", cfg.Method)
+		return &PolicyError{Err: fmt.Errorf("blocked by --read-only: method %s is not permitted (allowed: GET, HEAD, OPTIONS)", cfg.Method)}
 	}
 
 	allowed := EffectiveAllowedHosts(cfg)
@@ -49,7 +58,7 @@ func CheckRequestPolicy(cfg *Config, targetURL string) error {
 	}
 	u, err := url.Parse(normalized)
 	if err != nil || u.Host == "" {
-		return fmt.Errorf("blocked by host allowlist: unable to determine target host from URL")
+		return &PolicyError{Err: fmt.Errorf("blocked by host allowlist: unable to determine target host from URL")}
 	}
 	return CheckHostAllowed(u.Host, allowed)
 }
@@ -59,7 +68,7 @@ func CheckRequestPolicy(cfg *Config, targetURL string) error {
 func CheckHostAllowed(hostPort, allowlist string) error {
 	targetHost, targetPort := splitHostAndPort(hostPort)
 	if targetHost == "" {
-		return fmt.Errorf("blocked by host allowlist: empty host")
+		return &PolicyError{Err: fmt.Errorf("blocked by host allowlist: empty host")}
 	}
 
 	for _, rawPattern := range strings.Split(allowlist, ",") {
@@ -79,7 +88,7 @@ func CheckHostAllowed(hostPort, allowlist string) error {
 		}
 	}
 
-	return fmt.Errorf("blocked by host allowlist: host %q is not in allowed hosts (%s)", hostPort, allowlist)
+	return &PolicyError{Err: fmt.Errorf("blocked by host allowlist: host %q is not in allowed hosts (%s)", hostPort, allowlist)}
 }
 
 func splitHostAndPort(hp string) (string, string) {

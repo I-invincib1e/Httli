@@ -51,6 +51,7 @@ type Config struct {
 	// Workflow assertions & in-memory captures
 	Assert  []string
 	Capture []string
+	Order   *int
 
 	// SetFlags tracks which long flag names were explicitly passed on the CLI.
 	SetFlags map[string]bool `json:"-"`
@@ -180,6 +181,14 @@ func (c *Config) ApplyOverrides(runCfg *Config) {
 		if runCfg.HasFlag("capture") {
 			c.Capture = append([]string(nil), runCfg.Capture...)
 		}
+		if runCfg.HasFlag("order") {
+			if runCfg.Order != nil {
+				v := *runCfg.Order
+				c.Order = &v
+			} else {
+				c.Order = nil
+			}
+		}
 		if runCfg.HasFlag("output") {
 			c.OutputFile = runCfg.OutputFile
 		}
@@ -256,6 +265,10 @@ func (c *Config) ApplyOverrides(runCfg *Config) {
 	if len(runCfg.Capture) > 0 {
 		c.Capture = append([]string(nil), runCfg.Capture...)
 	}
+	if runCfg.Order != nil {
+		v := *runCfg.Order
+		c.Order = &v
+	}
 
 	if runCfg.OutputFile != "" {
 		c.OutputFile = runCfg.OutputFile
@@ -308,7 +321,7 @@ func parseFlagsWithOptions(args []string, loadEnv bool) (*Config, error) {
 	var format, extract, allowHosts, usage string
 	var headerFlags, assertFlags, captureFlags stringSliceFlag
 	var timeout, idleTimeout time.Duration
-	var retry, retryDelay, maxBytes int
+	var retry, retryDelay, maxBytes, order int
 	var followRedirects, silent, quiet, verbose, statusOnly, ignoreMissingEnv, dryRun, noHistory, stream, diag, readOnly bool
 	var fail, failFast, raw, retryBackoff, shape bool
 
@@ -348,7 +361,7 @@ func parseFlagsWithOptions(args []string, loadEnv bool) (*Config, error) {
 	registerBool("q", "quiet", &quiet, "Quiet mode (output body only)")
 	registerBool("v", "verbose", &verbose, "Verbose mode")
 	registerBool("s", "status-only", &statusOnly, "Show only status code")
-	
+
 	// Extended flags
 	fs.BoolVar(&ignoreMissingEnv, "ignore-missing-env", false, "Do not fail when {{VAR}} is missing")
 	registerInt("r", "retry", &retry, 0, "Number of retries for failed network or 5xx requests")
@@ -375,6 +388,7 @@ func parseFlagsWithOptions(args []string, loadEnv bool) (*Config, error) {
 	// Chaining & contract flags
 	fs.Var(&assertFlags, "assert", "Assert condition on response (repeatable: status=200, .ok==true)")
 	fs.Var(&captureFlags, "capture", "Capture response value into in-memory env var (repeatable: TOKEN=.data.token)")
+	fs.IntVar(&order, "order", 0, "Execution order priority for collection run-all (lower runs first)")
 
 	if err := fs.Parse(args); err != nil {
 		if err == flag.ErrHelp {
@@ -455,6 +469,12 @@ func parseFlagsWithOptions(args []string, loadEnv bool) (*Config, error) {
 		}
 	}
 
+	var orderPtr *int
+	if setFlags["order"] {
+		v := order
+		orderPtr = &v
+	}
+
 	cfg := &Config{
 		Method:           strings.ToUpper(method),
 		URL:              url,
@@ -492,6 +512,7 @@ func parseFlagsWithOptions(args []string, loadEnv bool) (*Config, error) {
 		MaxBytes:         maxBytes,
 		Assert:           []string(assertFlags),
 		Capture:          []string(captureFlags),
+		Order:            orderPtr,
 		SetFlags:         setFlags,
 	}
 
@@ -520,7 +541,8 @@ func IsValueFlag(flag string) bool {
 		"-x", "--extract",
 		"--max-bytes",
 		"--assert",
-		"--capture":
+		"--capture",
+		"--order":
 		return true
 	default:
 		return false
@@ -684,7 +706,7 @@ func PrintRequestFlags(w io.Writer) {
 	fmt.Fprintf(w, "  -b, --bearer <TOKEN>      Bearer token\n")
 	fmt.Fprintf(w, "  -a, --auth <user:pass>    Basic authentication\n")
 	fmt.Fprintf(w, "  -e, --env <NAME>          Environment name (loads .env.<name>)\n")
-	fmt.Fprintf(w, "  -t, --timeout <DUR>       Request / response-header timeout (default: 30s)\n")
+	fmt.Fprintf(w, "  -t, --timeout <DUR>       Total request timeout (default: 30s)\n")
 	fmt.Fprintf(w, "  -L, --follow              Follow HTTP redirects\n")
 
 	fmt.Fprintf(w, "\nStreaming & Diagnostics Flags:\n")
@@ -713,6 +735,7 @@ func PrintRequestFlags(w io.Writer) {
 	fmt.Fprintf(w, "      --fail-fast           Stop batch run-all on first failure and exit nonzero\n")
 	fmt.Fprintf(w, "      --assert <EXPR>       Assert status, timing, stream, or JSON path (repeatable)\n")
 	fmt.Fprintf(w, "      --capture <VAR=.PATH> Capture JSON path into memory for run-all (repeatable)\n")
+	fmt.Fprintf(w, "      --order <N>           Execution priority in collection run-all (lower first)\n")
 	fmt.Fprintf(w, "      --read-only           Restrict execution to GET, HEAD, and OPTIONS\n")
 	fmt.Fprintf(w, "      --allow-hosts <LIST>  Allowed hosts (comma-separated, overrides HTTLI_ALLOWED_HOSTS)\n")
 	fmt.Fprintf(w, "      --no-history          Do not record this request in history\n")
