@@ -215,3 +215,18 @@ func ParseUsageSpec(raw string) (*UsageSpec, error) {
 	}
 	return nil, fmt.Errorf("invalid --usage spec %q: use openai, anthropic, ollama, gemini, or '.in.path,.out.path'", raw)
 }
+
+// IsLikelyURLTarget reports whether a positional CLI argument looks like an HTTP target
+// (explicit scheme, localhost[:port]/path, or 127.0.0.1[:port]/path) rather than a subcommand or collection name.
+func IsLikelyURLTarget(arg string) bool {
+	if arg == "" || strings.HasPrefix(arg, "-") {
+		return false
+	}
+	return strings.Contains(arg, "://") ||
+		arg == "localhost" ||
+		strings.HasPrefix(arg, "localhost:") ||
+		strings.HasPrefix(arg, "localhost/") ||
+		arg == "127.0.0.1" ||
+		strings.HasPrefix(arg, "127.0.0.1:") ||
+		strings.HasPrefix(arg, "127.0.0.1/")
+}

@@ -34,6 +34,7 @@ type StreamDiagnostics struct {
 	EmptyEvents   int           `json:"empty_events"`
 	InvalidEvents int           `json:"invalid_events"`
 	TokenEvents   int           `json:"token_events"`
+	AltDeltaHint  string        `json:"alt_delta_hint,omitempty"`
 	SawDone       bool          `json:"saw_done,omitempty"`
 	SawHTML       bool          `json:"saw_html,omitempty"`
 	UnframedBody  string        `json:"unframed_body,omitempty"`

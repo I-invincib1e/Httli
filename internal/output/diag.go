@@ -75,7 +75,7 @@ func (ue *UsageExtractor) Finalize(resp *client.Response) *UsageStats {
 	if !out.HasInput && !out.HasOutput {
 		return nil
 	}
-	if out.HasOutput && out.OutputTokens > 0 && resp != nil {
+	if out.HasOutput && out.OutputTokens > 0 && resp != nil && (resp.Streamed || resp.HasTTFT || resp.HasTTFE) {
 		decodeDur := resp.Duration
 		if resp.HasTTFT && resp.Duration > resp.TTFT {
 			decodeDur = resp.Duration - resp.TTFT
@@ -234,6 +234,9 @@ func diagnosticResult(cfg *config.Config, resp *client.Response, streamErr error
 	}
 	if resp.Streamed && resp.StreamDiag != nil {
 		if cfg != nil && cfg.Extract != "" && resp.StreamDiag.TokenEvents == 0 {
+			if resp.StreamDiag.AltDeltaHint != "" {
+				return fmt.Sprintf("Stream ended with HTTP 200 but 0 extracted tokens (saw %s)", resp.StreamDiag.AltDeltaHint), "warn"
+			}
 			return "Stream ended with HTTP 200 but 0 extracted tokens", "warn"
 		}
 		if (resp.StreamMode == client.StreamModeSSE || resp.StreamMode == client.StreamModeNDJSON) && resp.EventCount == 0 {

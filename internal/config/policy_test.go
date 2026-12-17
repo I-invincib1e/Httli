@@ -32,4 +32,15 @@ func TestCheckHostAllowed_And_ParseCaptureAssert(t *testing.T) {
 	if err := ValidateAssertExpr("invalid"); err == nil {
 		t.Error("expected invalid assert target to fail")
 	}
+
+	for _, u := range []string{"https://api.example.com", "localhost:20128/v1/chat", "127.0.0.1:8080/health"} {
+		if !IsLikelyURLTarget(u) {
+			t.Errorf("expected IsLikelyURLTarget(%q) = true", u)
+		}
+	}
+	for _, nonURL := range []string{"auth/login", "collection", "--diag", ""} {
+		if IsLikelyURLTarget(nonURL) {
+			t.Errorf("expected IsLikelyURLTarget(%q) = false", nonURL)
+		}
+	}
 }

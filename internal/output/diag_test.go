@@ -50,6 +50,16 @@ func TestUsageExtractor_OpenAIAnthropicAndCustom(t *testing.T) {
 	if _, err := NewUsageExtractor("unknown_preset"); err == nil {
 		t.Error("expected unknown preset to return error")
 	}
+
+	// Non-streaming responses must not label total HTTP latency as decode tok/s
+	nonStreamResp := &client.Response{
+		StatusCode: 200,
+		Duration:   1500 * time.Millisecond,
+	}
+	nonStreamStats := ant.Finalize(nonStreamResp)
+	if nonStreamStats == nil || nonStreamStats.TokensPerSec != 0 {
+		t.Errorf("expected TokensPerSec=0 on non-streamed HTTP response, got %+v", nonStreamStats)
+	}
 }
 
 func TestDisplayDiagnosticsReport_And_StreamAssertions(t *testing.T) {
@@ -133,5 +143,27 @@ func TestDisplayDiagnosticsReport_And_StreamAssertions(t *testing.T) {
 	DisplayDiagnosticsReport(&errBuf, &config.Config{URL: "https://api.example.com/v1/chat"}, errResp, nil, nil, styles.New())
 	if !strings.Contains(errBuf.String(), "model_terms_required") {
 		t.Errorf("expected error body summary in --diag 4xx output:\n%s", errBuf.String())
+	}
+
+	hintResp := &client.Response{
+		StatusCode: 200,
+		Status:     "200 OK",
+		Duration:   120 * time.Millisecond,
+		TTFB:       50 * time.Millisecond,
+		TTFE:       60 * time.Millisecond,
+		HasTTFE:    true,
+		Streamed:   true,
+		StreamMode: client.StreamModeSSE,
+		EventCount: 5,
+		StreamDiag: &client.StreamDiagnostics{
+			TokenEvents:  0,
+			AltDeltaHint: ".choices[0].delta.reasoning",
+			Termination:  "[DONE]",
+		},
+	}
+	var hintBuf bytes.Buffer
+	DisplayDiagnosticsReport(&hintBuf, &config.Config{URL: "https://api.example.com/v1/chat", Extract: ".choices[0].delta.content", Diag: true}, hintResp, nil, nil, styles.New())
+	if !strings.Contains(hintBuf.String(), ".choices[0].delta.reasoning") {
+		t.Errorf("expected sibling field hint in --diag output:\n%s", hintBuf.String())
 	}
 }

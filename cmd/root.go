@@ -152,8 +152,8 @@ func Execute(args []string) {
 		return
 	}
 
-	// Support positional URL directly: httli https://api.example.com -v
-	if strings.HasPrefix(arg, "http://") || strings.HasPrefix(arg, "https://") {
+	// Support positional URL directly: httli https://api.example.com -v or httli localhost:20128/v1/chat
+	if config.IsLikelyURLTarget(arg) {
 		RequestSendCmd.Run(args)
 		return
 	}

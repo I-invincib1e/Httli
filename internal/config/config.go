@@ -673,9 +673,9 @@ func isHeaderToken(s string) bool {
 	return true
 }
 
-// PrintRequestFlags writes a concise grouped reference of request and output flags.
+// PrintRequestFlags writes a concise grouped reference of request, streaming, and output flags.
 func PrintRequestFlags(w io.Writer) {
-	fmt.Fprintf(w, "Request & Output Flags:\n")
+	fmt.Fprintf(w, "Request Flags:\n")
 	fmt.Fprintf(w, "  -m, --method <METHOD>     HTTP method (default: GET)\n")
 	fmt.Fprintf(w, "  -u, --url <URL>           URL to request\n")
 	fmt.Fprintf(w, "  -d, --data <BODY>         Request body (string, @file, or @- for stdin)\n")
@@ -686,14 +686,15 @@ func PrintRequestFlags(w io.Writer) {
 	fmt.Fprintf(w, "  -e, --env <NAME>          Environment name (loads .env.<name>)\n")
 	fmt.Fprintf(w, "  -t, --timeout <DUR>       Request / response-header timeout (default: 30s)\n")
 	fmt.Fprintf(w, "  -L, --follow              Follow HTTP redirects\n")
-	fmt.Fprintf(w, "  -r, --retry <N>           Retries on network error or 5xx\n")
-	fmt.Fprintf(w, "      --retry-delay <S>     Seconds between retries (default: 2)\n")
-	fmt.Fprintf(w, "      --retry-backoff       Exponential backoff for retries\n")
-	fmt.Fprintf(w, "      --stream              Stream SSE, NDJSON, or raw responses with TTFB/TTFE/TTFT\n")
+
+	fmt.Fprintf(w, "\nStreaming & Diagnostics Flags:\n")
+	fmt.Fprintf(w, "      --stream              Stream SSE, NDJSON, or raw responses (TTFB/TTFE/TTFT)\n")
 	fmt.Fprintf(w, "      --idle-timeout <DUR>  Abort stalled streams after inactivity (e.g. 5s)\n")
 	fmt.Fprintf(w, "      --diag                Print stream & connection diagnostics card\n")
 	fmt.Fprintf(w, "      --usage <SPEC>        Extract token usage (openai|anthropic|ollama|gemini|.in,.out)\n")
-	fmt.Fprintf(w, "  -x, --extract <PATH>      Extract JSON path (.choices[0].delta.content; live when streaming)\n")
+
+	fmt.Fprintf(w, "\nOutput & Agent Flags:\n")
+	fmt.Fprintf(w, "  -x, --extract <PATH>      Extract JSON path (.choices[0].delta.content; live on streams)\n")
 	fmt.Fprintf(w, "      --shape               Summarize JSON response structure instead of full payload\n")
 	fmt.Fprintf(w, "      --max-bytes <N>       Cap stdout response preview size in bytes\n")
 	fmt.Fprintf(w, "      --format json         Structured JSON output (or NDJSON when streaming)\n")
@@ -703,9 +704,14 @@ func PrintRequestFlags(w io.Writer) {
 	fmt.Fprintf(w, "  -q, --quiet               Print response body only\n")
 	fmt.Fprintf(w, "  -S, --silent              Suppress all output\n")
 	fmt.Fprintf(w, "  -v, --verbose             Show headers, request body, and TTFB\n")
+
+	fmt.Fprintf(w, "\nSafety, Control & Assertions:\n")
+	fmt.Fprintf(w, "  -r, --retry <N>           Retries on network error, 429 Retry-After, or 5xx\n")
+	fmt.Fprintf(w, "      --retry-delay <S>     Seconds between retries (default: 2)\n")
+	fmt.Fprintf(w, "      --retry-backoff       Exponential backoff for retries\n")
 	fmt.Fprintf(w, "  -F, --fail                Exit 22 on HTTP 4xx/5xx\n")
 	fmt.Fprintf(w, "      --fail-fast           Stop batch run-all on first failure and exit nonzero\n")
-	fmt.Fprintf(w, "      --assert <EXPR>       Assert status, timing, or JSON path (repeatable: status=200)\n")
+	fmt.Fprintf(w, "      --assert <EXPR>       Assert status, timing, stream, or JSON path (repeatable)\n")
 	fmt.Fprintf(w, "      --capture <VAR=.PATH> Capture JSON path into memory for run-all (repeatable)\n")
 	fmt.Fprintf(w, "      --read-only           Restrict execution to GET, HEAD, and OPTIONS\n")
 	fmt.Fprintf(w, "      --allow-hosts <LIST>  Allowed hosts (comma-separated, overrides HTTLI_ALLOWED_HOSTS)\n")

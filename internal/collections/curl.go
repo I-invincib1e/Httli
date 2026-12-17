@@ -37,6 +37,7 @@ func ImportCurlCommand(rawName, rawCmd string) ([]string, error) {
 
 	var bodyParts []string
 	var urlArg string
+	useGet := false
 
 	takeNext := func(i *int, inline string) (string, error) {
 		if inline != "" {
@@ -132,6 +133,9 @@ func ImportCurlCommand(rawName, rawCmd string) ([]string, error) {
 		case tok == "-L" || tok == "--location":
 			cfg.FollowRedirects = true
 
+		case tok == "-G" || tok == "--get":
+			useGet = true
+
 		case tok == "-N" || tok == "--no-buffer":
 			cfg.Stream = true
 
@@ -156,9 +160,21 @@ func ImportCurlCommand(rawName, rawCmd string) ([]string, error) {
 	cfg.URL = urlArg
 
 	if len(bodyParts) > 0 {
-		cfg.Body = strings.Join(bodyParts, "&")
-		if cfg.Method == "" {
-			cfg.Method = "POST"
+		joined := strings.Join(bodyParts, "&")
+		if useGet {
+			sep := "?"
+			if strings.Contains(cfg.URL, "?") {
+				sep = "&"
+			}
+			cfg.URL = cfg.URL + sep + joined
+			if cfg.Method == "" {
+				cfg.Method = "GET"
+			}
+		} else {
+			cfg.Body = joined
+			if cfg.Method == "" {
+				cfg.Method = "POST"
+			}
 		}
 	}
 	if cfg.Method == "" {

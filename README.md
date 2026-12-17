@@ -18,6 +18,8 @@
 [Collections](#-collections) •
 [Environments](#-environments) •
 [History](#-history) •
+[Streaming & Diagnostics](#-streaming--ai-telemetry) •
+[Agent Workflows & Diff](#-agent-ergonomics-chaining--diffing) •
 [Scripting & CI](#-scripting--ci) •
 [How It Works](#-how-it-works)
 
@@ -45,6 +47,14 @@ httli collection run auth/login --env prod
 # Run a whole test suite in CI (exits nonzero on failure)
 httli collection run-all auth/ --fail-fast --timeout 10s --format json
 ```
+
+### Live Terminal Recording
+
+![Httli Real Terminal Recording](assets/demo.gif)
+
+*[Download full MP4 screen recording](assets/demo.mp4)*
+
+### Stream Diagnostics Screenshot
 
 ![Httli Demo](screenshot.png)
 
@@ -94,6 +104,7 @@ Move-Item httli.exe C:\Windows\System32\
 ```bash
 source <(httli completion bash)        # Bash
 source <(httli completion zsh)         # Zsh
+httli completion fish | source         # Fish
 httli completion powershell | Invoke-Expression  # PowerShell
 ```
 
@@ -266,7 +277,9 @@ Every field is persisted — nothing is silently dropped:
 | Basic auth | ✅ (placeholder only, e.g. `{{API_USER}}:{{API_PASS}}`) |
 | Timeout | ✅ (stored as `"15s"`) |
 | Follow redirects | ✅ |
-| Retry count & delay | ✅ |
+| Retry count, delay & backoff | ✅ (`retry`, `retry_delay`, `retry_backoff`) |
+| Streaming & diagnostics | ✅ (`stream`, `extract`, `idle_timeout`, `usage`) |
+| Assertions & captures | ✅ (`assert`, `capture`) |
 | Description | ✅ |
 | Created / Updated timestamps | ✅ |
 
@@ -361,7 +374,7 @@ httli collection run auth/login --env staging
 ### View loaded variables
 
 ```bash
-httli env list
+httli env list           # Shows .env* variables cleanly (pass --all for process shell vars)
 ```
 
 ```
@@ -371,14 +384,10 @@ Loaded files (in order):
   ✓ .env
   ✓ .env.local
   ✓ .env.prod
-  ✗ (no other files)
 
-Chaining Variables:
-  HTTLI_LAST_STATUS = 200
-
-All Environment Variables:
-  API_TOKEN = ***
-  BASE_URL = https://api.example.com
+Project Variables (from .env* files):
+  API_TOKEN = ***  (.env.prod)
+  BASE_URL = https://api.example.com  (.env.prod)
 ```
 
 ### Missing variable behavior

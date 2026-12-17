@@ -17,9 +17,20 @@ var EnvCmd = &Command{
 var EnvListCmd = &Command{
 	Use:   "list",
 	Short: "List loaded variables (from .env, .env.local, etc.)",
+	Long:  "List variables defined in .env, .env.local, and .env.<env> (with secrets masked).\nPass --all to also display uppercase process/shell environment variables.",
 	Run: func(args []string) {
+		showAll := false
+		filtered := make([]string, 0, len(args))
+		for _, a := range args {
+			if a == "--all" {
+				showAll = true
+				continue
+			}
+			filtered = append(filtered, a)
+		}
+
 		// Parse to get the env name flag and trigger LoadEnv
-		cfg, err := config.ParseFlags(args)
+		cfg, err := config.ParseFlags(filtered)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 			os.Exit(1)
@@ -32,10 +43,6 @@ var EnvListCmd = &Command{
 			fmt.Printf("Active Environment: (default)\n\n")
 		}
 
-		// Collect env vars that httli is likely responsible for (from .env files)
-		// We show all HTTLI_* vars plus any that were set by LoadEnv
-		// Since Go doesn't track which vars came from files, we display the known
-		// HTTLI chain variables and any user-defined ones from the env files
 		fmt.Println("Loaded files (in order):")
 		printIfExists(".env")
 		printIfExists(".env.local")
@@ -60,36 +67,60 @@ var EnvListCmd = &Command{
 			}
 		}
 
-		// Show all env vars that look like they could be from a .env file
-		// (all-caps with underscores, not system vars)
-		fmt.Println("\nAll Environment Variables:")
-		var keys []string
-		for _, pair := range os.Environ() {
-			parts := strings.SplitN(pair, "=", 2)
-			if len(parts) == 2 {
-				k := parts[0]
-				// Only show ALL_CAPS_WITH_UNDERSCORES style vars (typical .env pattern)
-				if isEnvFileStyle(k) && !strings.HasPrefix(k, "HTTLI_") {
-					keys = append(keys, k)
+		fileVars, sources := config.MergedEnvFromFiles(envName)
+		fmt.Println("\nProject Variables (from .env* files):")
+		if len(fileVars) == 0 {
+			fmt.Println("  (none defined in .env* files; pass --all to inspect shell variables)")
+		} else {
+			fKeys := make([]string, 0, len(fileVars))
+			for k := range fileVars {
+				fKeys = append(fKeys, k)
+			}
+			sort.Strings(fKeys)
+			for _, k := range fKeys {
+				effective := os.Getenv(k)
+				note := sources[k]
+				if effective != fileVars[k] {
+					note = "overridden by shell env"
+				}
+				display := formatEnvValueForList(k, effective)
+				fmt.Printf("  %s = %s  (%s)\n", k, display, note)
+			}
+		}
+
+		if showAll {
+			fmt.Println("\nAll Process Environment Variables:")
+			var keys []string
+			for _, pair := range os.Environ() {
+				parts := strings.SplitN(pair, "=", 2)
+				if len(parts) == 2 {
+					k := parts[0]
+					if isEnvFileStyle(k) && !strings.HasPrefix(k, "HTTLI_") {
+						keys = append(keys, k)
+					}
 				}
 			}
-		}
-		sort.Strings(keys)
-		if len(keys) == 0 {
-			fmt.Println("  (none found matching .env file patterns)")
-		}
-		for _, k := range keys {
-			v := os.Getenv(k)
-			if config.IsSensitiveEnvKey(k) && v != "" {
-				v = "***"
-			} else if len(v) > 60 {
-				v = v[:57] + "..."
+			sort.Strings(keys)
+			if len(keys) == 0 {
+				fmt.Println("  (none found)")
 			}
-			fmt.Printf("  %s = %s\n", k, v)
+			for _, k := range keys {
+				fmt.Printf("  %s = %s\n", k, formatEnvValueForList(k, os.Getenv(k)))
+			}
 		}
 
 		os.Exit(0)
 	},
+}
+
+func formatEnvValueForList(key, val string) string {
+	if config.IsSensitiveEnvKey(key) && val != "" {
+		return "***"
+	}
+	if len(val) > 60 {
+		return val[:57] + "..."
+	}
+	return val
 }
 
 func printIfExists(filename string) {

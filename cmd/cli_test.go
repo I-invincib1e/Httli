@@ -781,6 +781,11 @@ func TestCLI_StreamDiagnostics_RouterFailureModes(t *testing.T) {
 			time.Sleep(30 * time.Millisecond)
 			_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}\n\n"))
 			_, _ = w.Write([]byte("data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":20}}\n\ndata: [DONE]\n\n"))
+		case "/ok-b":
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(200)
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"World\"}}]}\n\n"))
+			_, _ = w.Write([]byte("data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":25}}\n\ndata: [DONE]\n\n"))
 		case "/empty-completion":
 			w.Header().Set("Content-Type", "text/event-stream")
 			w.WriteHeader(200)
@@ -837,5 +842,35 @@ func TestCLI_StreamDiagnostics_RouterFailureModes(t *testing.T) {
 	stallRes := runCLI(t, workDir, tmpRoot, nil, "-u", srv.URL+"/stall", "--stream", "--diag", "--idle-timeout", "100ms", "--no-history")
 	if stallRes.ExitCode == 0 || !strings.Contains(stallRes.Stdout, "idle stall timeout") {
 		t.Fatalf("expected idle stall timeout diagnostic, got exit=%d stdout=%q stderr=%q", stallRes.ExitCode, stallRes.Stdout, stallRes.Stderr)
+	}
+
+	// 5. Positional localhost:<port>/path routes as request target without -u or http://
+	localTarget := strings.Replace(strings.TrimPrefix(srv.URL, "http://"), "127.0.0.1:", "localhost:", 1) + "/ok"
+	posRes := runCLI(t, workDir, tmpRoot, nil, localTarget, "--status-only", "--no-history")
+	if posRes.ExitCode != 0 || strings.TrimSpace(posRes.Stdout) != "200" {
+		t.Fatalf("expected positional localhost URL to succeed, got exit=%d stdout=%q stderr=%q", posRes.ExitCode, posRes.Stdout, posRes.Stderr)
+	}
+
+	// 6. collection run-all honors --stream, --usage, and stream assertions
+	if r := runCLI(t, workDir, tmpRoot, nil,
+		"collection", "save", "stream-suite/01-ok",
+		"-u", srv.URL+"/ok",
+		"--stream", "--usage", "openai", "-x", ".choices[0].delta.content",
+		"--assert", "status=200", "--assert", "tokens>0", "--assert", "output_tokens==20", "--assert", "termination==[DONE]",
+	); r.ExitCode != 0 {
+		t.Fatalf("save stream-suite/01-ok failed: %s", r.Stderr)
+	}
+	runAllStream := runCLI(t, workDir, tmpRoot, nil, "collection", "run-all", "stream-suite/", "--fail-fast", "--format", "json")
+	if runAllStream.ExitCode != 0 || !strings.Contains(runAllStream.Stdout, `"stream_mode": "sse"`) || !strings.Contains(runAllStream.Stdout, `"output_tokens": 20`) {
+		t.Fatalf("expected run-all stream JSON telemetry, got exit=%d stdout=%q stderr=%q", runAllStream.ExitCode, runAllStream.Stdout, runAllStream.Stderr)
+	}
+
+	// 7. httli diff compares two SSE streams cleanly (usage, timing, extracted tokens)
+	diffStream := runCLI(t, workDir, tmpRoot, nil,
+		"diff", srv.URL+"/ok", srv.URL+"/ok-b",
+		"--stream", "--usage", "openai", "--format", "json", "--fail-on-diff", "--no-history",
+	)
+	if diffStream.ExitCode != 1 || !strings.Contains(diffStream.Stdout, `"stream_mode": "sse"`) || !strings.Contains(diffStream.Stdout, `"output_tokens": 25`) {
+		t.Fatalf("expected streaming diff exit 1 with SSE telemetry, got exit=%d stdout=%q stderr=%q", diffStream.ExitCode, diffStream.Stdout, diffStream.Stderr)
 	}
 }

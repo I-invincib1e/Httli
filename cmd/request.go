@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
-	"strings"
 
 	"github.com/I-invincib1e/httli/internal/client"
 	"github.com/I-invincib1e/httli/internal/config"
@@ -28,8 +27,7 @@ var RequestSendCmd = &Command{
 	ShowRequestFlags: true,
 	Run: func(args []string) {
 		parseArgs := args
-		if pos, flagArgs := config.SplitPositionalAndFlags(args); pos != "" &&
-			(strings.Contains(pos, "://") || strings.HasPrefix(pos, "localhost")) {
+		if pos, flagArgs := config.SplitPositionalAndFlags(args); config.IsLikelyURLTarget(pos) {
 			parseArgs = append([]string{"-u", pos}, flagArgs...)
 		}
 

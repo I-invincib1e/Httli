@@ -92,11 +92,34 @@ Now use variables in your requests:
 ./httli -u https://api.example.com/data --format json | jq '.ok'
 ```
 
+## Streaming & Diagnostics
+
+```bash
+# Stream an SSE endpoint, extract tokens, and verify router health
+./httli -m POST -u http://localhost:20128/v1/chat/completions \
+  -b '{{API_KEY}}' \
+  -d '{"model":"gpt-4o","stream":true,"messages":[{"role":"user","content":"Hello"}]}' \
+  --stream --diag --usage openai -x .choices[0].delta.content --idle-timeout 10s
+```
+
+## Comparing Endpoints & Environments
+
+```bash
+# Compare the same collection across .env.staging and .env.prod
+./httli diff api/health --envs staging,prod
+```
+
 ## Enable Shell Autocomplete
 
 ```bash
 # Bash
 source <(./httli completion bash)
+
+# Zsh
+source <(./httli completion zsh)
+
+# Fish
+./httli completion fish | source
 
 # PowerShell
 ./httli completion powershell | Out-String | Invoke-Expression

@@ -1,13 +1,13 @@
 package cmd
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 
-	"github.com/I-invincib1e/httli/internal/client"
 	"github.com/I-invincib1e/httli/internal/collections"
 	"github.com/I-invincib1e/httli/internal/config"
 	"github.com/I-invincib1e/httli/internal/history"
@@ -69,12 +69,18 @@ func runCollectionAll(args []string) int {
 	}
 
 	type runResult struct {
-		Name       string `json:"name"`
-		Method     string `json:"method"`
-		URL        string `json:"url"`
-		StatusCode int    `json:"status_code"`
-		DurationMs int64  `json:"duration_ms"`
-		Error      string `json:"error,omitempty"`
+		Name        string             `json:"name"`
+		Method      string             `json:"method"`
+		URL         string             `json:"url"`
+		StatusCode  int                `json:"status_code"`
+		DurationMs  int64              `json:"duration_ms"`
+		StreamMode  string             `json:"stream_mode,omitempty"`
+		TTFEMs      *int64             `json:"ttfe_ms,omitempty"`
+		TTFTMs      *int64             `json:"ttft_ms,omitempty"`
+		Events      int                `json:"events,omitempty"`
+		Termination string             `json:"termination,omitempty"`
+		Usage       *output.UsageStats `json:"usage,omitempty"`
+		Error       string             `json:"error,omitempty"`
 	}
 	var results []runResult
 
@@ -137,9 +143,22 @@ func runCollectionAll(args []string) int {
 		// Remove previous step's temp body only after the next step has interpolated
 		os.Remove(tmpBodyPath)
 
-		resp, err := client.ExecuteRequest(cfg)
+		resp, _, usageStats, err := output.ExecuteRequestCollected(context.Background(), cfg)
 		if err != nil {
 			res := runResult{Name: name, Method: cfg.Method, URL: cfg.URL, Error: err.Error()}
+			if resp != nil {
+				res.StatusCode = resp.StatusCode
+				res.DurationMs = resp.Duration.Milliseconds()
+				if resp.Streamed {
+					res.StreamMode = string(resp.StreamMode)
+					res.Events = resp.EventCount
+					if resp.StreamDiag != nil {
+						res.Termination = resp.StreamDiag.Termination
+					}
+					res.Usage = usageStats
+				}
+				history.Record(cfg, resp.StatusCode, res.DurationMs)
+			}
 			results = append(results, res)
 			if runCfg.FailFast {
 				stoppedOnFailure = true
@@ -158,9 +177,25 @@ func runCollectionAll(args []string) int {
 			StatusCode: resp.StatusCode,
 			DurationMs: duration,
 		}
+		if resp.Streamed {
+			res.StreamMode = string(resp.StreamMode)
+			res.Events = resp.EventCount
+			res.Usage = usageStats
+			if resp.HasTTFE {
+				v := resp.TTFE.Milliseconds()
+				res.TTFEMs = &v
+			}
+			if resp.HasTTFT {
+				v := resp.TTFT.Milliseconds()
+				res.TTFTMs = &v
+			}
+			if resp.StreamDiag != nil {
+				res.Termination = resp.StreamDiag.Termination
+			}
+		}
 
 		if len(cfg.Assert) > 0 {
-			if aErr := output.EvaluateAssertions(resp, cfg.Assert); aErr != nil {
+			if aErr := output.EvaluateAssertionsWithUsage(resp, usageStats, cfg.Assert); aErr != nil {
 				hasAssertionFailure = true
 				res.Error = "assertion failed: " + aErr.Error()
 				results = append(results, res)

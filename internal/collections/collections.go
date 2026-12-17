@@ -32,6 +32,7 @@ type RequestData struct {
 	RetryDelay      int               `json:"retry_delay,omitempty"`
 	RetryBackoff    bool              `json:"retry_backoff,omitempty"`
 	Stream          bool              `json:"stream,omitempty"`
+	Extract         string            `json:"extract,omitempty"`
 	IdleTimeoutStr  string            `json:"idle_timeout,omitempty"`
 	Usage           string            `json:"usage,omitempty"`
 	Assert          []string          `json:"assert,omitempty"`
@@ -109,6 +110,7 @@ func configToRequestData(cfg *config.Config) RequestData {
 		RetryDelay:      cfg.RetryDelay,
 		RetryBackoff:    cfg.RetryBackoff,
 		Stream:          cfg.Stream,
+		Extract:         cfg.Extract,
 		Usage:           cfg.Usage,
 		Assert:          append([]string(nil), cfg.Assert...),
 		Capture:         append([]string(nil), cfg.Capture...),
@@ -136,6 +138,7 @@ func requestDataToConfig(req RequestData) *config.Config {
 		RetryDelay:      req.RetryDelay,
 		RetryBackoff:    req.RetryBackoff,
 		Stream:          req.Stream,
+		Extract:         req.Extract,
 		Usage:           req.Usage,
 		Assert:          append([]string(nil), req.Assert...),
 		Capture:         append([]string(nil), req.Capture...),

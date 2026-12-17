@@ -10,16 +10,47 @@ import (
 // interpolateRe is compiled once at package level (not per-call)
 var interpolateRe = regexp.MustCompile(`\{\{\s*([A-Za-z0-9_]+)\s*\}\}`)
 
-// LoadEnv reads .env, .env.local, and .env.<envName> in order.
-// Existing environment variables are NOT overwritten (safe for CI/CD).
-func LoadEnv(envName string) {
-	// Base
-	loadFile(".env")
-	// Local override
-	loadFile(".env.local")
-	// Specific environment override
+// loadedEnvKeys records keys set into process env by LoadEnv (key -> source file)
+// so later .env layers can override earlier ones while genuine shell/CI vars stay untouched.
+var loadedEnvKeys = make(map[string]string)
+
+// MergedEnvFromFiles reads .env, .env.local, and .env.<envName> in order, returning merged
+// values alongside each key's winning source filename.
+func MergedEnvFromFiles(envName string) (map[string]string, map[string]string) {
+	merged := make(map[string]string)
+	sources := make(map[string]string)
+	files := []string{".env", ".env.local"}
 	if envName != "" {
-		loadFile(".env." + envName)
+		files = append(files, ".env."+envName)
+	}
+	for _, f := range files {
+		for k, v := range parseEnvFile(f) {
+			merged[k] = v
+			sources[k] = f
+		}
+	}
+	return merged, sources
+}
+
+// LoadEnv reads .env, .env.local, and .env.<envName> in order so later files override
+// earlier files, while pre-existing shell/CI environment variables are never overwritten.
+func LoadEnv(envName string) {
+	external := make(map[string]bool)
+	for _, pair := range os.Environ() {
+		if k, _, ok := strings.Cut(pair, "="); ok {
+			if _, fromHttli := loadedEnvKeys[k]; !fromHttli {
+				external[k] = true
+			}
+		}
+	}
+
+	merged, sources := MergedEnvFromFiles(envName)
+	for key, val := range merged {
+		if external[key] {
+			continue
+		}
+		_ = os.Setenv(key, val)
+		loadedEnvKeys[key] = sources[key]
 	}
 }
 
@@ -61,21 +92,14 @@ func loadFile(filename string) {
 
 // BuildEnvMap builds an isolated environment map for envName by layering
 // .env -> .env.local -> .env.<envName> without mutating process env vars.
-// Process env vars already present take precedence over file values.
+// Genuine external process env vars take precedence over file values.
 func BuildEnvMap(envName string) map[string]string {
-	merged := make(map[string]string)
-	files := []string{".env", ".env.local"}
-	if envName != "" {
-		files = append(files, ".env."+envName)
-	}
-	for _, f := range files {
-		for k, v := range parseEnvFile(f) {
-			merged[k] = v
-		}
-	}
+	merged, _ := MergedEnvFromFiles(envName)
 	for _, pair := range os.Environ() {
 		if k, v, ok := strings.Cut(pair, "="); ok {
-			merged[k] = v
+			if _, fromHttli := loadedEnvKeys[k]; !fromHttli {
+				merged[k] = v
+			}
 		}
 	}
 	return merged

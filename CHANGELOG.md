@@ -4,6 +4,37 @@ All notable changes to Httli are documented here.
 
 ---
 
+## [v1.3.0] — 2026-12-17
+
+Protocol-honest streaming, router & LLM diagnostics, AI-agent workflow primitives, and real-world live verification fixes.
+
+### ⚡ Streaming & Protocol-Honest Telemetry
+
+- **Incremental streaming (`--stream`)** — Supports Server-Sent Events (SSE), NDJSON/JSONL, and raw chunked transfers, with automatic SSE streaming when `Content-Type: text/event-stream` is returned (`HTTP >= 400` falls back to buffered error rendering).
+- **Separate timing metrics** — Reports `TTFB` (response headers), `TTFE` (first framed event, ignoring SSE `:keep-alive` comments), and `TTFT` (first non-empty extracted token via `-x`) distinctly.
+- **Streamed field extraction & NDJSON output** — `-x`/`--extract` streams tokens to stdout while telemetry renders to stderr; `--format json` emits per-event records followed by a final summary record.
+
+### 🩺 Router & Stream Diagnostics
+
+- **Diagnostics card (`--diag`)** — Reports `Connection` timing (or `reused`), `First byte`, `First event`, `First token`, `Total`, `Events`, `Empty events`, `Invalid events`, `Extracted tokens`, `Longest stall`, explicit `Termination` (`[DONE]`, `EOF`, `idle stall timeout`, `HTML response (not SSE)`), and condensed `Response` body previews on buffered `4xx`/`5xx` errors.
+- **Stall & HTML-in-SSE detection (`--idle-timeout`)** — Aborts mid-stream stalls on inactivity and flags HTML error walls returned with HTTP `200 text/event-stream`.
+- **Explicit token usage & reasoning hints (`--usage`)** — Extracts input/output token counts via `openai`, `anthropic`, `ollama`, `gemini`, or `.in,.out` paths, computes decode rate strictly on streamed responses, and surfaces alternate sibling paths (such as `.choices[0].delta.reasoning` or `.choices[0].delta.tool_calls`) when `0` tokens match `-x`.
+
+### 🎯 Agent Ergonomics, Chaining & Diffing
+
+- **Token-efficient inspection** — Added `--shape` JSON schema summarization, `--max-bytes` preview capping (preserving valid JSON via `_truncated`), and automatic HTML error digests.
+- **Safety & rate-limit resilience** — Added `--read-only`, `HTTLI_ALLOWED_HOSTS` / `--allow-hosts` (validated across redirects), and automatic `HTTP 429 Retry-After` support.
+- **Assertions, capture, diff & curl import** — Added repeatable `--assert` (status, timing, JSON path, and stream health/token targets), in-memory `--capture VAR=.path` for `collection run-all`, `httli diff` (including `--envs` and streaming SSE comparison), auto-sanitizing `httli import-curl` (including `-G`/`--get`), and `httli collection skill`.
+
+### 🛠 Consistency & Layering Fixes
+
+- Fixed `.env` -> `.env.local` -> `.env.<env>` override precedence in `LoadEnv` while preserving external process env vars.
+- Routed positional `localhost:...` and `127.0.0.1:...` URLs consistently without requiring `-u`.
+- Propagated streaming execution, `--usage`, `--extract` persistence, and stream assertions cleanly into `collection run-all` and `httli diff`.
+- Masked `Set-Cookie` and sensitive response headers in `--format json` output; scoped `httli env list` to `.env*` variables by default (`--all` shows shell env vars); added `fish` shell completion.
+
+---
+
 ## [v1.2.0] — 2026-12-16
 
 Security hardening, CI exit-code fixes, release automation, and launch polish.

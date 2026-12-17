@@ -2,6 +2,7 @@ package output
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -41,11 +42,228 @@ type StreamJSONSummary struct {
 	EmptyEvents    int         `json:"empty_events,omitempty"`
 	InvalidEvents  int         `json:"invalid_events,omitempty"`
 	TokenEvents    int         `json:"token_events,omitempty"`
+	AltDeltaHint   string      `json:"alt_delta_hint,omitempty"`
 	LongestStallMs int64       `json:"longest_stall_ms,omitempty"`
 	Termination    string      `json:"termination,omitempty"`
 	Usage          *UsageStats `json:"usage,omitempty"`
 	Bytes          int64       `json:"bytes"`
 	Interrupted    bool        `json:"interrupted,omitempty"`
+}
+
+var altDeltaPaths = []string{
+	".choices[0].delta.reasoning",
+	".choices[0].delta.reasoning_content",
+	".choices[0].delta.tool_calls",
+	".delta.thinking",
+	".delta.text",
+	".message.content",
+}
+
+type streamTracker struct {
+	extractPath    string
+	usage          *UsageExtractor
+	mode           client.StreamMode
+	emptyExtracted int
+	altDeltaHint   string
+}
+
+func newStreamTracker(cfg *config.Config) *streamTracker {
+	var ue *UsageExtractor
+	var extractPath string
+	if cfg != nil {
+		ue, _ = NewUsageExtractor(cfg.Usage)
+		extractPath = cfg.Extract
+	}
+	return &streamTracker{
+		extractPath: extractPath,
+		usage:       ue,
+	}
+}
+
+func (st *streamTracker) observeEvent(ev client.StreamEvent) (extracted string, isInline bool, hasValue bool, err error) {
+	trimmed := bytes.TrimSpace(ev.Data)
+	isDataJSON := len(trimmed) > 0 && string(trimmed) != "[DONE]"
+	if st.usage != nil && isDataJSON && (st.mode == client.StreamModeSSE || st.mode == client.StreamModeNDJSON) {
+		st.usage.ObserveJSON(trimmed)
+	}
+	if st.extractPath == "" || st.mode == client.StreamModeRaw || !isDataJSON {
+		return "", false, false, nil
+	}
+	val, eErr := ExtractValue(trimmed, st.extractPath)
+	if eErr != nil || val == nil {
+		st.recordAltHint(trimmed)
+		return "", false, false, nil
+	}
+	if s, ok := val.(string); ok {
+		if s == "" {
+			st.emptyExtracted++
+			st.recordAltHint(trimmed)
+			return "", false, false, nil
+		}
+		return s, true, true, nil
+	}
+	formatted, fErr := FormatExtractedValue(val)
+	if fErr != nil {
+		return "", false, false, fErr
+	}
+	return formatted, false, true, nil
+}
+
+func (st *streamTracker) recordAltHint(raw []byte) {
+	if st.altDeltaHint != "" {
+		return
+	}
+	for _, cand := range altDeltaPaths {
+		if cand == st.extractPath {
+			continue
+		}
+		val, err := ExtractValue(raw, cand)
+		if err != nil || val == nil {
+			continue
+		}
+		if s, ok := val.(string); ok && s == "" {
+			continue
+		}
+		if arr, ok := val.([]interface{}); ok && len(arr) == 0 {
+			continue
+		}
+		st.altDeltaHint = cand
+		return
+	}
+}
+
+func (st *streamTracker) finalize(resp *client.Response) *UsageStats {
+	if st == nil || resp == nil {
+		return nil
+	}
+	if resp.StreamDiag != nil {
+		if st.emptyExtracted > 0 {
+			resp.StreamDiag.EmptyEvents += st.emptyExtracted
+		}
+		if st.altDeltaHint != "" && resp.StreamDiag.AltDeltaHint == "" {
+			resp.StreamDiag.AltDeltaHint = st.altDeltaHint
+		}
+	}
+	if !resp.Streamed && st.usage != nil {
+		st.usage.ObserveJSON(resp.Body)
+	}
+	if st.usage == nil {
+		return nil
+	}
+	return st.usage.Finalize(resp)
+}
+
+// StreamCollector captures streamed events, extracted tokens, usage, and bounded wire bytes
+// headlessly for batch runners (run-all) and response diffing (diff).
+type StreamCollector struct {
+	tracker       *streamTracker
+	rawBuf        cappedBuffer
+	extractedText strings.Builder
+	events        []interface{}
+}
+
+type cappedBuffer struct {
+	buf bytes.Buffer
+	max int
+}
+
+func (c *cappedBuffer) Write(p []byte) (int, error) {
+	remain := c.max - c.buf.Len()
+	if remain > 0 {
+		if len(p) <= remain {
+			_, _ = c.buf.Write(p)
+		} else {
+			_, _ = c.buf.Write(p[:remain])
+		}
+	}
+	return len(p), nil
+}
+
+// NewStreamCollector creates headless stream callbacks and state for batch/diff callers.
+func NewStreamCollector(cfg *config.Config) (*StreamCollector, *client.StreamCallbacks) {
+	sc := &StreamCollector{
+		tracker: newStreamTracker(cfg),
+		rawBuf:  cappedBuffer{max: 4 << 20},
+	}
+	cb := &client.StreamCallbacks{
+		OnHeaders: func(statusCode int, status string, headers http.Header, mode client.StreamMode, ttfb time.Duration) (io.Writer, error) {
+			sc.tracker.mode = mode
+			if sc.tracker.extractPath != "" && mode == client.StreamModeRaw {
+				ct := strings.TrimSpace(headers.Get("Content-Type"))
+				if ct == "" {
+					ct = "unknown"
+				}
+				return nil, fmt.Errorf("--extract requires SSE, NDJSON, or JSON responses (got unframed %s stream)", ct)
+			}
+			return &sc.rawBuf, nil
+		},
+		OnEvent: func(ev client.StreamEvent) (bool, error) {
+			trimmed := bytes.TrimSpace(ev.Data)
+			if len(trimmed) > 0 && string(trimmed) != "[DONE]" && (sc.tracker.mode == client.StreamModeSSE || sc.tracker.mode == client.StreamModeNDJSON) && len(sc.events) < 500 {
+				var parsed interface{}
+				if err := json.Unmarshal(trimmed, &parsed); err == nil {
+					sc.events = append(sc.events, parsed)
+				} else {
+					sc.events = append(sc.events, string(trimmed))
+				}
+			}
+			txt, isInline, hasVal, err := sc.tracker.observeEvent(ev)
+			if err != nil {
+				return false, err
+			}
+			if !hasVal {
+				return false, nil
+			}
+			sc.extractedText.WriteString(txt)
+			if !isInline {
+				sc.extractedText.WriteByte('\n')
+			}
+			return true, nil
+		},
+	}
+	return sc, cb
+}
+
+// ExtractedText returns tokens/values concatenated by --extract during streaming.
+func (sc *StreamCollector) ExtractedText() string {
+	if sc == nil {
+		return ""
+	}
+	return sc.extractedText.String()
+}
+
+// Events returns parsed SSE/NDJSON event payloads collected during streaming.
+func (sc *StreamCollector) Events() []interface{} {
+	if sc == nil {
+		return nil
+	}
+	return sc.events
+}
+
+// Finalize reconciles buffered bytes, diagnostics hints, and token usage onto resp.
+func (sc *StreamCollector) Finalize(resp *client.Response) *UsageStats {
+	if sc == nil || resp == nil {
+		return nil
+	}
+	if resp.Streamed && len(resp.Body) == 0 && sc.rawBuf.buf.Len() > 0 {
+		resp.Body = sc.rawBuf.buf.Bytes()
+	}
+	return sc.tracker.finalize(resp)
+}
+
+// ExecuteRequestCollected runs cfg with streaming support enabled headlessly and returns
+// the response, collected stream metadata, extracted token usage, and any execution error.
+func ExecuteRequestCollected(ctx context.Context, cfg *config.Config) (*client.Response, *StreamCollector, *UsageStats, error) {
+	sc, cb := NewStreamCollector(cfg)
+	resp, err := client.ExecuteRequestWithStream(ctx, cfg, cb)
+	if err != nil {
+		if aborted, ok := err.(*client.StreamAbortedError); ok && aborted.Resp != nil {
+			usage := sc.Finalize(aborted.Resp)
+			return aborted.Resp, sc, usage, err
+		}
+		return nil, sc, nil, err
+	}
+	return resp, sc, sc.Finalize(resp), nil
 }
 
 // StreamRenderer incrementally renders streamed HTTP responses and protocol-specific metrics.
@@ -55,8 +273,7 @@ type StreamRenderer struct {
 	mode                 client.StreamMode
 	respHeaders          http.Header
 	outFile              *os.File
-	usage                *UsageExtractor
-	emptyExtracted       int
+	tracker              *streamTracker
 	printedInline        bool
 	lastEndedWithNewline bool
 	binaryNoticed        bool
@@ -64,8 +281,7 @@ type StreamRenderer struct {
 
 // NewStreamRenderer creates a StreamRenderer for cfg and returns client.StreamCallbacks.
 func NewStreamRenderer(cfg *config.Config, st *styles.Styles) (*StreamRenderer, *client.StreamCallbacks) {
-	ue, _ := NewUsageExtractor(cfg.Usage)
-	sr := &StreamRenderer{cfg: cfg, st: st, usage: ue}
+	sr := &StreamRenderer{cfg: cfg, st: st, tracker: newStreamTracker(cfg)}
 	cb := &client.StreamCallbacks{
 		OnHeaders: sr.onHeaders,
 		OnEvent:   sr.onEvent,
@@ -75,13 +291,14 @@ func NewStreamRenderer(cfg *config.Config, st *styles.Styles) (*StreamRenderer, 
 
 // UsageStats computes final usage totals from observed JSON frames and resp timing.
 func (sr *StreamRenderer) UsageStats(resp *client.Response) *UsageStats {
-	if sr == nil || sr.usage == nil {
+	if sr == nil || sr.tracker == nil {
 		return nil
 	}
-	return sr.usage.Finalize(resp)
+	return sr.tracker.finalize(resp)
 }
 
 func (sr *StreamRenderer) onHeaders(statusCode int, status string, headers http.Header, mode client.StreamMode, ttfb time.Duration) (io.Writer, error) {
+	sr.tracker.mode = mode
 	return sr.handleHeaders(statusCode, status, headers, mode, ttfb.String())
 }
 
@@ -157,47 +374,30 @@ func multiSink(sinks []io.Writer) io.Writer {
 }
 
 func (sr *StreamRenderer) onEvent(ev client.StreamEvent) (bool, error) {
-	if sr.usage != nil && (sr.mode == client.StreamModeSSE || sr.mode == client.StreamModeNDJSON) {
-		trimmed := bytes.TrimSpace(ev.Data)
-		if len(trimmed) > 0 && string(trimmed) != "[DONE]" {
-			sr.usage.ObserveJSON(trimmed)
-		}
-	}
-
 	if sr.cfg.Silent || sr.cfg.StatusOnly || (sr.cfg.Raw && sr.cfg.Extract == "") {
-		return false, nil
+		_, _, hasVal, err := sr.tracker.observeEvent(ev)
+		return hasVal, err
 	}
 
 	if sr.cfg.Extract != "" {
-		if sr.mode == client.StreamModeRaw {
+		txt, isInline, hasVal, err := sr.tracker.observeEvent(ev)
+		if err != nil {
+			return false, err
+		}
+		if !hasVal {
 			return false, nil
 		}
-		trimmed := bytes.TrimSpace(ev.Data)
-		if len(trimmed) == 0 || string(trimmed) == "[DONE]" {
-			return false, nil
-		}
-		val, err := ExtractValue(trimmed, sr.cfg.Extract)
-		if err != nil || val == nil {
-			// Metadata/control frames (e.g. role-only or trailing usage chunks) may omit the extracted path.
-			return false, nil
-		}
-		if s, ok := val.(string); ok {
-			if s == "" {
-				sr.emptyExtracted++
-				return false, nil
-			}
-			_, _ = os.Stdout.WriteString(s)
+		if isInline {
+			_, _ = os.Stdout.WriteString(txt)
 			sr.printedInline = true
-			sr.lastEndedWithNewline = s[len(s)-1] == '\n'
+			sr.lastEndedWithNewline = txt[len(txt)-1] == '\n'
 			return true, nil
 		}
-		formatted, fErr := FormatExtractedValue(val)
-		if fErr != nil {
-			return false, fErr
-		}
-		fmt.Println(formatted)
+		fmt.Println(txt)
 		return true, nil
 	}
+
+	_, _, _, _ = sr.tracker.observeEvent(ev)
 
 	if sr.cfg.Diag && !sr.cfg.Verbose && sr.cfg.Format != "json" {
 		return false, nil
@@ -344,6 +544,7 @@ func (sr *StreamRenderer) buildJSONSummary(resp *client.Response, usageStats *Us
 		summary.EmptyEvents = resp.StreamDiag.EmptyEvents
 		summary.InvalidEvents = resp.StreamDiag.InvalidEvents
 		summary.TokenEvents = resp.StreamDiag.TokenEvents
+		summary.AltDeltaHint = resp.StreamDiag.AltDeltaHint
 		summary.LongestStallMs = resp.StreamDiag.LongestStall.Milliseconds()
 		summary.Termination = resp.StreamDiag.Termination
 	}
@@ -367,15 +568,11 @@ func (sr *StreamRenderer) Finish(resp *client.Response) error {
 		sr.outFile = nil
 	}
 
-	if resp.StreamDiag != nil && sr.emptyExtracted > 0 {
-		resp.StreamDiag.EmptyEvents += sr.emptyExtracted
-	}
+	usageStats := sr.UsageStats(resp)
 
 	if sr.cfg.Silent || sr.cfg.StatusOnly || (sr.cfg.Raw && sr.cfg.Extract == "") {
 		return nil
 	}
-
-	usageStats := sr.UsageStats(resp)
 
 	if sr.cfg.Format == "json" {
 		summary := sr.buildJSONSummary(resp, usageStats)

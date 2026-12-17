@@ -1,11 +1,11 @@
 package cmd
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"strings"
 
-	"github.com/I-invincib1e/httli/internal/client"
 	"github.com/I-invincib1e/httli/internal/collections"
 	"github.com/I-invincib1e/httli/internal/config"
 	"github.com/I-invincib1e/httli/internal/history"
@@ -16,7 +16,7 @@ import (
 var DiffCmd = &Command{
 	Use:   "diff",
 	Short: "Compare two endpoints, collections, or environments",
-	Long: `Compare HTTP status, latency/TTFB deltas, and semantic JSON differences between two requests.
+	Long: `Compare HTTP status, latency/TTFB/TTFT deltas, stream usage, and semantic JSON or SSE differences between two requests.
 
 Usage:
   httli diff <collection> --envs <envA>,<envB> [flags]
@@ -24,7 +24,14 @@ Usage:
 
 Flags:
   --envs <envA,envB>   Compare one target across two .env environments
-  --fail-on-diff       Exit nonzero when status codes or bodies differ`,
+  --fail-on-diff       Exit nonzero when status codes or bodies differ
+  --stream             Stream SSE/NDJSON responses for both targets
+  --usage <SPEC>       Extract token usage (openai|anthropic|ollama|gemini|.in,.out)
+  -x, --extract <PATH> Compare extracted streaming tokens/fields across endpoints
+  --format json        Emit structured JSON diff report
+  -e, --env <NAME>     Environment name when comparing two distinct targets
+  -t, --timeout <DUR>  Request timeout (default: 30s)
+  --read-only          Restrict comparison to GET, HEAD, and OPTIONS`,
 	Run: func(args []string) {
 		os.Exit(runDiffCommand(args))
 	},
@@ -149,7 +156,7 @@ func runDiffCommand(args []string) int {
 }
 
 func loadDiffTarget(target string, runCfg *config.Config) (*config.Config, error) {
-	if isDirectURLTarget(target) {
+	if config.IsLikelyURLTarget(target) {
 		clone := *runCfg
 		clone.URL = target
 		clone.Headers = make(map[string]string, len(runCfg.Headers))
@@ -166,10 +173,6 @@ func loadDiffTarget(target string, runCfg *config.Config) (*config.Config, error
 	return cfg, nil
 }
 
-func isDirectURLTarget(target string) bool {
-	return strings.Contains(target, "://") || strings.HasPrefix(target, "localhost")
-}
-
 func executeDiffSide(label string, cfg *config.Config, envName string) (output.DiffSide, error) {
 	envMap := config.BuildEnvMap(envName)
 	lookup := func(k string) (string, bool) {
@@ -182,22 +185,41 @@ func executeDiffSide(label string, cfg *config.Config, envName string) (output.D
 	if err := config.CheckRequestPolicy(cfg, cfg.URL); err != nil {
 		return output.DiffSide{}, err
 	}
-	resp, err := client.ExecuteRequest(cfg)
+	resp, sc, usageStats, err := output.ExecuteRequestCollected(context.Background(), cfg)
 	if err != nil {
 		return output.DiffSide{}, err
 	}
 	history.Record(cfg, resp.StatusCode, resp.Duration.Milliseconds())
-	return output.DiffSide{
-		Label:      label,
-		Method:     cfg.Method,
-		URL:        cfg.URL,
-		StatusCode: resp.StatusCode,
-		StatusText: resp.Status,
-		DurationMs: resp.Duration.Milliseconds(),
-		TTFBMs:     resp.TTFB.Milliseconds(),
-		Headers:    resp.Headers,
-		Body:       resp.Body,
-	}, nil
+	side := output.DiffSide{
+		Label:         label,
+		Method:        cfg.Method,
+		URL:           cfg.URL,
+		StatusCode:    resp.StatusCode,
+		StatusText:    resp.Status,
+		DurationMs:    resp.Duration.Milliseconds(),
+		TTFBMs:        resp.TTFB.Milliseconds(),
+		Headers:       resp.Headers,
+		Body:          resp.Body,
+		Usage:         usageStats,
+		ExtractedText: sc.ExtractedText(),
+		StreamEvents:  sc.Events(),
+	}
+	if resp.Streamed {
+		side.StreamMode = string(resp.StreamMode)
+		side.Events = resp.EventCount
+		if resp.HasTTFE {
+			v := resp.TTFE.Milliseconds()
+			side.TTFEMs = &v
+		}
+		if resp.HasTTFT {
+			v := resp.TTFT.Milliseconds()
+			side.TTFTMs = &v
+		}
+		if resp.StreamDiag != nil {
+			side.Termination = resp.StreamDiag.Termination
+		}
+	}
+	return side, nil
 }
 
 func init() {

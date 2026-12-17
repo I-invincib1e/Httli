@@ -159,3 +159,42 @@ func TestInterpolate_NoPlaceholders(t *testing.T) {
 		t.Errorf("expected unchanged, got %q", got)
 	}
 }
+
+func TestLoadEnv_LayerOverridesAndPreservesProcessVars(t *testing.T) {
+	tmp := t.TempDir()
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(tmp); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chdir(origWD) }()
+
+	os.Unsetenv("HTTLI_TEST_BASE_URL")
+	os.Unsetenv("HTTLI_TEST_ONLY_ENV")
+	t.Setenv("HTTLI_TEST_CI_SECRET", "from-shell")
+	defer func() {
+		os.Unsetenv("HTTLI_TEST_BASE_URL")
+		os.Unsetenv("HTTLI_TEST_ONLY_ENV")
+		delete(loadedEnvKeys, "HTTLI_TEST_BASE_URL")
+		delete(loadedEnvKeys, "HTTLI_TEST_ONLY_ENV")
+		delete(loadedEnvKeys, "HTTLI_TEST_CI_SECRET")
+	}()
+
+	_ = os.WriteFile(".env", []byte("HTTLI_TEST_BASE_URL=https://dev.example.com\nHTTLI_TEST_ONLY_ENV=base\nHTTLI_TEST_CI_SECRET=from-env\n"), 0600)
+	_ = os.WriteFile(".env.local", []byte("HTTLI_TEST_BASE_URL=https://local.example.com\n"), 0600)
+	_ = os.WriteFile(".env.prod", []byte("HTTLI_TEST_BASE_URL=https://prod.example.com\nHTTLI_TEST_CI_SECRET=from-prod\n"), 0600)
+
+	LoadEnv("prod")
+
+	if got := os.Getenv("HTTLI_TEST_BASE_URL"); got != "https://prod.example.com" {
+		t.Errorf("expected .env.prod override to win over .env and .env.local, got %q", got)
+	}
+	if got := os.Getenv("HTTLI_TEST_ONLY_ENV"); got != "base" {
+		t.Errorf("expected base value preserved, got %q", got)
+	}
+	if got := os.Getenv("HTTLI_TEST_CI_SECRET"); got != "from-shell" {
+		t.Errorf("expected existing process env var never overwritten, got %q", got)
+	}
+}

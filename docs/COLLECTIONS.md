@@ -102,6 +102,21 @@ httli collection show auth/login
 httli collection delete auth/login
 ```
 
+## Exporting a Markdown Skill for AI Agents
+
+```bash
+# Generate a compact reference of saved endpoints, placeholders, and safe flags
+httli collection skill
+```
+
+## Importing from `curl`
+
+Paste or pipe `curl` commands; Httli automatically converts bearer tokens, API keys, cookies, URL secrets, and sensitive JSON keys into `{{VAR}}` placeholders:
+
+```bash
+httli import-curl ai/chat "curl -X POST https://api.example.com/v1/chat/completions -H 'Authorization: Bearer secret' -d '{\"stream\":true}'"
+```
+
 ## Export & Import
 
 ### Exporting

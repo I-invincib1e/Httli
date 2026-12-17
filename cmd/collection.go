@@ -20,8 +20,9 @@ var CollectionCmd = &Command{
 }
 
 var CollectionSaveCmd = &Command{
-	Use:   "save",
-	Short: "Save a new request (fails if exists)",
+	Use:              "save",
+	Short:            "Save a new request (fails if exists)",
+	ShowRequestFlags: true,
 	Run: func(args []string) {
 		name, flagArgs := config.SplitPositionalAndFlags(args)
 		if name == "" {
@@ -44,8 +45,9 @@ var CollectionSaveCmd = &Command{
 }
 
 var CollectionUpdateCmd = &Command{
-	Use:   "update",
-	Short: "Update an existing request",
+	Use:              "update",
+	Short:            "Update an existing request",
+	ShowRequestFlags: true,
 	Run: func(args []string) {
 		name, flagArgs := config.SplitPositionalAndFlags(args)
 		if name == "" {
@@ -115,8 +117,9 @@ var CollectionListCmd = &Command{
 }
 
 var CollectionRunCmd = &Command{
-	Use:   "run",
-	Short: "Execute a saved collection request",
+	Use:              "run",
+	Short:            "Execute a saved collection request",
+	ShowRequestFlags: true,
 	Run: func(args []string) {
 		name, flagArgs := config.SplitPositionalAndFlags(args)
 		if name == "" {

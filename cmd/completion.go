@@ -9,7 +9,7 @@ import (
 var CompletionCmd = &Command{
 	Use:   "completion",
 	Short: "Generate shell autocompletion scripts",
-	Long: `Generate shell autocompletion scripts for bash, zsh, or powershell.
+	Long: `Generate shell autocompletion scripts for bash, zsh, fish, or powershell.
 
 To load completions:
 
@@ -23,11 +23,14 @@ Bash:
 Zsh:
   source <(httli completion zsh)
 
+Fish:
+  httli completion fish | source
+
 PowerShell:
   httli completion powershell | Out-String | Invoke-Expression`,
 	Run: func(args []string) {
 		if len(args) < 1 {
-			fmt.Fprintf(os.Stderr, "Usage: httli completion [bash|zsh|powershell]\n")
+			fmt.Fprintf(os.Stderr, "Usage: httli completion [bash|zsh|fish|powershell]\n")
 			os.Exit(1)
 		}
 		shell := args[0]
@@ -55,6 +58,12 @@ compdef _httli httli
 # Add this to your shell:
 # source <(httli completion zsh)
 `, words)
+		case "fish":
+			var b strings.Builder
+			for _, c := range topCmds {
+				fmt.Fprintf(&b, "complete -c httli -f -n '__fish_use_subcommand' -a '%s'\n", c)
+			}
+			fmt.Print(b.String())
 		case "powershell":
 			fmt.Printf(`Register-ArgumentCompleter -CommandName httli -ScriptBlock {
     param($commandName, $wordToComplete, $cursorPosition)
@@ -72,7 +81,7 @@ compdef _httli httli
 				return strings.Join(quoted, ", ")
 			}())
 		default:
-			fmt.Fprintf(os.Stderr, "Unsupported shell: %s\nSupported: bash, zsh, powershell\n", shell)
+			fmt.Fprintf(os.Stderr, "Unsupported shell: %s\nSupported: bash, zsh, fish, powershell\n", shell)
 			os.Exit(1)
 		}
 		os.Exit(0)
