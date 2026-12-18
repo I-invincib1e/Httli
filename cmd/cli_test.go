@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"io"
 	"net/http"
@@ -495,9 +496,10 @@ func TestCLI_RealUseErgonomics_UpdatePreserves_FlagOrdering_And_ErrorSanitizatio
 	}))
 	defer srv.Close()
 
-	// --version works with consistent dev formatting
+	// --version works with consistent dev/buildinfo formatting
 	ver := runCLI(t, workDir, tmpRoot, nil, "--version")
-	if ver.ExitCode != 0 || strings.TrimSpace(ver.Stdout) != "httli dev" {
+	verOut := strings.TrimSpace(ver.Stdout)
+	if ver.ExitCode != 0 || (verOut != "httli dev" && !strings.HasPrefix(verOut, "httli v")) {
 		t.Fatalf("--version failed: exit=%d out=%q err=%q", ver.ExitCode, ver.Stdout, ver.Stderr)
 	}
 
@@ -1070,5 +1072,48 @@ func TestCLI_HelpCommandsSortedDeterministically(t *testing.T) {
 	idxSave := strings.Index(res.Stderr, "  save ")
 	if !(idxDescribe > 0 && idxDescribe < idxList && idxList < idxRunAll && idxRunAll < idxSave) {
 		t.Errorf("expected commands sorted alphabetically, got:\n%s", res.Stderr)
+	}
+}
+
+func TestCLI_TLSInsecureAndCACert(t *testing.T) {
+	workDir, tmpRoot := setupCLIWorkspace(t)
+
+	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(200)
+		_, _ = w.Write([]byte(`{"router":"ok"}`))
+	}))
+	defer tlsSrv.Close()
+
+	caPath := filepath.Join(workDir, "router-ca.pem")
+	pemBytes := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: tlsSrv.Certificate().Raw})
+	if err := os.WriteFile(caPath, pemBytes, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workDir, ".env"), []byte("ROUTER_CA="+caPath+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Untrusted self-signed cert fails without -k or --cacert
+	failRes := runCLI(t, workDir, tmpRoot, nil, "-u", tlsSrv.URL+"/v1/models", "--no-history")
+	if failRes.ExitCode == 0 {
+		t.Fatalf("expected TLS verification failure without -k/--cacert, got exit=0 out=%q", failRes.Stdout)
+	}
+
+	// -k / --insecure succeeds
+	insecRes := runCLI(t, workDir, tmpRoot, nil, "-k", "-u", tlsSrv.URL+"/v1/models", "--raw", "--no-history")
+	if insecRes.ExitCode != 0 || strings.TrimSpace(insecRes.Stdout) != `{"router":"ok"}` {
+		t.Fatalf("expected -k request to succeed, got exit=%d out=%q stderr=%q", insecRes.ExitCode, insecRes.Stdout, insecRes.Stderr)
+	}
+
+	// --cacert with {{VAR}} interpolation succeeds
+	caRes := runCLI(t, workDir, tmpRoot, nil, tlsSrv.URL+"/v1/models", "--cacert", "{{ROUTER_CA}}", "--raw", "--no-history")
+	if caRes.ExitCode != 0 || strings.TrimSpace(caRes.Stdout) != `{"router":"ok"}` {
+		t.Fatalf("expected --cacert request to succeed, got exit=%d out=%q stderr=%q", caRes.ExitCode, caRes.Stdout, caRes.Stderr)
+	}
+
+	// Missing --cacert fails with clear error
+	badCaRes := runCLI(t, workDir, tmpRoot, nil, "-u", tlsSrv.URL+"/v1/models", "--cacert", filepath.Join(workDir, "missing.pem"), "--no-history")
+	if badCaRes.ExitCode == 0 || !strings.Contains(badCaRes.Stderr, "failed to read --cacert") {
+		t.Fatalf("expected --cacert read error, got exit=%d stderr=%q", badCaRes.ExitCode, badCaRes.Stderr)
 	}
 }

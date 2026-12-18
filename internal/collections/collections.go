@@ -28,6 +28,8 @@ type RequestData struct {
 	BasicAuth       string            `json:"basic_auth,omitempty"`
 	TimeoutStr      string            `json:"timeout,omitempty"` // stored as "30s"
 	FollowRedirects bool              `json:"follow_redirects,omitempty"`
+	Insecure        bool              `json:"insecure,omitempty"`
+	CACert          string            `json:"cacert,omitempty"`
 	Retry           int               `json:"retry,omitempty"`
 	RetryDelay      int               `json:"retry_delay,omitempty"`
 	RetryBackoff    bool              `json:"retry_backoff,omitempty"`
@@ -107,6 +109,8 @@ func configToRequestData(cfg *config.Config) RequestData {
 		BearerToken:     cfg.BearerToken,
 		BasicAuth:       cfg.BasicAuth,
 		FollowRedirects: cfg.FollowRedirects,
+		Insecure:        cfg.Insecure,
+		CACert:          cfg.CACert,
 		Retry:           cfg.Retry,
 		RetryDelay:      cfg.RetryDelay,
 		RetryBackoff:    cfg.RetryBackoff,
@@ -136,6 +140,8 @@ func requestDataToConfig(req RequestData) *config.Config {
 		BearerToken:     req.BearerToken,
 		BasicAuth:       req.BasicAuth,
 		FollowRedirects: req.FollowRedirects,
+		Insecure:        req.Insecure,
+		CACert:          req.CACert,
 		Retry:           req.Retry,
 		RetryDelay:      req.RetryDelay,
 		RetryBackoff:    req.RetryBackoff,
@@ -219,7 +225,7 @@ func ValidateNoLiteralSecrets(rd RequestData) error {
 		return err
 	}
 
-	return config.ValidateNoLiteralJSONSecrets(rd.Body)
+	return config.ValidateNoLiteralBodySecrets(rd.Body, rd.Headers)
 }
 
 func stripAuthScheme(v string) string {

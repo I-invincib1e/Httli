@@ -101,7 +101,7 @@ Now use variables in your requests:
 ./httli -m POST -u http://localhost:20128/v1/chat/completions \
   -b '{{API_KEY}}' \
   -d '{"model":"gpt-4o","stream":true,"messages":[{"role":"user","content":"Hello"}]}' \
-  --stream --diag --usage openai -x .choices[0].delta.content --idle-timeout 10s
+  --stream --diag --usage openai -x '.choices[0].delta.content' --idle-timeout 10s
 ```
 
 ## Comparing Endpoints & Environments

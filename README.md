@@ -30,13 +30,13 @@
 - **Silent router failures:** Stalled streams, empty HTTP `200` completions, and HTML `502`/`503` proxy pages returned with `text/event-stream` look successful until you inspect them manually.
 - **Unsafe defaults:** Ad-hoc scripts leak credentials into history, collections, dry-run logs, or cross-origin redirects.
 
-With Httli, one command streams live tokens to `stdout` and prints exact connection, stream health, stall, and token usage diagnostics to `stderr`:
+With Httli, one command streams live tokens to `stdout` and prints exact connection, stream health, and timing diagnostics to `stderr`:
 
 ```bash
 httli -m POST -u http://localhost:20128/v1/chat/completions \
   -b '{{API_TOKEN}}' \
   -d '{"model":"qwen3.8-27b","stream":true,"messages":[{"role":"user","content":"Hello"}]}' \
-  --stream --diag --usage openai -x .choices[0].delta.content --idle-timeout 15s
+  --stream --diag -x '.choices[0].delta.content'
 ```
 
 ![Httli Stream Diagnostics](screenshot.png)
@@ -56,7 +56,7 @@ go install github.com/I-invincib1e/httli/cmd/httli@latest
 
 # Build from source
 git clone https://github.com/I-invincib1e/Httli.git && cd Httli
-go build -ldflags "-X github.com/I-invincib1e/httli/cmd.Version=1.3.2" -o httli ./cmd/httli/main.go
+go build -ldflags "-X github.com/I-invincib1e/httli/cmd.Version=1.3.3" -o httli ./cmd/httli/main.go
 ```
 
 Prebuilt Windows (`.zip`), macOS, and Linux (`.tar.gz`) binaries with `checksums.txt` are also published on [GitHub Releases](https://github.com/I-invincib1e/Httli/releases/latest).
@@ -79,13 +79,13 @@ Streaming works for **SSE** (auto-detected on `Content-Type: text/event-stream`)
 httli -m POST -u https://api.openai.com/v1/chat/completions \
   -b '{{OPENAI_API_KEY}}' \
   -d '{"model":"gpt-4o-mini","stream":true,"messages":[{"role":"user","content":"Hi"}]}' \
-  --stream -x .choices[0].delta.content
+  --stream -x '.choices[0].delta.content'
 
-# Gate a router check in CI on stream health, token count, and [DONE] termination
-httli -m POST -u http://localhost:20128/v1/chat/completions -b '{{ROUTER_KEY}}' \
+# Full router health gate with usage extraction, stall timeout, and CI assertions
+httli -m POST -u https://localhost:20128/v1/chat/completions --cacert ./router-ca.pem -b '{{ROUTER_KEY}}' \
   -d '{"model":"gpt-4o","stream":true,"messages":[{"role":"user","content":"Ping"}]}' \
-  --stream --diag --usage openai -x .choices[0].delta.content --idle-timeout 10s \
-  --assert status=200 --assert tokens>0 --assert invalid_events==0 --assert termination==[DONE]
+  --stream --diag --usage openai -x '.choices[0].delta.content' --idle-timeout 15s \
+  --assert status=200 --assert 'tokens>0' --assert invalid_events==0 --assert 'termination==[DONE]'
 
 # Emit NDJSON event records + final summary for jq pipelines
 httli -u https://api.example.com/events --stream --format json | jq -c .
@@ -93,6 +93,8 @@ httli -u https://api.example.com/events --stream --format json | jq -c .
 
 - `--timeout` (`30s` default) enforces the **total request deadline** across connection, redirects, headers, and streamed body consumption.
 - `--idle-timeout` independently aborts stalled streams with partial diagnostics preserved.
+- `--cacert <path>` trusts a private CA PEM file and `-k` / `--insecure` skips TLS verification for self-hosted LLM routers.
+- *Shell note:* single-quote `-x '.choices[0].delta.content'` and `--assert` expressions containing `[`, `]`, `<`, or `>` so `zsh`/`bash` do not treat them as globs or redirections.
 
 ---
 
@@ -118,18 +120,6 @@ httli collection run-all --fail-fast --env prod
 1. Requests with explicit `--order <N>` (`"order"` in `collections.json`) run first ascending (ties broken alphabetically), followed by unordered requests sorted alphabetically by name.
 2. Within a batch, `--capture` producers automatically execute before requests whose `{{VAR}}` placeholders depend on them; circular dependencies fail immediately.
 
-**Diff & curl import:**
-```bash
-# Compare a saved collection across staging and prod environments
-httli diff ops/health --envs staging,prod --fail-on-diff
-
-# Import a curl command with credentials auto-converted into {{VAR}} placeholders
-httli import-curl ai/chat "curl -X POST https://api.example.com/chat -H 'Authorization: Bearer sk-...' -d '{\"stream\":true}'"
-
-# Print a compact endpoint cheat-sheet for AI coding agents
-httli collection skill
-```
-
 ---
 
 ## Agent & CI Workflows
@@ -138,9 +128,6 @@ httli collection skill
 # Quick requests (positional URLs work without -u)
 httli https://api.github.com/users/octocat
 httli -m POST -u https://api.example.com/notes -H 'Content-Type: text/plain' -d '[INFO] plain text starting with ['
-
-# Summarize JSON schema in minimal tokens before querying exact paths
-httli -u https://api.example.com/users --shape -q
 
 # Cap stdout preview size while preserving valid JSON output (exit 22 on 4xx/5xx)
 httli -u https://api.example.com/users --format json --max-bytes 1200 --fail
@@ -166,6 +153,17 @@ httli -u https://api.example.com/archive.bin --stream -o archive.bin -S
 ```
 
 > **Memory limitation for large downloads:** In default buffered mode (and for `application/json`, `*+json`, or `text/html` payloads even when `--stream` is set), Httli reads the entire response body into memory before displaying or writing `-o <file>` (`--max-bytes` caps stdout previews only). For large binary or text files, pass `--stream -o <file>` to stream bytes incrementally to disk.
+
+---
+
+## Secondary Utilities
+
+Httli also includes a few secondary helpers outside the core streaming/collection workflow:
+
+- `httli diff <A> [B] [--envs staging,prod]` — compare two endpoints, collections, or environments (`--fail-on-diff`).
+- `httli import-curl <name> ["curl..."]` — import a `curl` command with literal credentials converted into `{{VAR}}` placeholders.
+- `httli collection skill [prefix]` — emit a compact markdown summary of saved endpoints for AI assistants.
+- `--shape` — summarize JSON response structure instead of printing the full payload.
 
 ---
 

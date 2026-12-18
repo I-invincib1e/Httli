@@ -306,14 +306,7 @@ func MaskBodyForDisplay(body string, headers map[string]string) string {
 		}
 		return maskInlineSecrets(body)
 	}
-	isForm := false
-	for k, v := range headers {
-		if strings.EqualFold(k, "content-type") && strings.Contains(strings.ToLower(v), "application/x-www-form-urlencoded") {
-			isForm = true
-			break
-		}
-	}
-	if isForm || (!strings.ContainsAny(trimmed, "\r\n ") && strings.Contains(trimmed, "=")) {
+	if configIsForm := IsFormBody(body, headers); configIsForm {
 		return maskFormBody(body)
 	}
 	return maskInlineSecrets(body)
@@ -484,6 +477,54 @@ func ValidateNoLiteralJSONSecrets(body string) error {
 		return nil
 	}
 	return walkJSONSecrets(root)
+}
+
+// ValidateNoLiteralBodySecrets checks JSON or form-urlencoded request bodies for literal credential values.
+func ValidateNoLiteralBodySecrets(body string, headers map[string]string) error {
+	trimmed := strings.TrimSpace(body)
+	if trimmed == "" {
+		return nil
+	}
+	if strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
+		return ValidateNoLiteralJSONSecrets(body)
+	}
+	if IsFormBody(body, headers) {
+		for _, pair := range strings.Split(body, "&") {
+			kv := strings.SplitN(pair, "=", 2)
+			if len(kv) != 2 || strings.TrimSpace(kv[1]) == "" {
+				continue
+			}
+			key := kv[0]
+			if dec, err := url.QueryUnescape(key); err == nil {
+				key = dec
+			}
+			if !IsSensitiveParam(key) {
+				continue
+			}
+			val := kv[1]
+			if dec, err := url.QueryUnescape(val); err == nil {
+				val = dec
+			}
+			if !IsPlaceholderOnly(val) {
+				return fmt.Errorf("refusing to store literal credential in form body field %q; use a {{VAR}} placeholder instead", key)
+			}
+		}
+	}
+	return nil
+}
+
+// IsFormBody reports whether body and headers represent URL-encoded form parameters.
+func IsFormBody(body string, headers map[string]string) bool {
+	trimmed := strings.TrimSpace(body)
+	if trimmed == "" || strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") || strings.HasPrefix(trimmed, "<") {
+		return false
+	}
+	for k, v := range headers {
+		if strings.EqualFold(k, "content-type") && strings.Contains(strings.ToLower(v), "application/x-www-form-urlencoded") {
+			return true
+		}
+	}
+	return !strings.ContainsAny(trimmed, "\r\n ") && strings.Contains(trimmed, "=")
 }
 
 func walkJSONSecrets(node interface{}) error {

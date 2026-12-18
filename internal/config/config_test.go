@@ -6,10 +6,13 @@ import (
 	"time"
 )
 
-// --- ParseHeaders ---
+// --- ParseHeaderList ---
 
-func TestParseHeaders_Basic(t *testing.T) {
-	h := ParseHeaders("Content-Type:application/json,Authorization:Bearer tok")
+func TestParseHeaderList_Basic(t *testing.T) {
+	h, err := ParseHeaderList([]string{"Content-Type:application/json", "Authorization:Bearer tok"})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if h["Content-Type"] != "application/json" {
 		t.Errorf("expected 'application/json', got %q", h["Content-Type"])
 	}
@@ -18,21 +21,27 @@ func TestParseHeaders_Basic(t *testing.T) {
 	}
 }
 
-func TestParseHeaders_Empty(t *testing.T) {
-	h := ParseHeaders("")
+func TestParseHeaderList_Empty(t *testing.T) {
+	h, err := ParseHeaderList([]string{""})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(h) != 0 {
 		t.Errorf("expected empty headers, got %v", h)
 	}
 }
 
-func TestParseHeaders_MissingValue(t *testing.T) {
-	h := ParseHeaders("Key:")
+func TestParseHeaderList_MissingValue(t *testing.T) {
+	h, err := ParseHeaderList([]string{"Key:"})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if h["Key"] != "" {
 		t.Errorf("expected empty value, got %q", h["Key"])
 	}
 }
 
-func TestParseHeaders_PreservesCommasInValues(t *testing.T) {
+func TestParseHeaderList_PreservesCommasInValues(t *testing.T) {
 	cases := []struct {
 		input string
 		key   string
@@ -61,9 +70,12 @@ func TestParseHeaders_PreservesCommasInValues(t *testing.T) {
 	}
 
 	for _, tc := range cases {
-		h := ParseHeaders(tc.input)
+		h, err := ParseHeaderList([]string{tc.input})
+		if err != nil {
+			t.Fatalf("ParseHeaderList(%q) error: %v", tc.input, err)
+		}
 		if h[tc.key] != tc.want {
-			t.Errorf("ParseHeaders(%q)[%q] = %q, want %q", tc.input, tc.key, h[tc.key], tc.want)
+			t.Errorf("ParseHeaderList(%q)[%q] = %q, want %q", tc.input, tc.key, h[tc.key], tc.want)
 		}
 	}
 }
@@ -284,5 +296,39 @@ func TestParseFlags_MethodUppercased(t *testing.T) {
 	}
 	if cfg.Method != "POST" {
 		t.Errorf("expected method uppercased to POST, got %q", cfg.Method)
+	}
+}
+
+func TestParseFlags_TLSFlagsAndOverrides(t *testing.T) {
+	pos, flags := SplitPositionalAndFlags([]string{"https://router.local/v1/models", "--cacert", "./ca.pem", "-k"})
+	if pos != "https://router.local/v1/models" {
+		t.Fatalf("expected positional URL, got %q", pos)
+	}
+
+	cfg, err := ParseFlagsNoEnv(append(flags, "-u", pos))
+	if err != nil {
+		t.Fatalf("ParseFlagsNoEnv failed: %v", err)
+	}
+	if !cfg.Insecure || cfg.CACert != "./ca.pem" {
+		t.Fatalf("expected Insecure=true & CACert=./ca.pem, got Insecure=%v CACert=%q", cfg.Insecure, cfg.CACert)
+	}
+	if !cfg.HasFlag("insecure") || !cfg.HasFlag("cacert") {
+		t.Fatalf("expected SetFlags to track insecure and cacert, got %v", cfg.SetFlags)
+	}
+
+	base := &Config{CACert: "{{CA_PATH}}"}
+	err = base.InterpolateAllWithLookup(func(k string) (string, bool) {
+		if k == "CA_PATH" {
+			return "/etc/ssl/router.pem", true
+		}
+		return "", false
+	})
+	if err != nil || base.CACert != "/etc/ssl/router.pem" {
+		t.Fatalf("expected interpolated CACert, got %q (err=%v)", base.CACert, err)
+	}
+
+	base.ApplyOverrides(cfg)
+	if !base.Insecure || base.CACert != "./ca.pem" {
+		t.Fatalf("ApplyOverrides failed to apply TLS flags: %+v", base)
 	}
 }

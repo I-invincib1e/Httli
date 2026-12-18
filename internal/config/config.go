@@ -18,6 +18,8 @@ type Config struct {
 	BodyFile         string
 	Timeout          time.Duration
 	FollowRedirects  bool
+	Insecure         bool
+	CACert           string
 	BearerToken      string
 	BasicAuth        string
 	OutputFile       string
@@ -81,6 +83,11 @@ func (c *Config) InterpolateAllWithLookup(lookup func(string) (string, bool)) er
 	}
 
 	c.BasicAuth, err = InterpolateWithLookup(c.BasicAuth, c.IgnoreMissingEnv, lookup)
+	if err != nil {
+		return err
+	}
+
+	c.CACert, err = InterpolateWithLookup(c.CACert, c.IgnoreMissingEnv, lookup)
 	if err != nil {
 		return err
 	}
@@ -207,6 +214,12 @@ func (c *Config) ApplyOverrides(runCfg *Config) {
 		if runCfg.HasFlag("follow") {
 			c.FollowRedirects = runCfg.FollowRedirects
 		}
+		if runCfg.HasFlag("insecure") {
+			c.Insecure = runCfg.Insecure
+		}
+		if runCfg.HasFlag("cacert") {
+			c.CACert = runCfg.CACert
+		}
 		if runCfg.HasFlag("method") {
 			c.Method = runCfg.Method
 		}
@@ -221,7 +234,7 @@ func (c *Config) ApplyOverrides(runCfg *Config) {
 				c.Headers = make(map[string]string)
 			}
 			for k, v := range runCfg.Headers {
-				setHeaderCaseInsensitive(c.Headers, k, v)
+				SetHeaderCaseInsensitive(c.Headers, k, v)
 			}
 		}
 		return
@@ -288,12 +301,18 @@ func (c *Config) ApplyOverrides(runCfg *Config) {
 	if runCfg.FollowRedirects {
 		c.FollowRedirects = true
 	}
+	if runCfg.Insecure {
+		c.Insecure = true
+	}
+	if runCfg.CACert != "" {
+		c.CACert = runCfg.CACert
+	}
 	if len(runCfg.Headers) > 0 {
 		if c.Headers == nil {
 			c.Headers = make(map[string]string)
 		}
 		for k, v := range runCfg.Headers {
-			setHeaderCaseInsensitive(c.Headers, k, v)
+			SetHeaderCaseInsensitive(c.Headers, k, v)
 		}
 	}
 
@@ -317,12 +336,12 @@ func ParseFlagsNoEnv(args []string) (*Config, error) {
 }
 
 func parseFlagsWithOptions(args []string, loadEnv bool) (*Config, error) {
-	var method, url, body, bodyFile, bearerToken, basicAuth, outputFile, env string
+	var method, url, body, bodyFile, bearerToken, basicAuth, outputFile, env, cacert string
 	var format, extract, allowHosts, usage string
 	var headerFlags, assertFlags, captureFlags stringSliceFlag
 	var timeout, idleTimeout time.Duration
 	var retry, retryDelay, maxBytes, order int
-	var followRedirects, silent, quiet, verbose, statusOnly, ignoreMissingEnv, dryRun, noHistory, stream, diag, readOnly bool
+	var followRedirects, insecure, silent, quiet, verbose, statusOnly, ignoreMissingEnv, dryRun, noHistory, stream, diag, readOnly bool
 	var fail, failFast, raw, retryBackoff, shape bool
 
 	fs := flag.NewFlagSet("httli", flag.ContinueOnError)
@@ -357,6 +376,8 @@ func parseFlagsWithOptions(args []string, loadEnv bool) (*Config, error) {
 	registerStr("e", "env", &env, "", "Environment name (loads .env.<name>)")
 	registerDuration("t", "timeout", &timeout, 30*time.Second, "Request timeout (e.g. 5s, 1m)")
 	registerBool("L", "follow", &followRedirects, "Follow redirects")
+	registerBool("k", "insecure", &insecure, "Skip TLS certificate verification")
+	fs.StringVar(&cacert, "cacert", "", "Path to custom CA certificate PEM file")
 	registerBool("S", "silent", &silent, "Silent mode (no output at all, only exit code)")
 	registerBool("q", "quiet", &quiet, "Quiet mode (output body only)")
 	registerBool("v", "verbose", &verbose, "Verbose mode")
@@ -402,7 +423,7 @@ func parseFlagsWithOptions(args []string, loadEnv bool) (*Config, error) {
 	shortToLong := map[string]string{
 		"m": "method", "u": "url", "d": "data", "f": "file",
 		"H": "header", "b": "bearer", "a": "auth", "o": "output",
-		"e": "env", "t": "timeout", "L": "follow", "S": "silent",
+		"e": "env", "t": "timeout", "L": "follow", "k": "insecure", "S": "silent",
 		"q": "quiet", "v": "verbose", "s": "status-only",
 		"r": "retry", "F": "fail", "x": "extract",
 	}
@@ -483,6 +504,8 @@ func parseFlagsWithOptions(args []string, loadEnv bool) (*Config, error) {
 		BodyFile:         bodyFile,
 		Timeout:          timeout,
 		FollowRedirects:  followRedirects,
+		Insecure:         insecure,
+		CACert:           cacert,
 		BearerToken:      bearerToken,
 		BasicAuth:        basicAuth,
 		OutputFile:       outputFile,
@@ -532,6 +555,7 @@ func IsValueFlag(flag string) bool {
 		"-o", "--output",
 		"-e", "--env",
 		"-t", "--timeout",
+		"--cacert",
 		"-r", "--retry",
 		"--retry-delay",
 		"--idle-timeout",
@@ -599,7 +623,8 @@ func (s *stringSliceFlag) Set(val string) error {
 	return nil
 }
 
-func setHeaderCaseInsensitive(dst map[string]string, key, val string) {
+// SetHeaderCaseInsensitive sets key in dst, replacing any existing key that matches case-insensitively.
+func SetHeaderCaseInsensitive(dst map[string]string, key, val string) {
 	for existing := range dst {
 		if strings.EqualFold(existing, key) {
 			delete(dst, existing)
@@ -625,29 +650,10 @@ func ParseHeaderList(items []string) (map[string]string, error) {
 			if len(parts) != 2 || !isHeaderToken(strings.TrimSpace(parts[0])) {
 				return nil, fmt.Errorf("invalid header %q: expected 'Key:Value'", raw)
 			}
-			setHeaderCaseInsensitive(headers, strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1]))
+			SetHeaderCaseInsensitive(headers, strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1]))
 		}
 	}
 	return headers, nil
-}
-
-// ParseHeaders parses a single header string (supporting legacy comma-separated Key:Value pairs
-// without breaking commas inside header values such as Accept or HTTP dates).
-func ParseHeaders(headersStr string) map[string]string {
-	headers := make(map[string]string)
-	if strings.TrimSpace(headersStr) == "" {
-		return headers
-	}
-	for _, pair := range splitHeaderPairs(headersStr) {
-		parts := strings.SplitN(strings.TrimSpace(pair), ":", 2)
-		if len(parts) == 2 {
-			k := strings.TrimSpace(parts[0])
-			if k != "" {
-				setHeaderCaseInsensitive(headers, k, strings.TrimSpace(parts[1]))
-			}
-		}
-	}
-	return headers
 }
 
 // splitHeaderPairs splits comma-separated Key:Value pairs only when the segment after
@@ -708,6 +714,8 @@ func PrintRequestFlags(w io.Writer) {
 	fmt.Fprintf(w, "  -e, --env <NAME>          Environment name (loads .env.<name>)\n")
 	fmt.Fprintf(w, "  -t, --timeout <DUR>       Total request timeout (default: 30s)\n")
 	fmt.Fprintf(w, "  -L, --follow              Follow HTTP redirects\n")
+	fmt.Fprintf(w, "  -k, --insecure            Skip TLS certificate verification\n")
+	fmt.Fprintf(w, "      --cacert <PATH>       Path to custom CA certificate PEM file\n")
 
 	fmt.Fprintf(w, "\nStreaming & Diagnostics Flags:\n")
 	fmt.Fprintf(w, "      --stream              Stream SSE, NDJSON, or raw responses (TTFB/TTFE/TTFT)\n")

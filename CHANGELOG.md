@@ -4,6 +4,23 @@ All notable changes to Httli are documented here.
 
 ---
 
+## [v1.3.3] — 2026-12-18
+
+Pre-release audit fixes for TLS self-hosted routers, `go install` versioning, shell-safe docs, and `import-curl` secret sanitization.
+
+### 🔒 TLS & Secret Safety
+
+- **Custom CA & insecure TLS (`--cacert`, `-k` / `--insecure`)** — Added `--cacert <PATH>` (trust custom PEM CA files, with `{{VAR}}` interpolation support and clear errors on unreadable or invalid PEM files) and `-k` / `--insecure` (skip TLS verification for disposable local dev certs), persisted across collections and applied across `httli`, `collection run`/`run-all`, `diff`, and `import-curl`.
+- **Hardened `import-curl` & form-body secret sanitization** — Added form-urlencoded body secret detection (`config.ValidateNoLiteralBodySecrets`, `config.IsFormBody`) and sanitization for `-d` / `--data-urlencode` POST & `-G` requests, collapsed repeated case-variant headers case-insensitively (`config.SetHeaderCaseInsensitive`), merged repeated `-b` / `-H Cookie:` headers while safely ignoring `-b <cookie-file>` filenames, and added edge-case regression tests covering `-u`, `--data-urlencode`, `$'...'` quoting, CRLF/LF continuations, cookie files, and repeated headers.
+
+### 🛠 Versioning, Dead Code & Docs
+
+- **`go install` version detection** — `cmd/version.go` now falls back to `runtime/debug.ReadBuildInfo()` when `Version` is `"dev"`, so `go install github.com/I-invincib1e/httli/cmd/httli@latest` reports its real module version instead of `httli dev`.
+- **Shell-safe docs & positioning** — Quoted bracketed `-x '.choices[0].delta.content'` paths and `[]<>` `--assert` expressions in `README.md`, `docs/REFERENCE.md`, and `docs/GETTING_STARTED.md` for `zsh`/`bash` copy-paste safety, streamlined the `README.md` headline command, and grouped secondary utilities (`diff`, `import-curl`, `collection skill`, `--shape`) separately.
+- **Dead-code removal** — Deleted unused `loadFile` (`internal/config/env.go`) and `ParseHeaders` (`internal/config/config.go`), migrating tests to `LoadEnv` and `ParseHeaderList`.
+
+---
+
 ## [v1.3.2] — 2026-12-17
 
 Phase 7 dogfooding & Phase 8 ship polish.

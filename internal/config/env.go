@@ -81,15 +81,6 @@ func parseEnvFile(filename string) map[string]string {
 	return result
 }
 
-func loadFile(filename string) {
-	for key, val := range parseEnvFile(filename) {
-		// Only set if not already defined in the environment
-		if _, exists := os.LookupEnv(key); !exists {
-			os.Setenv(key, val)
-		}
-	}
-}
-
 // BuildEnvMap builds an isolated environment map for envName by layering
 // .env -> .env.local -> .env.<envName> without mutating process env vars.
 // Genuine external process env vars take precedence over file values.

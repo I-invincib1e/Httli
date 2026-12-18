@@ -3,6 +3,7 @@ package cmd
 import (
 	"fmt"
 	"os"
+	"runtime/debug"
 	"strings"
 )
 
@@ -11,6 +12,17 @@ import (
 //
 //	go build -ldflags "-X github.com/I-invincib1e/httli/cmd.Version=1.2.0" ./cmd/httli
 var Version = "dev"
+
+func resolveVersion(explicit, buildInfoVersion string) string {
+	v := strings.TrimSpace(explicit)
+	if v == "" || v == "dev" {
+		bv := strings.TrimSpace(buildInfoVersion)
+		if bv != "" && bv != "(devel)" {
+			return bv
+		}
+	}
+	return v
+}
 
 func formatVersion(raw string) string {
 	v := strings.TrimSpace(raw)
@@ -30,7 +42,13 @@ var VersionCmd = &Command{
 	Use:   "version",
 	Short: "Print the version of httli",
 	Run: func(args []string) {
-		fmt.Println(formatVersion(Version))
+		raw := Version
+		if raw == "" || raw == "dev" {
+			if info, ok := debug.ReadBuildInfo(); ok {
+				raw = resolveVersion(raw, info.Main.Version)
+			}
+		}
+		fmt.Println(formatVersion(raw))
 		os.Exit(0)
 	},
 }

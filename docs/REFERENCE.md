@@ -22,9 +22,9 @@ For quick orientation, see [README.md](../README.md), [Getting Started](GETTING_
 | `httli collection delete <name>` | Delete a saved request |
 | `httli collection export <file>` | Export collections to JSON |
 | `httli collection import <file> [--overwrite\|--skip]` | Import collections (`merge` default, `--overwrite`, or `--skip`) |
-| `httli import-curl <name> ["curl..."]` | Import a `curl` snippet (or stdin), auto-sanitizing literals into `{{VAR}}` |
-| `httli collection skill [prefix]` | Emit a compact markdown reference of saved endpoints for AI agents |
-| `httli diff <A> [B] [flags]` | Compare two endpoints, collections, or `--envs a,b` |
+| `httli import-curl <name> ["curl..."]` | *(Secondary)* Import a `curl` snippet (or stdin), auto-sanitizing literals into `{{VAR}}` |
+| `httli collection skill [prefix]` | *(Secondary)* Emit a compact markdown reference of saved endpoints for AI agents |
+| `httli diff <A> [B] [flags]` | *(Secondary)* Compare two endpoints, collections, or `--envs a,b` |
 | `httli history` | View request history (last 50 metadata-only entries; supports `--format json`) |
 | `httli history show <n>` | Inspect a history entry |
 | `httli history clear` | Clear all history |
@@ -51,6 +51,8 @@ For quick orientation, see [README.md](../README.md), [Getting Started](GETTING_
 | `-e` | `--env` | — | Environment name (loads `.env`, `.env.local`, `.env.<name>`) |
 | `-t` | `--timeout` | `30s` | Total request timeout across connection, redirects, headers, and body/stream consumption (`5s`, `1m30s`) |
 | `-L` | `--follow` | `false` | Follow HTTP redirects *(strips sensitive headers on cross-origin redirects and `https` -> `http` downgrades)* |
+| `-k` | `--insecure` | `false` | Skip TLS certificate verification *(for self-signed dev certificates)* |
+| | `--cacert` | — | Path to custom CA certificate PEM file *(for private/self-hosted router CAs)* |
 
 ### Streaming & Diagnostics Flags
 
@@ -66,8 +68,8 @@ For quick orientation, see [README.md](../README.md), [Getting Started](GETTING_
 | Short | Long | Description |
 |-------|------|-------------|
 | `-o` | `--output` | Save response body to file *(always writes when set, including `--raw`, `--format json`, and `--silent`)* |
-| `-x` | `--extract` | Extract JSON dot-path (`.data.token`, `.items[0].id`, `.choices[0].delta.content`); streams per event on SSE/NDJSON |
-| | `--shape` | Summarize JSON schema structure instead of printing full payloads |
+| `-x` | `--extract` | Extract JSON dot-path (`.data.token`, `'.items[0].id'`, `'.choices[0].delta.content'` — quote paths with `[]` in zsh/bash); streams per event on SSE/NDJSON |
+| | `--shape` | *(Secondary)* Summarize JSON schema structure instead of printing full payloads |
 | | `--max-bytes` | Cap stdout preview size in bytes (keeps `--format json` valid with `_truncated`) |
 | | `--format json` | Emit structured JSON (`duration_ms`, `ttfb_ms`, `headers`, `body`) or NDJSON events + summary when streaming |
 | | `--raw` | Print raw response body only |
@@ -85,7 +87,7 @@ For quick orientation, see [README.md](../README.md), [Getting Started](GETTING_
 | | `--retry-backoff` | Opt-in exponential backoff (`baseDelay * 2^attempt`, capped at `30s`) |
 | `-F` | `--fail` | Exit `22` on HTTP `4xx`/`5xx` |
 | | `--fail-fast` | Stop `collection run-all` on first error and exit nonzero (`22` on HTTP `4xx`/`5xx`, `1` on request/assertion error) |
-| | `--assert` | Assert status, timing, stream metric, or JSON path (`status=200`, `ttfb_ms<500`, `tokens>0`, `.ok==true`; repeatable) |
+| | `--assert` | Assert status, timing, stream metric, or JSON path (`status=200`, `'ttfb_ms<500'`, `'tokens>0'`, `'termination==[DONE]'`, `.ok==true`; quote `[]<>` in zsh/bash; repeatable) |
 | | `--capture` | Capture response field into in-memory env var for `run-all` (`TOKEN=.data.token`; repeatable) |
 | | `--order` | Explicit numeric execution priority for `collection run-all` (lower runs first) |
 | | `--read-only` | Restrict execution to `GET`, `HEAD`, and `OPTIONS` |
@@ -94,9 +96,9 @@ For quick orientation, see [README.md](../README.md), [Getting Started](GETTING_
 | | `--dry-run` | Print resolved request (including masked body) without making a network call |
 | | `--ignore-missing-env` | Leave unresolved `{{VAR}}` placeholders as-is instead of failing |
 
-### `httli diff` Flags
+### `httli diff` Flags *(Secondary)*
 
-`httli diff` supports `--envs <envA,envB>`, `--fail-on-diff`, `--stream`, `--usage <SPEC>`, `-x`/`--extract`, `--format json`, `-e`/`--env`, `-t`/`--timeout`, and `--read-only`.
+`httli diff` supports `--envs <envA,envB>`, `--fail-on-diff`, `--stream`, `--usage <SPEC>`, `-x`/`--extract`, `--format json`, `-e`/`--env`, `-t`/`--timeout`, `-k`/`--insecure`, `--cacert`, and `--read-only`.
 
 ---
 
@@ -173,10 +175,10 @@ httli/
 ### Request Lifecycle
 
 1. `ParseFlags()` parses CLI flags (and loads `.env` -> `.env.local` -> `.env.<env>` without overwriting pre-existing shell/CI variables).
-2. `InterpolateAll()` resolves `{{VAR}}` across URL, body, bearer token, basic auth, and headers (errors on missing vars unless `--ignore-missing-env`).
+2. `InterpolateAll()` resolves `{{VAR}}` across URL, body, bearer token, basic auth, `--cacert`, and headers (errors on missing vars unless `--ignore-missing-env`).
 3. `CheckRequestPolicy()` validates `--read-only` and `--allow-hosts` / `HTTLI_ALLOWED_HOSTS`.
 4. If `--dry-run`, `DisplayRequest()` prints the resolved, redacted request and exits `0`.
-5. `ExecuteRequestWithStream()` validates JSON if applicable, enforces `cfg.Timeout` via `context.WithTimeout`, enforces redirect origin/downgrade credential stripping + host allowlists, and either streams (`SSE`/`NDJSON`/`raw`) or buffers the response.
+5. `ExecuteRequestWithStream()` applies TLS config (`-k`/`--insecure`, `--cacert`), validates JSON if applicable, enforces `cfg.Timeout` via `context.WithTimeout`, enforces redirect origin/downgrade credential stripping + host allowlists, and either streams (`SSE`/`NDJSON`/`raw`) or buffers the response.
 6. `history.Record()` records metadata-only history unless `--no-history` is set.
 7. Output renders (`--output` writes first, orthogonal to `--silent`, `--raw`, `--extract`, `--format json`, `--status-only`, `--quiet`, `--diag`), followed by `--assert` and `--capture`.
 

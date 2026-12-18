@@ -38,6 +38,7 @@ func ImportCurlCommand(rawName, rawCmd string) ([]string, error) {
 	var bodyParts []string
 	var urlArg string
 	useGet := false
+	usedURLEncode := false
 
 	takeNext := func(i *int, inline string) (string, error) {
 		if inline != "" {
@@ -87,35 +88,47 @@ func ImportCurlCommand(rawName, rawCmd string) ([]string, error) {
 			if err != nil {
 				return nil, err
 			}
-			cfg.Headers["User-Agent"] = val
+			config.SetHeaderCaseInsensitive(cfg.Headers, "User-Agent", val)
 		case tok == "-b" || tok == "--cookie":
 			val, err := takeNext(&i, "")
 			if err != nil {
 				return nil, err
 			}
-			cfg.Headers["Cookie"] = val
+			addCurlCookieFlag(cfg, val)
+		case strings.HasPrefix(tok, "--cookie="):
+			addCurlCookieFlag(cfg, strings.TrimPrefix(tok, "--cookie="))
 
-		case tok == "-d" || tok == "--data" || tok == "--data-raw" || tok == "--data-binary" || tok == "--data-ascii" || tok == "--data-urlencode":
+		case tok == "-d" || tok == "--data" || tok == "--data-raw" || tok == "--data-binary" || tok == "--data-ascii":
 			val, err := takeNext(&i, "")
 			if err != nil {
 				return nil, err
 			}
 			bodyParts = append(bodyParts, val)
-		case strings.HasPrefix(tok, "--data=") || strings.HasPrefix(tok, "--data-raw=") || strings.HasPrefix(tok, "--data-binary="):
+		case strings.HasPrefix(tok, "--data=") || strings.HasPrefix(tok, "--data-raw=") || strings.HasPrefix(tok, "--data-binary=") || strings.HasPrefix(tok, "--data-ascii="):
 			if _, rhs, ok := strings.Cut(tok, "="); ok {
 				bodyParts = append(bodyParts, rhs)
 			}
+		case tok == "--data-urlencode":
+			val, err := takeNext(&i, "")
+			if err != nil {
+				return nil, err
+			}
+			usedURLEncode = true
+			bodyParts = append(bodyParts, formatCurlURLEncodedPart(val))
+		case strings.HasPrefix(tok, "--data-urlencode="):
+			usedURLEncode = true
+			bodyParts = append(bodyParts, formatCurlURLEncodedPart(strings.TrimPrefix(tok, "--data-urlencode=")))
 		case tok == "--json":
 			val, err := takeNext(&i, "")
 			if err != nil {
 				return nil, err
 			}
 			bodyParts = append(bodyParts, val)
-			if cfg.Headers["Content-Type"] == "" {
-				cfg.Headers["Content-Type"] = "application/json"
+			if !hasHeaderCaseInsensitive(cfg.Headers, "Content-Type") {
+				config.SetHeaderCaseInsensitive(cfg.Headers, "Content-Type", "application/json")
 			}
-			if cfg.Headers["Accept"] == "" {
-				cfg.Headers["Accept"] = "application/json"
+			if !hasHeaderCaseInsensitive(cfg.Headers, "Accept") {
+				config.SetHeaderCaseInsensitive(cfg.Headers, "Accept", "application/json")
 			}
 			if cfg.Method == "" {
 				cfg.Method = "POST"
@@ -132,6 +145,18 @@ func ImportCurlCommand(rawName, rawCmd string) ([]string, error) {
 
 		case tok == "-L" || tok == "--location":
 			cfg.FollowRedirects = true
+
+		case tok == "-k" || tok == "--insecure":
+			cfg.Insecure = true
+
+		case tok == "--cacert":
+			val, err := takeNext(&i, "")
+			if err != nil {
+				return nil, err
+			}
+			cfg.CACert = val
+		case strings.HasPrefix(tok, "--cacert="):
+			cfg.CACert = strings.TrimPrefix(tok, "--cacert=")
 
 		case tok == "-G" || tok == "--get":
 			useGet = true
@@ -175,6 +200,9 @@ func ImportCurlCommand(rawName, rawCmd string) ([]string, error) {
 			if cfg.Method == "" {
 				cfg.Method = "POST"
 			}
+			if !hasHeaderCaseInsensitive(cfg.Headers, "Content-Type") && (usedURLEncode || config.IsFormBody(cfg.Body, nil)) {
+				config.SetHeaderCaseInsensitive(cfg.Headers, "Content-Type", "application/x-www-form-urlencoded")
+			}
 		}
 	}
 	if cfg.Method == "" {
@@ -198,6 +226,74 @@ func ImportCurlCommand(rawName, rawCmd string) ([]string, error) {
 	return placeholders, nil
 }
 
+func hasHeaderCaseInsensitive(headers map[string]string, name string) bool {
+	for k := range headers {
+		if strings.EqualFold(k, name) {
+			return true
+		}
+	}
+	return false
+}
+
+func deleteHeaderCaseInsensitive(headers map[string]string, name string) {
+	for k := range headers {
+		if strings.EqualFold(k, name) {
+			delete(headers, k)
+		}
+	}
+}
+
+func appendCookieHeader(cfg *config.Config, cookieVal string) {
+	trimmed := strings.TrimSpace(cookieVal)
+	if trimmed == "" {
+		return
+	}
+	for k, existing := range cfg.Headers {
+		if strings.EqualFold(k, "cookie") {
+			if strings.TrimSpace(existing) != "" {
+				cfg.Headers[k] = strings.TrimSpace(existing) + "; " + trimmed
+			} else {
+				cfg.Headers[k] = trimmed
+			}
+			return
+		}
+	}
+	cfg.Headers["Cookie"] = trimmed
+}
+
+func addCurlCookieFlag(cfg *config.Config, val string) {
+	trimmed := strings.TrimSpace(val)
+	if trimmed == "" {
+		return
+	}
+	// In curl, -b/--cookie without '=' refers to a cookie file path, not an inline Cookie header.
+	if !strings.Contains(trimmed, "=") && !config.IsPlaceholderOnly(trimmed) {
+		return
+	}
+	appendCookieHeader(cfg, trimmed)
+}
+
+func formatCurlURLEncodedPart(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if config.IsPlaceholderOnly(trimmed) {
+		return trimmed
+	}
+	if strings.HasPrefix(raw, "=") {
+		rhs := raw[1:]
+		if config.IsPlaceholderOnly(strings.TrimSpace(rhs)) {
+			return strings.TrimSpace(rhs)
+		}
+		return url.QueryEscape(rhs)
+	}
+	if name, rhs, ok := strings.Cut(raw, "="); ok {
+		if config.IsPlaceholderOnly(strings.TrimSpace(rhs)) {
+			return name + "=" + strings.TrimSpace(rhs)
+		}
+		return name + "=" + url.QueryEscape(rhs)
+	}
+	return url.QueryEscape(raw)
+}
+
 func addCurlHeader(cfg *config.Config, raw string) {
 	k, v, ok := strings.Cut(raw, ":")
 	if !ok {
@@ -211,11 +307,16 @@ func addCurlHeader(cfg *config.Config, raw string) {
 	if strings.EqualFold(k, "authorization") {
 		fields := strings.Fields(v)
 		if len(fields) >= 2 && strings.EqualFold(fields[0], "Bearer") {
+			deleteHeaderCaseInsensitive(cfg.Headers, "authorization")
 			cfg.BearerToken = strings.Join(fields[1:], " ")
 			return
 		}
 	}
-	cfg.Headers[k] = v
+	if strings.EqualFold(k, "cookie") {
+		appendCookieHeader(cfg, v)
+		return
+	}
+	config.SetHeaderCaseInsensitive(cfg.Headers, k, v)
 }
 
 func isJSONStreamEnabled(body string) bool {
@@ -338,43 +439,21 @@ func sanitizeConfigToPlaceholders(cfg *config.Config) []string {
 				cfg.URL = replaceRawUserinfo(cfg.URL, uName)
 			}
 		}
-		if qIdx := strings.Index(cfg.URL, "?"); qIdx != -1 {
-			prefix := cfg.URL[:qIdx+1]
-			rawQ := cfg.URL[qIdx+1:]
-			frag := ""
-			if fIdx := strings.Index(rawQ, "#"); fIdx != -1 {
-				frag = rawQ[fIdx:]
-				rawQ = rawQ[:fIdx]
-			}
-			pairs := strings.Split(rawQ, "&")
-			qChanged := false
-			for idx, pair := range pairs {
-				qk, qv, ok := strings.Cut(pair, "=")
-				if !ok || qv == "" {
-					continue
-				}
-				decKey := qk
-				if u, uErr := url.QueryUnescape(qk); uErr == nil {
-					decKey = u
-				}
-				decVal := qv
-				if u, uErr := url.QueryUnescape(qv); uErr == nil {
-					decVal = u
-				}
-				if config.IsSensitiveParam(decKey) && !config.IsPlaceholderOnly(decVal) {
-					varName := toEnvVarName(decKey)
-					pairs[idx] = qk + "={{" + varName + "}}"
-					addVar(varName)
-					qChanged = true
-				}
-			}
-			if qChanged {
-				cfg.URL = prefix + strings.Join(pairs, "&") + frag
-			}
+	}
+	if qIdx := strings.Index(cfg.URL, "?"); qIdx != -1 {
+		prefix := cfg.URL[:qIdx+1]
+		rawQ := cfg.URL[qIdx+1:]
+		frag := ""
+		if fIdx := strings.Index(rawQ, "#"); fIdx != -1 {
+			frag = rawQ[fIdx:]
+			rawQ = rawQ[:fIdx]
+		}
+		if sanitizedQ, qChanged := sanitizeEncodedParams(rawQ, addVar); qChanged {
+			cfg.URL = prefix + sanitizedQ + frag
 		}
 	}
 
-	// Sanitize sensitive keys in JSON bodies
+	// Sanitize sensitive keys in JSON or form-urlencoded bodies
 	trimmedBody := strings.TrimSpace(cfg.Body)
 	if strings.HasPrefix(trimmedBody, "{") || strings.HasPrefix(trimmedBody, "[") {
 		var bodyObj interface{}
@@ -388,10 +467,43 @@ func sanitizeConfigToPlaceholders(cfg *config.Config) []string {
 				}
 			}
 		}
+	} else if config.IsFormBody(cfg.Body, cfg.Headers) {
+		if sanitizedForm, changed := sanitizeEncodedParams(cfg.Body, addVar); changed {
+			cfg.Body = sanitizedForm
+		}
 	}
 
 	sort.Strings(generated)
 	return generated
+}
+
+func sanitizeEncodedParams(raw string, addVar func(string)) (string, bool) {
+	pairs := strings.Split(raw, "&")
+	changed := false
+	for idx, pair := range pairs {
+		qk, qv, ok := strings.Cut(pair, "=")
+		if !ok || strings.TrimSpace(qv) == "" {
+			continue
+		}
+		decKey := qk
+		if u, uErr := url.QueryUnescape(qk); uErr == nil {
+			decKey = u
+		}
+		decVal := qv
+		if u, uErr := url.QueryUnescape(qv); uErr == nil {
+			decVal = u
+		}
+		if strings.TrimSpace(decVal) == "" {
+			continue
+		}
+		if config.IsSensitiveParam(decKey) && !config.IsPlaceholderOnly(decVal) {
+			varName := toEnvVarName(decKey)
+			pairs[idx] = qk + "={{" + varName + "}}"
+			addVar(varName)
+			changed = true
+		}
+	}
+	return strings.Join(pairs, "&"), changed
 }
 
 func replaceRawUserinfo(rawURL, replacement string) string {

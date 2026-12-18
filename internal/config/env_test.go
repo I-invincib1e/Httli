@@ -5,24 +5,30 @@ import (
 	"testing"
 )
 
-// --- LoadEnv: doesn't overwrite existing vars ---
-
-func TestLoadEnv_DoesNotOverwriteExisting(t *testing.T) {
-	// Set a variable before loading
-	os.Setenv("EXISTING_VAR", "original")
-	defer os.Unsetenv("EXISTING_VAR")
-
-	// Write a temp .env file that tries to override it
-	f, err := os.CreateTemp("", ".env_test_*")
+func writeTempEnvDir(t *testing.T, content string) {
+	t.Helper()
+	tmp := t.TempDir()
+	origWD, err := os.Getwd()
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.WriteString("EXISTING_VAR=overwritten\n")
-	f.Close()
-	defer os.Remove(f.Name())
+	if err := os.Chdir(tmp); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+	if err := os.WriteFile(".env", []byte(content), 0600); err != nil {
+		t.Fatal(err)
+	}
+}
 
-	// Manually call loadFile with our temp file
-	loadFile(f.Name())
+// --- LoadEnv: doesn't overwrite existing vars ---
+
+func TestLoadEnv_DoesNotOverwriteExisting(t *testing.T) {
+	t.Setenv("EXISTING_VAR", "original")
+	defer delete(loadedEnvKeys, "EXISTING_VAR")
+
+	writeTempEnvDir(t, "EXISTING_VAR=overwritten\n")
+	LoadEnv("")
 
 	if got := os.Getenv("EXISTING_VAR"); got != "original" {
 		t.Errorf("existing var was overwritten: expected 'original', got %q", got)
@@ -31,17 +37,13 @@ func TestLoadEnv_DoesNotOverwriteExisting(t *testing.T) {
 
 func TestLoadEnv_SetsNewVar(t *testing.T) {
 	os.Unsetenv("NEW_ENV_TEST_VAR_XYZ")
-	defer os.Unsetenv("NEW_ENV_TEST_VAR_XYZ")
+	defer func() {
+		os.Unsetenv("NEW_ENV_TEST_VAR_XYZ")
+		delete(loadedEnvKeys, "NEW_ENV_TEST_VAR_XYZ")
+	}()
 
-	f, err := os.CreateTemp("", ".env_test_*")
-	if err != nil {
-		t.Fatal(err)
-	}
-	f.WriteString("NEW_ENV_TEST_VAR_XYZ=hello\n")
-	f.Close()
-	defer os.Remove(f.Name())
-
-	loadFile(f.Name())
+	writeTempEnvDir(t, "NEW_ENV_TEST_VAR_XYZ=hello\n")
+	LoadEnv("")
 
 	if got := os.Getenv("NEW_ENV_TEST_VAR_XYZ"); got != "hello" {
 		t.Errorf("expected 'hello', got %q", got)
@@ -50,18 +52,13 @@ func TestLoadEnv_SetsNewVar(t *testing.T) {
 
 func TestLoadEnv_StripsCarriageReturn(t *testing.T) {
 	os.Unsetenv("CRLF_TEST_VAR")
-	defer os.Unsetenv("CRLF_TEST_VAR")
+	defer func() {
+		os.Unsetenv("CRLF_TEST_VAR")
+		delete(loadedEnvKeys, "CRLF_TEST_VAR")
+	}()
 
-	f, err := os.CreateTemp("", ".env_test_*")
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Windows-style CRLF
-	f.WriteString("CRLF_TEST_VAR=value\r\n")
-	f.Close()
-	defer os.Remove(f.Name())
-
-	loadFile(f.Name())
+	writeTempEnvDir(t, "CRLF_TEST_VAR=value\r\n")
+	LoadEnv("")
 
 	got := os.Getenv("CRLF_TEST_VAR")
 	if got != "value" {
@@ -71,17 +68,13 @@ func TestLoadEnv_StripsCarriageReturn(t *testing.T) {
 
 func TestLoadEnv_IgnoresComments(t *testing.T) {
 	os.Unsetenv("COMMENT_VAR")
-	defer os.Unsetenv("COMMENT_VAR")
+	defer func() {
+		os.Unsetenv("COMMENT_VAR")
+		delete(loadedEnvKeys, "COMMENT_VAR")
+	}()
 
-	f, err := os.CreateTemp("", ".env_test_*")
-	if err != nil {
-		t.Fatal(err)
-	}
-	f.WriteString("# this is a comment\nCOMMENT_VAR=set\n")
-	f.Close()
-	defer os.Remove(f.Name())
-
-	loadFile(f.Name())
+	writeTempEnvDir(t, "# this is a comment\nCOMMENT_VAR=set\n")
+	LoadEnv("")
 
 	if got := os.Getenv("COMMENT_VAR"); got != "set" {
 		t.Errorf("expected 'set', got %q", got)

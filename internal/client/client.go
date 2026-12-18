@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -115,7 +117,12 @@ func executeRequestWithTransport(ctx context.Context, cfg *config.Config, cb *St
 		if cfg.Timeout > 0 {
 			tr.ResponseHeaderTimeout = cfg.Timeout
 		}
+		if err := applyTLSConfig(tr, cfg); err != nil {
+			return nil, err
+		}
 		transport = tr
+	} else if cfg.Insecure || strings.TrimSpace(cfg.CACert) != "" {
+		return nil, fmt.Errorf("custom TLS settings (-k/--insecure, --cacert) require an *http.Transport")
 	}
 	allowedHosts := config.EffectiveAllowedHosts(cfg)
 	httpClient := &http.Client{
@@ -525,4 +532,42 @@ func parseRetryAfter(headerVal string, now time.Time) (time.Duration, bool) {
 		return d, true
 	}
 	return 0, false
+}
+
+// applyTLSConfig configures custom CA certificates and/or insecure TLS verification on tr.
+func applyTLSConfig(tr *http.Transport, cfg *config.Config) error {
+	caPath := strings.TrimSpace(cfg.CACert)
+	if !cfg.Insecure && caPath == "" {
+		return nil
+	}
+	var tlsCfg *tls.Config
+	if tr.TLSClientConfig != nil {
+		tlsCfg = tr.TLSClientConfig.Clone()
+	} else {
+		tlsCfg = &tls.Config{}
+	}
+	if caPath != "" {
+		pemBytes, err := os.ReadFile(caPath)
+		if err != nil {
+			return fmt.Errorf("failed to read --cacert file %q: %w", caPath, err)
+		}
+		var pool *x509.CertPool
+		if tlsCfg.RootCAs != nil {
+			pool = tlsCfg.RootCAs.Clone()
+		} else {
+			pool, err = x509.SystemCertPool()
+			if err != nil || pool == nil {
+				pool = x509.NewCertPool()
+			}
+		}
+		if !pool.AppendCertsFromPEM(pemBytes) {
+			return fmt.Errorf("--cacert file %q contains no valid PEM certificates", caPath)
+		}
+		tlsCfg.RootCAs = pool
+	}
+	if cfg.Insecure {
+		tlsCfg.InsecureSkipVerify = true
+	}
+	tr.TLSClientConfig = tlsCfg
+	return nil
 }

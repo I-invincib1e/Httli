@@ -2,11 +2,14 @@ package client
 
 import (
 	"context"
+	"encoding/pem"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -502,5 +505,64 @@ func TestExecuteRequest_RedirectCredentialProtection(t *testing.T) {
 	}
 	if shouldStripRedirectCredentials([]*http.Request{{URL: httpsOrigin}}, &http.Request{URL: httpsSameDefaultPort}) {
 		t.Error("expected https://api.example.com -> https://api.example.com:443 to remain same-origin")
+	}
+}
+
+func TestExecuteRequest_TLSInsecureAndCACert(t *testing.T) {
+	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(200)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer tlsSrv.Close()
+
+	// 1. Default system roots reject untrusted test server cert
+	defaultCfg := makeConfig(tlsSrv.URL)
+	if _, err := ExecuteRequest(defaultCfg); err == nil {
+		t.Fatal("expected TLS verification error without -k or --cacert")
+	}
+
+	// 2. -k / --insecure allows self-signed cert
+	insecureCfg := makeConfig(tlsSrv.URL)
+	insecureCfg.Insecure = true
+	resp, err := ExecuteRequest(insecureCfg)
+	if err != nil {
+		t.Fatalf("Insecure=true request failed: %v", err)
+	}
+	if resp.StatusCode != 200 {
+		t.Errorf("expected status 200, got %d", resp.StatusCode)
+	}
+
+	// 3. --cacert trusts custom CA PEM
+	tmpDir := t.TempDir()
+	caPath := filepath.Join(tmpDir, "router-ca.pem")
+	pemBytes := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: tlsSrv.Certificate().Raw})
+	if err := os.WriteFile(caPath, pemBytes, 0600); err != nil {
+		t.Fatal(err)
+	}
+	caCfg := makeConfig(tlsSrv.URL)
+	caCfg.CACert = caPath
+	resp, err = ExecuteRequest(caCfg)
+	if err != nil {
+		t.Fatalf("CACert request failed: %v", err)
+	}
+	if resp.StatusCode != 200 {
+		t.Errorf("expected status 200, got %d", resp.StatusCode)
+	}
+
+	// 4. Missing and invalid --cacert files fail with clear errors
+	missingCfg := makeConfig(tlsSrv.URL)
+	missingCfg.CACert = filepath.Join(tmpDir, "does-not-exist.pem")
+	if _, err := ExecuteRequest(missingCfg); err == nil || !strings.Contains(err.Error(), "failed to read --cacert") {
+		t.Errorf("expected --cacert read error, got %v", err)
+	}
+
+	badCAPath := filepath.Join(tmpDir, "bad.pem")
+	if err := os.WriteFile(badCAPath, []byte("not a pem"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	badCfg := makeConfig(tlsSrv.URL)
+	badCfg.CACert = badCAPath
+	if _, err := ExecuteRequest(badCfg); err == nil || !strings.Contains(err.Error(), "no valid PEM") {
+		t.Errorf("expected invalid PEM error, got %v", err)
 	}
 }
