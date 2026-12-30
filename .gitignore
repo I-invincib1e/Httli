@@ -45,3 +45,6 @@ Desktop.ini
 
 # Build
 /dist/
+
+# Parallel agent git worktrees
+/.worktrees/
