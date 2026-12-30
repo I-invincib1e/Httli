@@ -1,0 +1,11 @@
+{
+  "id": "env-staging-001",
+  "name": "Staging",
+  "values": [
+    { "key": "base_url", "value": "https://staging.example.com", "type": "default", "enabled": true },
+    { "key": "api_token", "value": "sk-staging-secret", "type": "secret", "enabled": true },
+    { "key": "x_admin_key", "value": "adm-staging-secret", "type": "default", "enabled": true },
+    { "key": "disabled_var", "value": "ignored", "type": "default", "enabled": false }
+  ],
+  "_postman_variable_scope": "environment"
+}

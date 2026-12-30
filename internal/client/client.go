@@ -14,7 +14,6 @@ import (
 	"mime"
 	"net/http"
 	"net/http/httptrace"
-	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -23,6 +22,7 @@ import (
 	"time"
 
 	"github.com/I-invincib1e/httli/internal/config"
+	"github.com/I-invincib1e/httli/internal/domain"
 )
 
 // Response holds the HTTP response data and protocol-specific timing metrics.
@@ -232,7 +232,8 @@ func executeRequestWithTransport(ctx context.Context, cfg *config.Config, cb *St
 			// Network or policy error — sanitize URL credentials before logging or returning
 			lastErr = config.SanitizeError(err)
 			var policyErr *config.PolicyError
-			if errors.As(err, &policyErr) {
+			var domPolicyErr *domain.PolicyError
+			if errors.As(err, &policyErr) || errors.As(err, &domPolicyErr) {
 				return nil, lastErr
 			}
 			if ctx.Err() != nil {
@@ -391,87 +392,6 @@ func closeBodyOnContextDone(ctx context.Context, body io.Closer) func() {
 		})
 		<-finished
 	}
-}
-
-func buildCheckRedirect(cfg *config.Config, allowedHosts string) func(req *http.Request, via []*http.Request) error {
-	if !cfg.FollowRedirects {
-		return func(req *http.Request, via []*http.Request) error {
-			return http.ErrUseLastResponse
-		}
-	}
-	return func(req *http.Request, via []*http.Request) error {
-		if len(via) >= 10 {
-			return fmt.Errorf("stopped after 10 redirects")
-		}
-		if allowedHosts != "" {
-			if err := config.CheckHostAllowed(req.URL.Host, allowedHosts); err != nil {
-				return err
-			}
-		}
-		if shouldStripRedirectCredentials(via, req) {
-			for k := range req.Header {
-				if config.IsSensitiveHeader(k) {
-					delete(req.Header, k)
-				}
-			}
-		}
-		return nil
-	}
-}
-
-func canonicalOrigin(u *url.URL) (scheme, host, port string) {
-	if u == nil {
-		return "", "", ""
-	}
-	scheme = strings.ToLower(strings.TrimSpace(u.Scheme))
-	host = strings.ToLower(strings.TrimSpace(u.Hostname()))
-	port = u.Port()
-	if port == "" {
-		switch scheme {
-		case "http":
-			port = "80"
-		case "https":
-			port = "443"
-		}
-	}
-	return scheme, host, port
-}
-
-func isSameOrigin(a, b *url.URL) bool {
-	if a == nil || b == nil {
-		return false
-	}
-	sa, ha, pa := canonicalOrigin(a)
-	sb, hb, pb := canonicalOrigin(b)
-	return sa != "" && ha != "" && sa == sb && ha == hb && pa == pb
-}
-
-func isSchemeDowngrade(prev, next *url.URL) bool {
-	if prev == nil || next == nil {
-		return true
-	}
-	return strings.EqualFold(prev.Scheme, "https") && strings.EqualFold(next.Scheme, "http")
-}
-
-func shouldStripRedirectCredentials(via []*http.Request, next *http.Request) bool {
-	if len(via) == 0 || next == nil || next.URL == nil {
-		return true
-	}
-	origin := via[0].URL
-	if !isSameOrigin(origin, next.URL) {
-		return true
-	}
-	prev := origin
-	for _, hop := range via[1:] {
-		if hop == nil || hop.URL == nil {
-			return true
-		}
-		if !isSameOrigin(origin, hop.URL) || isSchemeDowngrade(prev, hop.URL) {
-			return true
-		}
-		prev = hop.URL
-	}
-	return isSchemeDowngrade(prev, next.URL)
 }
 
 // calcDelay calculates the delay for a given retry attempt.
