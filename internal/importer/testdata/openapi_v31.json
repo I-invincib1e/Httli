@@ -1,0 +1,78 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Accounts Service",
+    "version": "2.0.0"
+  },
+  "servers": [
+    {
+      "url": "https://v31.example.com/api"
+    }
+  ],
+  "security": [
+    { "basicAuth": [] }
+  ],
+  "components": {
+    "securitySchemes": {
+      "basicAuth": {
+        "type": "http",
+        "scheme": "basic"
+      },
+      "customApiKey": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "X-Custom-Secret"
+      }
+    }
+  },
+  "paths": {
+    "/accounts/{account-id}": {
+      "patch": {
+        "tags": ["Accounts"],
+        "operationId": "updateAccount",
+        "parameters": [
+          {
+            "name": "account-id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": ["string", "null"] }
+          },
+          {
+            "name": "X-Session-Token",
+            "in": "header",
+            "example": "sess-leak",
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "sid",
+            "in": "cookie",
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "nickname": {
+                    "type": ["string", "null"],
+                    "example": "Rex"
+                  },
+                  "secret_token": {
+                    "type": "string",
+                    "example": "tok-leak-json"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": { "description": "Updated" }
+        }
+      }
+    }
+  }
+}

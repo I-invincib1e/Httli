@@ -1,0 +1,136 @@
+{
+  "info": {
+    "_postman_id": "11111111-2222-3333-4444-555555555555",
+    "name": "Acme Cloud API",
+    "description": "Sample Postman Collection v2.1 fixture",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "auth": {
+    "type": "bearer",
+    "bearer": [
+      { "key": "token", "value": "sk-collection-secret-123", "type": "string" }
+    ]
+  },
+  "variable": [
+    { "key": "base_url", "value": "https://api.example.com", "type": "string" },
+    { "key": "service_secret", "value": "raw-coll-secret", "type": "secret" },
+    { "key": "ignored_disabled", "value": "nope", "disabled": true }
+  ],
+  "item": [
+    {
+      "name": "Auth",
+      "item": [
+        {
+          "name": "Login",
+          "request": {
+            "method": "POST",
+            "auth": { "type": "noauth" },
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "X-Disabled", "value": "skip-me", "disabled": true }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"email\":\"alice@example.com\",\"password\":\"raw-login-password\",\"client_secret\":\"raw-client-secret\"}",
+              "options": { "raw": { "language": "json" } }
+            },
+            "url": "{{base_url}}/v1/auth/login"
+          }
+        },
+        {
+          "name": "Token Refresh",
+          "request": {
+            "method": "POST",
+            "auth": { "type": "noauth" },
+            "body": {
+              "mode": "urlencoded",
+              "urlencoded": [
+                { "key": "grant_type", "value": "refresh_token" },
+                { "key": "refresh_token", "value": "raw-refresh-tok" },
+                { "key": "skip_field", "value": "1", "disabled": true }
+              ]
+            },
+            "url": "{{base_url}}/v1/auth/token"
+          }
+        }
+      ]
+    },
+    {
+      "name": "Users",
+      "item": [
+        {
+          "name": "Admin",
+          "auth": {
+            "type": "apikey",
+            "apikey": [
+              { "key": "key", "value": "X-Admin-Key", "type": "string" },
+              { "key": "value", "value": "adm-raw-key-999", "type": "string" },
+              { "key": "in", "value": "header", "type": "string" }
+            ]
+          },
+          "item": [
+            {
+              "name": "Get User",
+              "request": {
+                "method": "GET",
+                "header": [
+                  { "key": "Private-Token", "value": "glpat-raw-777" }
+                ],
+                "url": {
+                  "raw": "https://api.example.com:8443/v1/users/:userId?include=profile&api_key=raw-query-secret",
+                  "protocol": "https",
+                  "host": ["api", "example", "com"],
+                  "port": "8443",
+                  "path": ["v1", "users", ":userId"],
+                  "query": [
+                    { "key": "include", "value": "profile" },
+                    { "key": "api_key", "value": "raw-query-secret" },
+                    { "key": "debug", "value": "true", "disabled": true }
+                  ],
+                  "variable": [
+                    { "key": "userId", "value": "usr_42" }
+                  ]
+                },
+                "description": { "content": "Fetch an admin user by ID" }
+              }
+            },
+            {
+              "name": "Update Basic",
+              "request": {
+                "method": "PUT",
+                "auth": {
+                  "type": "basic",
+                  "basic": [
+                    { "key": "username", "value": "alice" },
+                    { "key": "password", "value": "raw-basic-pass" }
+                  ]
+                },
+                "url": "https://u:rawurlpw@api.example.com/v1/basic"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Billing",
+      "auth": {
+        "type": "apikey",
+        "apikey": [
+          { "key": "key", "value": "billing_key", "type": "string" },
+          { "key": "value", "value": "bill-raw-secret", "type": "string" },
+          { "key": "in", "value": "query", "type": "string" }
+        ]
+      },
+      "item": [
+        {
+          "name": "List Invoices",
+          "request": {
+            "method": "GET",
+            "url": "https://api.example.com/v1/invoices"
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,106 @@
+openapi: "3.0.3"
+info:
+  title: Acme Inventory API
+  version: "1.0.0"
+servers:
+  - url: https://api.acme.example.com/v1
+    description: Production
+  - url: https://{env}.acme.example.com/v1
+    description: Regional
+    variables:
+      env:
+        default: staging
+        enum: [dev, staging, prod]
+security:
+  - bearerAuth: []
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+    apiKeyAuth:
+      type: apiKey
+      in: header
+      name: X-ACME-Key
+    oauthCC:
+      type: oauth2
+      flows:
+        clientCredentials:
+          tokenUrl: https://auth.acme.example.com/oauth/token
+          scopes:
+            "read:items": Read items
+            "write:items": Write items
+    mtlsAuth:
+      type: mutualTLS
+  schemas:
+    CreateItemInput:
+      type: object
+      properties:
+        title:
+          type: string
+          example: Widget
+        password:
+          type: string
+          example: hunter2-yaml
+  requestBodies:
+    CreateItemBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/CreateItemInput"
+paths:
+  /health:
+    get:
+      tags: [System]
+      operationId: getHealth
+      security: []
+      responses:
+        "200":
+          description: OK
+  /items/{itemId}:
+    parameters:
+      - name: itemId
+        in: path
+        required: true
+        schema:
+          type: string
+    get:
+      tags: [Inventory]
+      operationId: getItem
+      security:
+        - apiKeyAuth: []
+      parameters:
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 25
+        - name: api_key
+          in: query
+          example: sk-leak-query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Item details
+    post:
+      tags: [Inventory]
+      operationId: createItem
+      requestBody:
+        $ref: "#/components/requestBodies/CreateItemBody"
+      responses:
+        "201":
+          description: Created
+  /events/stream:
+    get:
+      tags: [Inventory]
+      operationId: streamEvents
+      responses:
+        "200":
+          description: Event stream
+          content:
+            text/event-stream:
+              schema:
+                type: string
