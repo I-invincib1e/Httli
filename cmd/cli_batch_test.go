@@ -1,0 +1,115 @@
+package cmd
+
+import (
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestCLI_RunAll_ResponseChaining(t *testing.T) {
+	for _, tc := range []struct {
+		name, wantStatus, wantError string
+		stepFlags, runFlags         []string
+		wantExit                    int
+	}{
+		{
+			name: "failed capture still publishes the response", wantStatus: "201",
+			stepFlags: []string{"--capture", "ROW_ID=.missing"},
+			runFlags:  []string{"--fail"}, wantError: "capture failed:", wantExit: 1,
+		},
+		{
+			name: "failed assertion preserves the last good response", wantStatus: "202",
+			stepFlags: []string{"--assert", "status=200"},
+			wantError: "assertion failed:", wantExit: 1,
+		},
+		{
+			name: "streamed JSON is available for assertions and captures", wantStatus: "201",
+			stepFlags: []string{"--stream", "--assert", ".id=11", "--capture", "ROW_ID=.id"},
+			runFlags:  []string{"--fail-fast"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			work, tmp := setupCLIWorkspace(t)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/first":
+					w.WriteHeader(202)
+					_, _ = io.WriteString(w, `{"id":7}`)
+				case "/step":
+					w.Header().Set("Content-Type", "application/x-ndjson")
+					w.WriteHeader(201)
+					_, _ = io.WriteString(w, "{\"id\":11}\n")
+				case "/check":
+					wantID := 11
+					if tc.wantStatus == "202" {
+						wantID = 7
+					}
+					var data struct{ ID int }
+					if json.NewDecoder(r.Body).Decode(&data) != nil || data.ID != wantID ||
+						r.Header.Get("X-Last") != tc.wantStatus ||
+						(tc.wantError == "" && r.Header.Get("X-Row") != "11") {
+						w.WriteHeader(400)
+						return
+					}
+					w.WriteHeader(204)
+				}
+			}))
+			defer srv.Close()
+			save := func(name, path string, flags ...string) {
+				t.Helper()
+				args := append([]string{"col", "save", name, "-u", srv.URL + path}, flags...)
+				if res := runCLI(t, work, tmp, nil, args...); res.ExitCode != 0 {
+					t.Fatalf("save %s failed: %s", name, res.Stderr)
+				}
+			}
+			save("01", "/first")
+			save("02", "/step", tc.stepFlags...)
+			checkFlags := []string{"-m", "POST", "-d", "{{HTTLI_LAST_JSON}}", "-H", "X-Last:{{HTTLI_LAST_STATUS}}"}
+			if tc.wantError == "" {
+				checkFlags = append(checkFlags, "-H", "X-Row:{{ROW_ID}}")
+			}
+			save("03", "/check", checkFlags...)
+			args := append([]string{"col", "run-all", "--format", "json", "-o", "body.bin"}, tc.runFlags...)
+			res := runCLI(t, work, tmp, nil, args...)
+			var rows []struct {
+				Status int    `json:"status_code"`
+				Mode   string `json:"stream_mode"`
+				Error  string
+			}
+			if err := json.Unmarshal([]byte(res.Stdout), &rows); err != nil || len(rows) != 3 || res.ExitCode != tc.wantExit {
+				t.Fatalf("run-all exit %d, expected %d and three results: %v, %s", res.ExitCode, tc.wantExit, err, res.Stderr)
+			}
+			if !strings.HasPrefix(rows[1].Error, tc.wantError) || rows[2].Status != 204 || rows[2].Error != "" {
+				t.Fatalf("unexpected batch rows: %+v", rows)
+			}
+			if tc.wantError == "" && (rows[1].Mode != "ndjson" || rows[1].Error != "") {
+				t.Fatalf("unexpected stream result: %+v", rows[1])
+			}
+			if _, err := os.Stat(filepath.Join(work, "body.bin")); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("run-all wrote a single-request output file: %v", err)
+			}
+		})
+	}
+}
+
+func TestCLI_RunAll_FailFastHTTPBeforeCapture(t *testing.T) {
+	work, tmp := setupCLIWorkspace(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(503)
+		_, _ = io.WriteString(w, "{}")
+	}))
+	defer srv.Close()
+	if r := runCLI(t, work, tmp, nil, "col", "save", "busy", "-u", srv.URL, "--capture", "ROW_ID=.id"); r.ExitCode != 0 {
+		t.Fatal(r.Stderr)
+	}
+	res := runCLI(t, work, tmp, nil, "col", "run-all", "--fail-fast")
+	if res.ExitCode != 22 || !strings.Contains(res.Stdout, "HTTP 503") {
+		t.Fatalf("expected fail-fast on HTTP 503, got exit %d: %s", res.ExitCode, res.Stdout)
+	}
+}
