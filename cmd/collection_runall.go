@@ -13,6 +13,7 @@ import (
 	"github.com/I-invincib1e/httli/internal/collections"
 	"github.com/I-invincib1e/httli/internal/config"
 	"github.com/I-invincib1e/httli/internal/conn"
+	"github.com/I-invincib1e/httli/internal/domain"
 	"github.com/I-invincib1e/httli/internal/output"
 	"github.com/I-invincib1e/httli/internal/runtime"
 	"github.com/I-invincib1e/httli/internal/styles"
@@ -47,6 +48,10 @@ func runCollectionAll(args []string) int {
 	prefix, flagArgs := config.SplitPositionalAndFlags(args)
 
 	policy := app.DefaultCLISecurityPolicy(app.DefaultCLIRole())
+	if strings.EqualFold(policy.Role, domain.RoleViewer) {
+		fmt.Fprintln(os.Stderr, "Error: role viewer cannot execute HTTP requests")
+		return 1
+	}
 	if !policy.AllowLocalFiles {
 		if err := checkLocalFileArgsBlocked(flagArgs); err != nil {
 			fmt.Fprintf(os.Stderr, "Error: %v\n", err)

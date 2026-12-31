@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/I-invincib1e/httli/internal/config"
+	"github.com/I-invincib1e/httli/internal/domain"
 	"github.com/I-invincib1e/httli/internal/storage"
 	"github.com/I-invincib1e/httli/internal/workspace"
 )
@@ -65,6 +66,12 @@ func saveHistory(entries []Entry) error {
 // Record appends a metadata-only entry to history (sliding window of maxHistory).
 // If cfg.NoHistory is true, nothing is recorded.
 func Record(cfg *config.Config, statusCode int, durationMs int64) {
+	RecordWithScrubber(cfg, statusCode, durationMs, nil)
+}
+
+// RecordWithScrubber appends a metadata-only entry to history after sanitizing cfg.URL
+// and applying scrubber (when non-nil) to scrub exact secret values from path segments or query params.
+func RecordWithScrubber(cfg *config.Config, statusCode int, durationMs int64, scrubber domain.SecretScrubber) {
 	if cfg == nil || cfg.NoHistory {
 		return
 	}
@@ -72,10 +79,14 @@ func Record(cfg *config.Config, statusCode int, durationMs int64) {
 	if err := storage.EnsureDir(path); err != nil {
 		return
 	}
+	safeURL := config.SanitizeURL(cfg.URL)
+	if scrubber != nil {
+		safeURL = scrubber.ScrubString(safeURL)
+	}
 	entry := Entry{
 		Timestamp:  time.Now().Format(time.RFC3339),
 		Method:     cfg.Method,
-		URL:        config.SanitizeURL(cfg.URL),
+		URL:        safeURL,
 		Status:     statusCode,
 		DurationMs: durationMs,
 	}

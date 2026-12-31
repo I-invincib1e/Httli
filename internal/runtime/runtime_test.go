@@ -621,3 +621,140 @@ func TestConfigOverridesAndRequestDataHydration(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateProfileTLS(t *testing.T) {
+	envWithSecret := NewEnvScope(domain.SecurityPolicy{AllowInsecureTLS: true})
+	envWithSecret.SetEnvVar("CONN_TOK", "conn_secret_val", true)
+
+	// 1. prof.TLS.Insecure denied when AllowInsecureTLS=false (even if cfg.Insecure=false)
+	noInsecureCtx := NewContext(WithPolicy(domain.SecurityPolicy{
+		Role:             domain.RoleOwner,
+		AllowInsecureTLS: false,
+	}))
+	if err := ValidateProfileTLS(noInsecureCtx, &config.Config{Method: "GET", URL: "https://api.example.com"}, &domain.TLSProfile{
+		Insecure: true,
+	}); !IsPolicyError(err) {
+		t.Fatalf("expected PolicyError for TLSProfile.Insecure when AllowInsecureTLS=false, got %v", err)
+	}
+
+	// 2. prof.TLS.Insecure denied for non-admin/non-owner on secret-bearing requests
+	editorCtx := NewContext(
+		WithPolicy(domain.SecurityPolicy{
+			Role:                    domain.RoleEditor,
+			AllowInsecureTLS:        true,
+			AllowPrivilegedMutators: true,
+			AllowLocalFiles:         false,
+		}),
+		WithEnv(envWithSecret),
+	)
+	if err := ValidateProfileTLS(editorCtx, &config.Config{
+		Method:  "GET",
+		URL:     "https://api.example.com",
+		Headers: map[string]string{"Authorization": "Bearer {{CONN_TOK}}"},
+	}, &domain.TLSProfile{Insecure: true}); !IsPolicyError(err) {
+		t.Fatalf("expected PolicyError for editor TLSProfile.Insecure on secret-bearing request, got %v", err)
+	}
+
+	// 3. Allowed for editor on non-secret request with in-memory CACertPEM when AllowLocalFiles=false
+	if err := ValidateProfileTLS(editorCtx, &config.Config{
+		Method: "GET",
+		URL:    "https://api.example.com/health",
+	}, &domain.TLSProfile{
+		Insecure:  true,
+		CACertPEM: []byte("-----BEGIN CERTIFICATE-----\nMII...\n-----END CERTIFICATE-----\n"),
+	}); err != nil {
+		t.Fatalf("expected non-secret TLSProfile with CACertPEM to be allowed, got %v", err)
+	}
+
+	// 4. Local file paths in TLSProfile blocked when AllowLocalFiles=false
+	for _, tp := range []*domain.TLSProfile{
+		{CACert: "/etc/ssl/ca.pem"},
+		{ClientCert: "/etc/ssl/client.crt"},
+		{ClientKey: "/etc/ssl/client.key"},
+	} {
+		if err := ValidateProfileTLS(editorCtx, &config.Config{Method: "GET", URL: "https://api.example.com"}, tp); !IsPolicyError(err) {
+			t.Fatalf("expected PolicyError for local TLS file path %+v when AllowLocalFiles=false, got %v", tp, err)
+		}
+	}
+
+	// 5. Admin allowed TLSProfile.Insecure on secret-bearing request
+	adminCtx := NewContext(
+		WithPolicy(domain.SecurityPolicy{
+			Role:             domain.RoleAdmin,
+			AllowInsecureTLS: true,
+		}),
+		WithEnv(envWithSecret),
+	)
+	if err := ValidateProfileTLS(adminCtx, &config.Config{
+		Method:      "GET",
+		URL:         "https://api.example.com",
+		BearerToken: "secret",
+	}, &domain.TLSProfile{Insecure: true}); err != nil {
+		t.Fatalf("expected admin TLSProfile.Insecure on secret request to succeed, got %v", err)
+	}
+}
+
+func TestConfigFromRequestDataAndOverrides_TimeoutFlagTracking(t *testing.T) {
+	// Without TimeoutStr: defaults to 30s and HasFlag("timeout") is false
+	noTimeoutCfg, err := ConfigFromRequestData(domain.RequestData{
+		Method: "GET",
+		URL:    "https://api.example.com/items",
+	})
+	if err != nil {
+		t.Fatalf("ConfigFromRequestData failed: %v", err)
+	}
+	if noTimeoutCfg.Timeout != 30*time.Second {
+		t.Fatalf("expected default 30s timeout, got %s", noTimeoutCfg.Timeout)
+	}
+	if noTimeoutCfg.HasFlag("timeout") {
+		t.Fatal("expected HasFlag(\"timeout\") == false when TimeoutStr is empty")
+	}
+
+	// With TimeoutStr: parses duration and marks HasFlag("timeout") == true
+	withTimeoutCfg, err := ConfigFromRequestData(domain.RequestData{
+		Method:     "GET",
+		URL:        "https://api.example.com/items",
+		TimeoutStr: "12s",
+	})
+	if err != nil {
+		t.Fatalf("ConfigFromRequestData failed: %v", err)
+	}
+	if withTimeoutCfg.Timeout != 12*time.Second || !withTimeoutCfg.HasFlag("timeout") {
+		t.Fatalf("expected 12s timeout with HasFlag(\"timeout\")=true, got %s / %v", withTimeoutCfg.Timeout, withTimeoutCfg.HasFlag("timeout"))
+	}
+
+	// ApplyOverrides with safe.Timeout marks HasFlag("timeout") == true
+	runnerCtx := NewContext(WithPolicy(domain.SecurityPolicy{Role: domain.RoleRunner}))
+	appliedSafe := CloneConfig(noTimeoutCfg)
+	if err := ApplyOverrides(runnerCtx, appliedSafe, &domain.SafeOverrides{Timeout: 5 * time.Second}, nil); err != nil {
+		t.Fatalf("ApplyOverrides failed: %v", err)
+	}
+	if appliedSafe.Timeout != 5*time.Second || !appliedSafe.HasFlag("timeout") {
+		t.Fatalf("expected 5s timeout with HasFlag(\"timeout\")=true, got %s / %v", appliedSafe.Timeout, appliedSafe.HasFlag("timeout"))
+	}
+
+	// ApplyConfigOverrides without -t preserves HasFlag("timeout") == false; with -t marks true
+	noTimeoutRunCfg, err := config.ParseFlagsNoEnv([]string{"--format", "json"})
+	if err != nil {
+		t.Fatalf("ParseFlagsNoEnv failed: %v", err)
+	}
+	appliedNoCLI := CloneConfig(noTimeoutCfg)
+	if err := ApplyConfigOverrides(runnerCtx, appliedNoCLI, noTimeoutRunCfg); err != nil {
+		t.Fatalf("ApplyConfigOverrides failed: %v", err)
+	}
+	if appliedNoCLI.HasFlag("timeout") {
+		t.Fatal("expected HasFlag(\"timeout\") == false when neither saved request nor CLI set timeout")
+	}
+
+	withTimeoutRunCfg, err := config.ParseFlagsNoEnv([]string{"-t", "7s"})
+	if err != nil {
+		t.Fatalf("ParseFlagsNoEnv failed: %v", err)
+	}
+	appliedWithCLI := CloneConfig(noTimeoutCfg)
+	if err := ApplyConfigOverrides(runnerCtx, appliedWithCLI, withTimeoutRunCfg); err != nil {
+		t.Fatalf("ApplyConfigOverrides failed: %v", err)
+	}
+	if appliedWithCLI.Timeout != 7*time.Second || !appliedWithCLI.HasFlag("timeout") {
+		t.Fatalf("expected 7s timeout with HasFlag(\"timeout\")=true, got %s / %v", appliedWithCLI.Timeout, appliedWithCLI.HasFlag("timeout"))
+	}
+}

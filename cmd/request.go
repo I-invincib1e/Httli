@@ -9,6 +9,7 @@ import (
 
 	"github.com/I-invincib1e/httli/internal/app"
 	"github.com/I-invincib1e/httli/internal/config"
+	"github.com/I-invincib1e/httli/internal/domain"
 	"github.com/I-invincib1e/httli/internal/runtime"
 	"github.com/I-invincib1e/httli/internal/workspace"
 )
@@ -31,6 +32,18 @@ var RequestSendCmd = &Command{
 		}
 
 		policy := app.DefaultCLISecurityPolicy(app.DefaultCLIRole())
+		if strings.EqualFold(policy.Role, domain.RoleViewer) {
+			return &domain.PolicyError{
+				Code: "VIEWER_EXECUTION_DENIED",
+				Err:  fmt.Errorf("role viewer cannot execute HTTP requests"),
+			}
+		}
+		if !policy.AllowPrivilegedMutators {
+			return &domain.PolicyError{
+				Code: "MUTATORS_DENIED",
+				Err:  fmt.Errorf("role %s cannot execute ad-hoc requests (use saved collections via 'httli col run')", policy.Role),
+			}
+		}
 		if !policy.AllowLocalFiles {
 			if err := checkLocalFileArgsBlocked(parseArgs); err != nil {
 				return err

@@ -53,6 +53,7 @@ func ApplySafeOverrides(cfg *config.Config, safe *domain.SafeOverrides) error {
 	}
 	if safe.Timeout > 0 {
 		cfg.Timeout = safe.Timeout
+		setConfigFlag(cfg, "timeout")
 	}
 	return nil
 }
@@ -225,7 +226,7 @@ func SplitConfigOverrides(runCfg *config.Config) (domain.SafeOverrides, domain.P
 		return safe, mut
 	}
 
-	if len(runCfg.SetFlags) > 0 {
+	if runCfg.SetFlags != nil {
 		if runCfg.HasFlag("format") {
 			safe.Format = runCfg.Format
 		}
@@ -371,7 +372,7 @@ func ApplyConfigOverrides(ctx *Context, cfg *config.Config, runCfg *config.Confi
 
 	// Handle additional CLI flags outside SafeOverrides / PrivilegedMutators.
 	hasExtraPrivileged := false
-	if len(runCfg.SetFlags) > 0 {
+	if runCfg.SetFlags != nil {
 		hasExtraPrivileged = runCfg.HasFlag("bearer") ||
 			runCfg.HasFlag("auth") ||
 			runCfg.HasFlag("file") ||
@@ -418,7 +419,13 @@ func ApplyConfigOverrides(ctx *Context, cfg *config.Config, runCfg *config.Confi
 		}
 	}
 
-	if len(runCfg.SetFlags) > 0 {
+	if runCfg.SetFlags != nil {
+		if runCfg.HasFlag("timeout") {
+			setConfigFlag(cand, "timeout")
+			if runCfg.Timeout == 0 {
+				cand.Timeout = 0
+			}
+		}
 		if runCfg.HasFlag("bearer") {
 			cand.BearerToken = runCfg.BearerToken
 		}
@@ -595,6 +602,7 @@ func ConfigFromRequestData(req domain.RequestData) (*config.Config, error) {
 			return nil, fmt.Errorf("%w: invalid request timeout %q: %v", domain.ErrValidation, req.TimeoutStr, err)
 		}
 		cfg.Timeout = d
+		setConfigFlag(cfg, "timeout")
 	}
 	if req.IdleTimeoutStr != "" {
 		d, err := time.ParseDuration(req.IdleTimeoutStr)
@@ -635,6 +643,16 @@ func CloneConfig(cfg *config.Config) *config.Config {
 	}
 	cp.Order = copyIntPtr(cfg.Order)
 	return &cp
+}
+
+func setConfigFlag(cfg *config.Config, name string) {
+	if cfg == nil || name == "" {
+		return
+	}
+	if cfg.SetFlags == nil {
+		cfg.SetFlags = make(map[string]bool)
+	}
+	cfg.SetFlags[name] = true
 }
 
 func copyIntPtr(p *int) *int {

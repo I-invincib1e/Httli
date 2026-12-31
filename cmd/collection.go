@@ -9,6 +9,7 @@ import (
 	"github.com/I-invincib1e/httli/internal/app"
 	"github.com/I-invincib1e/httli/internal/collections"
 	"github.com/I-invincib1e/httli/internal/config"
+	"github.com/I-invincib1e/httli/internal/domain"
 	"github.com/I-invincib1e/httli/internal/output"
 	"github.com/I-invincib1e/httli/internal/runtime"
 	"github.com/I-invincib1e/httli/internal/styles"
@@ -134,6 +135,12 @@ var CollectionRunCmd = &Command{
 		}
 
 		policy := app.DefaultCLISecurityPolicy(app.DefaultCLIRole())
+		if strings.EqualFold(policy.Role, domain.RoleViewer) && !remoteOpts.Remote {
+			return &domain.PolicyError{
+				Code: "VIEWER_EXECUTION_DENIED",
+				Err:  fmt.Errorf("role viewer cannot execute HTTP requests"),
+			}
+		}
 		if !policy.AllowLocalFiles {
 			if err := checkLocalFileArgsBlocked(flagArgs); err != nil {
 				return err

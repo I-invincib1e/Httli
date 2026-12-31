@@ -113,7 +113,7 @@ func (c *Config) HasFlag(name string) bool {
 // ApplyOverrides copies runtime override flags from a parsed runCfg onto a loaded config.
 // When runCfg.SetFlags is populated (from ParseFlags), only explicitly passed flags override c.
 func (c *Config) ApplyOverrides(runCfg *Config) {
-	if len(runCfg.SetFlags) > 0 {
+	if runCfg.SetFlags != nil {
 		if runCfg.HasFlag("ignore-missing-env") {
 			c.IgnoreMissingEnv = runCfg.IgnoreMissingEnv
 		}

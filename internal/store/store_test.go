@@ -579,3 +579,139 @@ func TestAuditLoggerConcurrencyAndPermissions(t *testing.T) {
 		t.Fatal("audit log contains unscrubbed secret")
 	}
 }
+
+func TestPutEnvVarsAtomicBatchRollback(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	vault, err := NewVault(mustTestKey(t))
+	if err != nil {
+		t.Fatalf("NewVault: %v", err)
+	}
+	st, err := NewBoltStore(filepath.Join(dir, "atomic.db"), vault, nil)
+	if err != nil {
+		t.Fatalf("NewBoltStore: %v", err)
+	}
+	defer st.Close()
+
+	if err := st.CreateWorkspace(ctx, domain.Workspace{ID: "ws_batch", Slug: "batch", Name: "Batch"}); err != nil {
+		t.Fatalf("CreateWorkspace: %v", err)
+	}
+	if err := st.PutEnvVar(ctx, domain.EnvVarRecord{
+		WorkspaceID: "ws_batch",
+		EnvName:     "dev",
+		Scope:       domain.ScopeShared,
+		Key:         "EXISTING_KEY",
+		IsSecret:    true,
+		PlainValue:  "initial-secret",
+	}); err != nil {
+		t.Fatalf("seed PutEnvVar: %v", err)
+	}
+
+	// Batch with 2 new keys + 1 stale-version existing key must atomically roll back on ErrConflict.
+	err = st.PutEnvVars(ctx, []domain.EnvVarRecord{
+		{
+			WorkspaceID: "ws_batch", EnvName: "dev", Scope: domain.ScopeShared,
+			Key: "NEW_KEY_1", IsSecret: true, PlainValue: "secret-1",
+		},
+		{
+			WorkspaceID: "ws_batch", EnvName: "dev", Scope: domain.ScopeShared,
+			Key: "NEW_KEY_2", IsSecret: false, PlainValue: "plain-2",
+		},
+		{
+			WorkspaceID: "ws_batch", EnvName: "dev", Scope: domain.ScopeShared,
+			Key: "EXISTING_KEY", IsSecret: true, PlainValue: "updated-secret", Version: 99,
+		},
+	})
+	if !errors.Is(err, domain.ErrConflict) {
+		t.Fatalf("expected ErrConflict on stale batch item, got %v", err)
+	}
+
+	// Verify zero partial commits occurred.
+	if _, err := st.GetEnvVar(ctx, "ws_batch", "dev", domain.ScopeShared, "", "NEW_KEY_1"); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("NEW_KEY_1 must not be committed on rollback, got err=%v", err)
+	}
+	if _, err := st.GetEnvVar(ctx, "ws_batch", "dev", domain.ScopeShared, "", "NEW_KEY_2"); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("NEW_KEY_2 must not be committed on rollback, got err=%v", err)
+	}
+	existing, err := st.GetEnvVar(ctx, "ws_batch", "dev", domain.ScopeShared, "", "EXISTING_KEY")
+	if err != nil || existing.PlainValue != "initial-secret" || existing.Version != 1 {
+		t.Fatalf("EXISTING_KEY altered on rollback: got %+v err=%v", existing, err)
+	}
+
+	// Matching version succeeds atomically.
+	err = st.PutEnvVars(ctx, []domain.EnvVarRecord{
+		{
+			WorkspaceID: "ws_batch", EnvName: "dev", Scope: domain.ScopeShared,
+			Key: "NEW_KEY_1", IsSecret: true, PlainValue: "secret-1",
+		},
+		{
+			WorkspaceID: "ws_batch", EnvName: "dev", Scope: domain.ScopeShared,
+			Key: "EXISTING_KEY", IsSecret: true, PlainValue: "updated-secret", Version: 1,
+		},
+	})
+	if err != nil {
+		t.Fatalf("PutEnvVars valid batch failed: %v", err)
+	}
+	gotNew, err := st.GetEnvVar(ctx, "ws_batch", "dev", domain.ScopeShared, "", "NEW_KEY_1")
+	if err != nil || gotNew.PlainValue != "secret-1" || gotNew.Version != 1 {
+		t.Fatalf("NEW_KEY_1 after commit: got %+v err=%v", gotNew, err)
+	}
+	gotUpd, err := st.GetEnvVar(ctx, "ws_batch", "dev", domain.ScopeShared, "", "EXISTING_KEY")
+	if err != nil || gotUpd.PlainValue != "updated-secret" || gotUpd.Version != 2 {
+		t.Fatalf("EXISTING_KEY after commit: got %+v err=%v", gotUpd, err)
+	}
+}
+
+func TestBoltStoreExternalAuditLoggerClose(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	vault, err := NewVault(mustTestKey(t))
+	if err != nil {
+		t.Fatalf("NewVault: %v", err)
+	}
+
+	// Nil AuditLogger Close must be safe.
+	var nilLogger *AuditLogger
+	if err := nilLogger.Close(); err != nil {
+		t.Fatalf("nil AuditLogger.Close: %v", err)
+	}
+
+	// External AuditLogger: BoltStore.Close() leaves external logger open for owner; double Close is idempotent.
+	extPath := filepath.Join(dir, "ext-audit.jsonl")
+	extAudit, err := NewAuditLogger(extPath)
+	if err != nil {
+		t.Fatalf("NewAuditLogger: %v", err)
+	}
+	stExt, err := NewBoltStore(filepath.Join(dir, "ext.db"), vault, extAudit)
+	if err != nil {
+		t.Fatalf("NewBoltStore external audit: %v", err)
+	}
+	if err := stExt.AppendAudit(ctx, domain.AuditEvent{WorkspaceID: "ws1", Action: "a1", Outcome: "success"}); err != nil {
+		t.Fatalf("AppendAudit: %v", err)
+	}
+	if err := stExt.Close(); err != nil {
+		t.Fatalf("BoltStore.Close: %v", err)
+	}
+	if err := extAudit.Append(ctx, domain.AuditEvent{WorkspaceID: "ws1", Action: "a2", Outcome: "success"}); err != nil {
+		t.Fatalf("external AuditLogger should remain open after BoltStore.Close: %v", err)
+	}
+	if err := extAudit.Close(); err != nil {
+		t.Fatalf("extAudit.Close: %v", err)
+	}
+	if err := extAudit.Close(); err != nil {
+		t.Fatalf("idempotent second extAudit.Close: %v", err)
+	}
+
+	// Owned AuditLogger (nil passed): BoltStore.Close() closes owned logger cleanly.
+	stOwned, err := NewBoltStore(filepath.Join(dir, "owned.db"), vault, nil)
+	if err != nil {
+		t.Fatalf("NewBoltStore owned audit: %v", err)
+	}
+	ownedAudit := stOwned.AuditLogger()
+	if err := stOwned.Close(); err != nil {
+		t.Fatalf("BoltStore.Close owned: %v", err)
+	}
+	if err := ownedAudit.Append(ctx, domain.AuditEvent{WorkspaceID: "ws1", Action: "a3", Outcome: "success"}); err == nil {
+		t.Fatal("expected owned AuditLogger to be closed after BoltStore.Close")
+	}
+}

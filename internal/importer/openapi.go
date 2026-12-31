@@ -695,7 +695,7 @@ func buildOpenAPIOperation(
 				continue
 			}
 			val := extractParamValue(rawDoc, p)
-			if config.IsSensitiveHeader(p.Name) || val == "" {
+			if isSensitiveImporterHeader(p.Name) || val == "" {
 				val = "{{" + toEnvVarName(p.Name) + "}}"
 			}
 			config.SetHeaderCaseInsensitive(headers, p.Name, val)

@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/I-invincib1e/httli/internal/config"
+	"github.com/I-invincib1e/httli/internal/redact"
 )
 
 func setupLocalHistoryDir(t *testing.T) string {
@@ -133,5 +134,47 @@ func TestGetAndClear(t *testing.T) {
 	// Clear should be idempotent
 	if err := Clear(); err != nil {
 		t.Fatalf("second Clear() failed: %v", err)
+	}
+}
+
+func TestRecordWithScrubber_PathAndUnlistedQuerySecrets(t *testing.T) {
+	histFile := setupLocalHistoryDir(t)
+
+	pathSecret := "botsecret_token_987654"
+	querySecret := "unlisted_k_secret_12345"
+	scrubber := redact.NewScrubber(redact.SecretProviderFunc(func() []string {
+		return []string{pathSecret, querySecret}
+	}))
+
+	cfg := &config.Config{
+		Method: "GET",
+		URL:    "https://api.telegram.org/" + pathSecret + "/getMe?k=" + querySecret + "&page=1&api_key=known_param_secret",
+	}
+
+	RecordWithScrubber(cfg, 200, 33, scrubber)
+
+	rawBytes, err := os.ReadFile(histFile)
+	if err != nil {
+		t.Fatalf("read history.json: %v", err)
+	}
+	raw := string(rawBytes)
+
+	for _, leaked := range []string{pathSecret, querySecret, "known_param_secret"} {
+		if strings.Contains(raw, leaked) {
+			t.Fatalf("history.json leaked secret %q:\n%s", leaked, raw)
+		}
+	}
+
+	var entries []Entry
+	if err := json.Unmarshal(rawBytes, &entries); err != nil {
+		t.Fatalf("unmarshal history.json: %v", err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("expected 1 history entry, got %d", len(entries))
+	}
+	gotURL := entries[0].URL
+	wantURL := "https://api.telegram.org/[REDACTED]/getMe?k=[REDACTED]&page=1&api_key=REDACTED"
+	if gotURL != wantURL {
+		t.Fatalf("scrubbed history URL = %q, want %q", gotURL, wantURL)
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -457,6 +458,11 @@ func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if req.TTLSeconds < 0 {
+		s.writeError(w, http.StatusBadRequest, "bad_request", "ttl_seconds must be non-negative")
+		return
+	}
+
 	var expiresIn time.Duration
 	if strings.TrimSpace(req.ExpiresIn) != "" {
 		d, err := time.ParseDuration(strings.TrimSpace(req.ExpiresIn))
@@ -466,6 +472,10 @@ func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 		}
 		expiresIn = d
 	} else if req.TTLSeconds > 0 {
+		if req.TTLSeconds > math.MaxInt64/int64(time.Second) {
+			s.writeError(w, http.StatusBadRequest, "bad_request", "ttl_seconds exceeds maximum duration")
+			return
+		}
 		expiresIn = time.Duration(req.TTLSeconds) * time.Second
 	}
 
@@ -767,6 +777,10 @@ type putSecretsRequest struct {
 	Version     int64           `json:"version,omitempty"`
 }
 
+type envVarBatchPutter interface {
+	PutEnvVars(ctx context.Context, vars []domain.EnvVarRecord) error
+}
+
 func (s *Server) handlePutSecrets(w http.ResponseWriter, r *http.Request, wsIDOrSlug, envName string) {
 	if envName == "*" {
 		s.writeError(w, http.StatusBadRequest, "bad_request", "wildcard environment is not valid for secrets")
@@ -912,13 +926,48 @@ func (s *Server) handlePutSecrets(w http.ResponseWriter, r *http.Request, wsIDOr
 		keys = append(keys, key)
 	}
 
-	masked := make([]domain.MaskedEnvVar, 0, len(records))
-	for _, rec := range records {
-		if err := s.store.PutEnvVar(r.Context(), rec); err != nil {
+	if bp, ok := s.store.(envVarBatchPutter); ok {
+		if err := bp.PutEnvVars(r.Context(), records); err != nil {
 			status, code := mapDomainError(err)
+			s.emitAudit(r.Context(), domain.AuditEvent{
+				WorkspaceID:  ws.ID,
+				EnvName:      envName,
+				ActorUserID:  actor.UserID,
+				ActorTokenID: actor.TokenID,
+				Action:       "secret.write",
+				TargetType:   "env_var",
+				TargetID:     strings.Join(keys, ","),
+				StatusCode:   status,
+				RemoteIP:     s.clientIP(r),
+				Outcome:      "error",
+			})
 			s.writeError(w, status, code, s.scrubErrMsg(err))
 			return
 		}
+	} else {
+		for _, rec := range records {
+			if err := s.store.PutEnvVar(r.Context(), rec); err != nil {
+				status, code := mapDomainError(err)
+				s.emitAudit(r.Context(), domain.AuditEvent{
+					WorkspaceID:  ws.ID,
+					EnvName:      envName,
+					ActorUserID:  actor.UserID,
+					ActorTokenID: actor.TokenID,
+					Action:       "secret.write",
+					TargetType:   "env_var",
+					TargetID:     rec.Key,
+					StatusCode:   status,
+					RemoteIP:     s.clientIP(r),
+					Outcome:      "error",
+				})
+				s.writeError(w, status, code, s.scrubErrMsg(err))
+				return
+			}
+		}
+	}
+
+	masked := make([]domain.MaskedEnvVar, 0, len(records))
+	for _, rec := range records {
 		masked = append(masked, maskEnvVar(rec, s.scrubber))
 	}
 
@@ -1041,6 +1090,10 @@ type runHTTPRequest struct {
 	Capture         []string                   `json:"capture,omitempty"`
 }
 
+// hasPrivilegedMutators reports whether the caller included any request-altering override
+// (either nested under Mutators or as top-level fields). Runner roles are blocked (403)
+// when any mutator is supplied; domain.Runner always executes immutable saved collection requests
+// carrying only SafeOverrides.
 func (r runHTTPRequest) hasPrivilegedMutators() bool {
 	if r.Method != nil || r.URL != nil || len(r.Headers) > 0 || r.Body != nil ||
 		r.AllowedHosts != nil || r.Env != nil || r.Insecure != nil ||
@@ -1533,6 +1586,8 @@ func mapDomainError(err error) (status int, code string) {
 		return http.StatusNotFound, "not_found"
 	case errors.Is(err, domain.ErrConflict):
 		return http.StatusConflict, "conflict"
+	case errors.Is(err, auth.ErrOIDCStateCapacity):
+		return http.StatusTooManyRequests, "too_many_requests"
 	case errors.Is(err, domain.ErrValidation):
 		return http.StatusBadRequest, "bad_request"
 	default:

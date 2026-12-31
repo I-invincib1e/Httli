@@ -192,10 +192,10 @@ func requestDataToConfig(req RequestData) *config.Config {
 		Conn:            req.Connection,
 		Timeout:         30 * time.Second, // safe default
 	}
-	// Parse stored timeout string (e.g. "10s", "1m")
 	if req.TimeoutStr != "" {
 		if d, err := time.ParseDuration(req.TimeoutStr); err == nil {
 			cfg.Timeout = d
+			cfg.SetFlags = map[string]bool{"timeout": true}
 		}
 	}
 	if req.IdleTimeoutStr != "" {
@@ -339,7 +339,7 @@ func UpdateRequest(rawName string, cfg *config.Config) error {
 		}
 
 		var rd RequestData
-		if len(cfg.SetFlags) > 0 {
+		if cfg.SetFlags != nil {
 			merged := requestDataToConfig(existing)
 			merged.ApplyOverrides(cfg)
 			rd = configToRequestData(merged)

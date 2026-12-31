@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/I-invincib1e/httli/internal/collections"
@@ -58,6 +59,7 @@ type LocalStore struct {
 
 	mu            sync.RWMutex
 	secretValues  map[string]struct{}
+	secretVer     atomic.Uint64
 	cachedEnvVars map[string][]domain.EnvVarRecord
 }
 
@@ -173,7 +175,13 @@ func (s *LocalStore) PreloadEnv(envName string) error {
 			s.secretValues[rec.PlainValue] = struct{}{}
 		}
 	}
+	s.secretVer.Add(1)
 	return nil
+}
+
+// SecretVersion returns a monotonic revision counter for redact.Scrubber cache invalidation.
+func (s *LocalStore) SecretVersion() uint64 {
+	return s.secretVer.Load()
 }
 
 // SecretValues implements redact.SecretProvider by returning all non-empty tracked secret values.
@@ -413,6 +421,14 @@ func (s *LocalStore) GetCollectionRequest(_ context.Context, workspaceID, collec
 		if rd, ok := col.Requests[key]; ok {
 			cp := rd
 			return &cp, nil
+		}
+	}
+	for existingKey, rd := range col.Requests {
+		for _, key := range candidates {
+			if strings.EqualFold(existingKey, key) {
+				cp := rd
+				return &cp, nil
+			}
 		}
 	}
 	return nil, domain.ErrNotFound

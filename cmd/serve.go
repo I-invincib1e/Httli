@@ -6,7 +6,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"net/netip"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -87,13 +86,9 @@ Requires HTTLI_MASTER_KEY (32-byte hex or base64 key) on startup.`,
 			return err
 		}
 
-		var allowedCIDRs []netip.Prefix
-		for _, raw := range cidrStrings {
-			p, err := netip.ParsePrefix(strings.TrimSpace(raw))
-			if err != nil {
-				return fmt.Errorf("invalid --allow-cidr %q: %w", raw, err)
-			}
-			allowedCIDRs = append(allowedCIDRs, p)
+		allowedCIDRs, err := parseAllowedCIDRs(cidrStrings)
+		if err != nil {
+			return err
 		}
 
 		bs, vault, err := openServerBoltStore(*dbPath, *auditPath)
@@ -101,6 +96,9 @@ Requires HTTLI_MASTER_KEY (32-byte hex or base64 key) on startup.`,
 			return err
 		}
 		defer bs.Close()
+		if al := bs.AuditLogger(); al != nil {
+			defer al.Close()
+		}
 
 		scrubber := redact.NewScrubber(nil)
 		if bs.AuditLogger() != nil {
@@ -226,14 +224,16 @@ func maybeBootstrapServer(ctx context.Context, bs *store.BoltStore, authSvc *aut
 		}
 		if adminUser != nil && ws != nil {
 			now := time.Now().UTC()
-			_ = bs.SetEnvMembership(ctx, domain.EnvMembership{
+			if err := bs.SetEnvMembership(ctx, domain.EnvMembership{
 				WorkspaceID: ws.ID,
 				UserID:      adminUser.ID,
 				EnvName:     "*",
 				Role:        domain.RoleOwner,
 				CreatedAt:   now,
 				UpdatedAt:   now,
-			})
+			}); err != nil {
+				return fmt.Errorf("grant owner membership to bootstrap admin %q: %w", adminUser.Username, err)
+			}
 		}
 	}
 	return nil

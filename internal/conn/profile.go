@@ -456,6 +456,9 @@ func joinConnectionBaseAndPath(baseURL, relPath string) (string, error) {
 	joined := *base
 	if ref.Path != "" {
 		cleanSuffix := path.Clean("/" + strings.TrimLeft(ref.Path, "/"))
+		if strings.HasSuffix(ref.Path, "/") && cleanSuffix != "/" {
+			cleanSuffix += "/"
+		}
 		basePath := strings.TrimRight(base.Path, "/")
 		if cleanSuffix == "/" {
 			if basePath != "" {

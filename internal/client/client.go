@@ -163,8 +163,12 @@ func executeRequestWithTransport(ctx context.Context, cfg *config.Config, cb *St
 func executeRequestWithOptions(ctx context.Context, cfg *config.Config, opts ExecutionOptions) (*Response, error) {
 	targetURL := normalizeRuntimeURL(cfg.URL)
 	policy := opts.Policy
-	allowedHosts := effectiveExecutionAllowedHosts(cfg, opts)
-	if err := checkExecutionPolicy(cfg, policy, allowedHosts, targetURL); err != nil {
+	allowedHostLists := effectiveExecutionAllowedHostsList(cfg, opts)
+	allowedHosts := ""
+	if len(allowedHostLists) > 0 {
+		allowedHosts = allowedHostLists[0]
+	}
+	if err := checkExecutionPolicy(cfg, policy, allowedHostLists, targetURL); err != nil {
 		return nil, scrubClientErr(err, opts.Scrubber)
 	}
 
@@ -217,6 +221,7 @@ func executeRequestWithOptions(ctx context.Context, cfg *config.Config, opts Exe
 		FollowRedirects:       cfg.FollowRedirects,
 		MaxRedirects:          10,
 		AllowedHosts:          allowedHosts,
+		AllowedHostLists:      allowedHostLists,
 		Role:                  policy.Role,
 		Policy:                &policy,
 		Scrubber:              opts.Scrubber,
@@ -698,14 +703,19 @@ func effectiveExecutionAllowedHosts(cfg *config.Config, opts ExecutionOptions) s
 	return lists[0]
 }
 
-func checkExecutionPolicy(cfg *config.Config, policy domain.SecurityPolicy, allowedHosts, targetURL string) error {
+func checkExecutionPolicy(cfg *config.Config, policy domain.SecurityPolicy, allowedHostLists []string, targetURL string) error {
 	if (policy.ReadOnly || (cfg != nil && cfg.ReadOnly)) && !config.IsReadOnlyMethod(cfg.Method) {
 		return &domain.PolicyError{
 			Code: "read_only_blocked",
 			Err:  fmt.Errorf("blocked by --read-only: method %s is not permitted (allowed: GET, HEAD, OPTIONS)", cfg.Method),
 		}
 	}
-	for _, list := range []string{policy.AllowedHosts, allowedHosts} {
+	if strings.TrimSpace(policy.AllowedHosts) != "" {
+		if err := checkTargetAllowedByList(targetURL, policy.AllowedHosts); err != nil {
+			return err
+		}
+	}
+	for _, list := range allowedHostLists {
 		if strings.TrimSpace(list) != "" {
 			if err := checkTargetAllowedByList(targetURL, list); err != nil {
 				return err

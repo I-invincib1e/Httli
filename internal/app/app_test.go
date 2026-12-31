@@ -433,3 +433,197 @@ func TestExecuteCLIRequest_ConnectionAtSyntaxAnd401Refresh(t *testing.T) {
 }
 
 var _ netip.Prefix
+
+func TestCollectionRunner_HardeningRegressions(t *testing.T) {
+	tmp := t.TempDir()
+	rawKey, err := store.GenerateMasterKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := store.ParseMasterKey(rawKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vault, err := store.NewVault(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.NewBoltStore(filepath.Join(tmp, "httli.db"), vault, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	var oauthCalls, apiUnauthCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/oauth/token":
+			oauthCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"access_token":"preauth-tok-1","refresh_token":"ref-secret-1","expires_in":3600}`)
+		case "/v1/data":
+			if r.Header.Get("Authorization") != "Bearer preauth-tok-1" {
+				apiUnauthCalls.Add(1)
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"refresh":"ref-secret-1","ok":true}`)
+		case "/v1/stream-split":
+			w.Header().Set("Content-Type", "text/event-stream")
+			fl, _ := w.(http.Flusher)
+			_, _ = io.WriteString(w, "data: prefix-sk-split-\n\n")
+			if fl != nil {
+				fl.Flush()
+			}
+			_, _ = io.WriteString(w, "data: secret-777-end\n\n")
+			if fl != nil {
+				fl.Flush()
+			}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	ctx := context.Background()
+	ws := domain.Workspace{ID: "ws_hard", Slug: "hard", Name: "Hardened"}
+	if err := st.CreateWorkspace(ctx, ws); err != nil {
+		t.Fatal(err)
+	}
+	for _, ev := range []domain.EnvVarRecord{
+		{WorkspaceID: ws.ID, EnvName: "dev", Scope: domain.ScopeShared, Key: "CID", IsSecret: false, PlainValue: "cid"},
+		{WorkspaceID: ws.ID, EnvName: "dev", Scope: domain.ScopeShared, Key: "CSEC", IsSecret: true, PlainValue: "csec"},
+		{WorkspaceID: ws.ID, EnvName: "dev", Scope: domain.ScopeShared, Key: "SPLIT_SEC", IsSecret: true, PlainValue: "sk-split-secret-777"},
+		{WorkspaceID: ws.ID, EnvName: "dev", Scope: domain.ScopeShared, Key: "UNUSED_ADMIN", IsSecret: true, AdminOnly: true, PlainValue: "unused-adm-secret"},
+	} {
+		if err := st.PutEnvVar(ctx, ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := st.PutConnection(ctx, ws.ID, domain.ConnectionProfile{
+		Name:    "oauth-api",
+		BaseURL: srv.URL,
+		Timeout: "15s",
+		Auth: &domain.AuthProfile{
+			Type:            "oauth2_cc",
+			TokenURL:        srv.URL + "/oauth/token",
+			ClientIDRef:     "CID",
+			ClientSecretRef: "CSEC",
+			RefreshOn401:    true,
+			AllowHTTPAuth:   true,
+		},
+		TLS:           &domain.TLSProfile{Insecure: false},
+		AllowedHosts:  strings.TrimPrefix(srv.URL, "http://"),
+		AllowLocalDev: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	insecureSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer insecureSrv.Close()
+
+	if err := st.PutConnection(ctx, ws.ID, domain.ConnectionProfile{
+		Name:    "insecure-tls",
+		BaseURL: insecureSrv.URL,
+		Auth: &domain.AuthProfile{
+			Type:          "bearer",
+			TokenRef:      "SPLIT_SEC",
+			AllowHTTPAuth: true,
+		},
+		TLS:           &domain.TLSProfile{Insecure: true},
+		AllowLocalDev: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := st.PutCollectionRequest(ctx, ws.ID, "api", "data", domain.RequestData{
+		Method:     "GET",
+		URL:        srv.URL + "/v1/data",
+		Connection: "oauth-api",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutCollectionRequest(ctx, ws.ID, "api", "split", domain.RequestData{
+		Method:     "GET",
+		URL:        srv.URL + "/v1/stream-split",
+		Headers:    map[string]string{"X-Tag": "{{SPLIT_SEC}}"},
+		Stream:     true,
+		TimeoutStr: "0s",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutCollectionRequest(ctx, ws.ID, "api", "bad-tls", domain.RequestData{
+		Method:     "GET",
+		URL:        insecureSrv.URL + "/v1/data",
+		Connection: "insecure-tls",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	runner, err := NewCollectionRunner(RunnerConfig{Store: st})
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy := domain.SecurityPolicy{
+		Mode:            domain.ModeCLI,
+		Role:            domain.RoleRunner,
+		SSRFMode:        domain.SSRFModeOff,
+		AllowLocalFiles: true,
+	}
+
+	// 1. Pre-auth succeeds on cold start without an initial 401 and scrubs RefreshToken
+	res, err := runner.RunCollectionRequest(ctx, policy, domain.RunRequest{
+		WorkspaceID: ws.ID, CollectionID: "api", RequestID: "data", EnvName: "dev", UserID: "u1",
+	})
+	if err != nil {
+		t.Fatalf("RunCollectionRequest failed: %v", err)
+	}
+	if oauthCalls.Load() != 1 || apiUnauthCalls.Load() != 0 {
+		t.Fatalf("expected 1 oauth pre-auth and 0 unauthenticated /v1/data calls; got oauth=%d unauth=%d",
+			oauthCalls.Load(), apiUnauthCalls.Load())
+	}
+	if strings.Contains(string(res.Body), "ref-secret-1") {
+		t.Fatalf("response body leaked refresh_token: %s", string(res.Body))
+	}
+
+	// 2. Cross-chunk split secret in StreamCollectionRequest never leaks
+	var streamOut strings.Builder
+	_, err = runner.StreamCollectionRequest(ctx, policy, domain.RunRequest{
+		WorkspaceID: ws.ID, CollectionID: "api", RequestID: "split", EnvName: "dev", UserID: "u1",
+	}, func(ch domain.StreamChunk) error {
+		if len(ch.Data) > 0 {
+			streamOut.Write(ch.Data)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("StreamCollectionRequest failed: %v", err)
+	}
+	if strings.Contains(streamOut.String(), "sk-split-secret-777") {
+		t.Fatalf("cross-chunk secret leaked across SSE chunks: %s", streamOut.String())
+	}
+
+	// 3. Connection prof.TLS.Insecure blocked by ValidateProfileTLS for runner on secret-bearing request
+	_, err = runner.RunCollectionRequest(ctx, domain.SecurityPolicy{
+		Mode:             domain.ModeServer,
+		Role:             domain.RoleRunner,
+		AllowInsecureTLS: true,
+		SSRFMode:         domain.SSRFModeOff,
+	}, domain.RunRequest{
+		WorkspaceID: ws.ID, CollectionID: "api", RequestID: "bad-tls", EnvName: "dev", UserID: "u1",
+	})
+	if err == nil || !strings.Contains(err.Error(), "insecure TLS") {
+		t.Fatalf("expected ValidateProfileTLS error for runner secret-bearing insecure profile, got: %v", err)
+	}
+
+	// 4. Verify clampNonCLITimeout clamps "0s" and huge timeouts in server/MCP modes
+	if got := clampNonCLITimeout(domain.SecurityPolicy{Mode: domain.ModeServer}, 0); got != 30*time.Second {
+		t.Fatalf("expected 30s server clamp for 0s timeout, got %v", got)
+	}
+	if got := clampNonCLITimeout(domain.SecurityPolicy{Mode: domain.ModeMCP}, 24*time.Hour); got != maxNonCLITimeout {
+		t.Fatalf("expected %v clamp in MCP mode, got %v", maxNonCLITimeout, got)
+	}
+}

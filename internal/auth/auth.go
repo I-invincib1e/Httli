@@ -36,13 +36,17 @@ const (
 	// PATPrefix identifies Httli scoped Personal Access Tokens.
 	PATPrefix = "httli_pat_"
 
-	defaultSessionTTL   = 12 * time.Hour
-	defaultSessionIss   = "httli"
-	defaultOIDCStateTTL = 10 * time.Minute
-	defaultDiscoveryTTL = 5 * time.Minute
-	jwtClockSkew        = 30 * time.Second
-	maxOIDCResponseSize = 2 * 1024 * 1024
+	defaultSessionTTL    = 12 * time.Hour
+	defaultSessionIss    = "httli"
+	defaultOIDCStateTTL  = 10 * time.Minute
+	DefaultMaxOIDCStates = 2048
+	defaultDiscoveryTTL  = 5 * time.Minute
+	jwtClockSkew         = 30 * time.Second
+	maxOIDCResponseSize  = 2 * 1024 * 1024
 )
+
+// ErrOIDCStateCapacity indicates the pending OIDC PKCE login state cache reached its capacity bound.
+var ErrOIDCStateCapacity = errors.New("too many pending OIDC login states")
 
 // Permission enumerates fine-grained authorization capabilities checked against per-env RBAC.
 type Permission string
@@ -266,6 +270,7 @@ type OIDCConfig struct {
 	Scopes            []string
 	AutoProvision     bool
 	DefaultSystemRole string
+	MaxOIDCStates     int
 	HTTPClient        *http.Client
 }
 
@@ -353,6 +358,7 @@ type Service struct {
 
 	oidcMu          sync.Mutex
 	oidcStates      map[string]pendingOIDCState
+	maxOIDCStates   int
 	cachedDiscovery *oidcDiscovery
 	discoveryExpiry time.Time
 	cachedJWKS      []parsedJWK
@@ -417,7 +423,15 @@ func NewService(cfg Config) (*Service, error) {
 		if cp.HTTPClient == nil {
 			cp.HTTPClient = &http.Client{Timeout: 10 * time.Second}
 		}
+		if cp.MaxOIDCStates <= 0 {
+			cp.MaxOIDCStates = DefaultMaxOIDCStates
+		}
 		oidcCopy = &cp
+	}
+
+	maxStates := DefaultMaxOIDCStates
+	if oidcCopy != nil {
+		maxStates = oidcCopy.MaxOIDCStates
 	}
 
 	return &Service{
@@ -429,6 +443,7 @@ func NewService(cfg Config) (*Service, error) {
 		oidc:          oidcCopy,
 		now:           nowFn,
 		oidcStates:    make(map[string]pendingOIDCState),
+		maxOIDCStates: maxStates,
 	}, nil
 }
 
@@ -654,13 +669,17 @@ func (s *Service) ResolveEnvRole(ctx context.Context, id *AuthIdentity, workspac
 			return "", domain.ErrForbidden
 		}
 		memberRole, err := s.store.GetEnvRole(ctx, workspaceID, id.User.ID, envName)
-		if err == nil && IsValidRole(memberRole) {
-			return MinRole(patRole, memberRole), nil
-		}
-		if err != nil && !errors.Is(err, domain.ErrNotFound) {
+		if err != nil {
+			if errors.Is(err, domain.ErrNotFound) {
+				// Fail closed: revoked or absent workspace/env membership invalidates PAT access.
+				return "", domain.ErrForbidden
+			}
 			return "", err
 		}
-		return patRole, nil
+		if !IsValidRole(memberRole) {
+			return "", domain.ErrForbidden
+		}
+		return MinRole(patRole, memberRole), nil
 	}
 
 	role, err := s.store.GetEnvRole(ctx, workspaceID, id.User.ID, envName)
@@ -796,6 +815,10 @@ func (s *Service) StartOIDCLogin(ctx context.Context) (authURL, state string, er
 		if now.After(st.ExpiresAt) {
 			delete(s.oidcStates, k)
 		}
+	}
+	if len(s.oidcStates) >= s.maxOIDCStates {
+		s.oidcMu.Unlock()
+		return "", "", fmt.Errorf("%w: %w (max %d)", domain.ErrValidation, ErrOIDCStateCapacity, s.maxOIDCStates)
 	}
 	s.oidcStates[state] = pendingOIDCState{
 		CodeVerifier: verifier,

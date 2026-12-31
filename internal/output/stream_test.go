@@ -1,7 +1,9 @@
 package output
 
 import (
+	"bytes"
 	"encoding/json"
+	"io"
 	"net/http"
 	"strings"
 	"testing"
@@ -9,6 +11,7 @@ import (
 
 	"github.com/I-invincib1e/httli/internal/client"
 	"github.com/I-invincib1e/httli/internal/config"
+	"github.com/I-invincib1e/httli/internal/redact"
 	"github.com/I-invincib1e/httli/internal/styles"
 )
 
@@ -119,5 +122,144 @@ func TestStreamRenderer_RejectsExtractOnRawStream(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "SSE, NDJSON, or JSON") {
 		t.Errorf("unexpected error message: %v", err)
+	}
+}
+
+func TestStreamRenderer_CrossChunkSecretScrubbing(t *testing.T) {
+	secret := "sk_live_stream_split_secret_12345"
+	scrubber := redact.NewScrubber(nil, redact.WithStaticSecrets(secret))
+
+	// 1. Extracted SSE token stream where secret is split across two SSE events
+	var outBuf, errBuf bytes.Buffer
+	cfg := &config.Config{Stream: true, Extract: ".delta"}
+	sinks := Sinks{Stdout: &outBuf, Stderr: &errBuf, Scrubber: scrubber}
+	sr, cb := NewStreamRendererTo(cfg, styles.NewForWriter(&outBuf), sinks)
+
+	if _, err := cb.OnHeaders(200, "200 OK", http.Header{"Content-Type": {"text/event-stream"}}, client.StreamModeSSE, 5*time.Millisecond); err != nil {
+		t.Fatalf("OnHeaders: %v", err)
+	}
+	if _, err := cb.OnEvent(client.StreamEvent{Event: "message", Data: []byte(`{"delta":"Hello "}`), At: 10 * time.Millisecond}); err != nil {
+		t.Fatalf("OnEvent 1: %v", err)
+	}
+	// Non-matching short chunk must flush immediately before stream ends.
+	if !strings.Contains(outBuf.String(), "Hello ") {
+		t.Fatalf("expected non-secret chunk flushed immediately, got %q", outBuf.String())
+	}
+	if _, err := cb.OnEvent(client.StreamEvent{Event: "message", Data: []byte(`{"delta":"key=sk_live_stream_"}`), At: 15 * time.Millisecond}); err != nil {
+		t.Fatalf("OnEvent 2: %v", err)
+	}
+	if _, err := cb.OnEvent(client.StreamEvent{Event: "message", Data: []byte(`{"delta":"split_secret_12345 done"}`), At: 20 * time.Millisecond}); err != nil {
+		t.Fatalf("OnEvent 3: %v", err)
+	}
+
+	resp := &client.Response{
+		StatusCode: 200,
+		Status:     "200 OK",
+		Streamed:   true,
+		StreamMode: client.StreamModeSSE,
+		Duration:   30 * time.Millisecond,
+		TTFB:       5 * time.Millisecond,
+		EventCount: 3,
+	}
+	if err := sr.Finish(resp); err != nil {
+		t.Fatalf("Finish: %v", err)
+	}
+
+	got := outBuf.String()
+	if strings.Contains(got, secret) || strings.Contains(got, "sk_live_stream_") || strings.Contains(got, "split_secret_12345") {
+		t.Fatalf("extracted SSE stream leaked split secret: %q", got)
+	}
+	if !strings.Contains(got, "Hello key=[REDACTED] done") {
+		t.Fatalf("unexpected extracted SSE output: %q", got)
+	}
+
+	// 2. Raw stream where secret is split across two rawSink writes
+	var rawOut, rawErr bytes.Buffer
+	rawCfg := &config.Config{Stream: true, Raw: true}
+	rawSR, rawCB := NewStreamRendererTo(rawCfg, styles.NewForWriter(&rawOut), Sinks{Stdout: &rawOut, Stderr: &rawErr, Scrubber: scrubber})
+	rawSink, err := rawCB.OnHeaders(200, "200 OK", http.Header{"Content-Type": {"text/plain"}}, client.StreamModeRaw, 5*time.Millisecond)
+	if err != nil {
+		t.Fatalf("raw OnHeaders: %v", err)
+	}
+	_, _ = io.WriteString(rawSink, "hdr=sk_live_stream_")
+	_, _ = io.WriteString(rawSink, "split_secret_12345!")
+	if err := rawSR.Finish(&client.Response{StatusCode: 200, Status: "200 OK", Streamed: true, StreamMode: client.StreamModeRaw}); err != nil {
+		t.Fatalf("raw Finish: %v", err)
+	}
+	if rawOut.String() != "hdr=[REDACTED]!" {
+		t.Fatalf("raw stream leaked or failed to flush split secret: %q", rawOut.String())
+	}
+}
+
+func TestStreamRenderer_BoundedBodyCaptureAndParity(t *testing.T) {
+	// 1. Finish populates resp.Body from ev.Data (skipping [DONE]) so --assert and --capture work.
+	var outBuf, errBuf bytes.Buffer
+	cfg := &config.Config{Stream: true, Quiet: true}
+	sr, cb := NewStreamRendererTo(cfg, styles.NewForWriter(&outBuf), Sinks{Stdout: &outBuf, Stderr: &errBuf})
+	if _, err := cb.OnHeaders(200, "200 OK", http.Header{"Content-Type": {"text/event-stream"}}, client.StreamModeSSE, 5*time.Millisecond); err != nil {
+		t.Fatalf("OnHeaders: %v", err)
+	}
+	if _, err := cb.OnEvent(client.StreamEvent{Event: "message", Data: []byte(`{"ok":true,"token":"tok_abc"}`), At: 10 * time.Millisecond}); err != nil {
+		t.Fatalf("OnEvent data: %v", err)
+	}
+	if _, err := cb.OnEvent(client.StreamEvent{Event: "message", Data: []byte(`[DONE]`), At: 15 * time.Millisecond}); err != nil {
+		t.Fatalf("OnEvent [DONE]: %v", err)
+	}
+
+	resp := &client.Response{
+		StatusCode: 200,
+		Status:     "200 OK",
+		Streamed:   true,
+		StreamMode: client.StreamModeSSE,
+		Duration:   20 * time.Millisecond,
+		TTFB:       5 * time.Millisecond,
+		EventCount: 2,
+	}
+	if err := sr.Finish(resp); err != nil {
+		t.Fatalf("Finish: %v", err)
+	}
+
+	if err := EvaluateAssertionsWithUsage(resp, nil, []string{".ok==true", ".token==tok_abc"}); err != nil {
+		t.Fatalf("EvaluateAssertionsWithUsage failed on streamed response: %v", err)
+	}
+	captured, err := ExtractCaptures(resp, []string{"API_TOKEN=.token"})
+	if err != nil {
+		t.Fatalf("ExtractCaptures failed on streamed response: %v", err)
+	}
+	if captured["API_TOKEN"] != "tok_abc" {
+		t.Fatalf("expected captured API_TOKEN=tok_abc, got %q", captured["API_TOKEN"])
+	}
+
+	// 2. FinishAborted populates resp.Body even when Silent=true, and skips if resp.Body is already populated.
+	silentCfg := &config.Config{Stream: true, Silent: true}
+	silentSR, silentCB := NewStreamRendererTo(silentCfg, styles.NewForWriter(&outBuf), Sinks{Stdout: &outBuf, Stderr: &errBuf})
+	_, _ = silentCB.OnHeaders(200, "200 OK", http.Header{"Content-Type": {"text/plain"}}, client.StreamModeRaw, 2*time.Millisecond)
+	_, _ = silentCB.OnEvent(client.StreamEvent{Data: []byte("partial-chunk"), At: 5 * time.Millisecond})
+
+	abortedResp := &client.Response{StatusCode: 200, Streamed: true, StreamMode: client.StreamModeRaw}
+	silentSR.FinishAborted(abortedResp, io.ErrUnexpectedEOF)
+	if string(abortedResp.Body) != "partial-chunk" {
+		t.Fatalf("expected FinishAborted to populate resp.Body in Silent mode, got %q", abortedResp.Body)
+	}
+
+	prePopulated := &client.Response{StatusCode: 200, Streamed: true, StreamMode: client.StreamModeRaw, Body: []byte("existing")}
+	silentSR.FinishAborted(prePopulated, io.ErrUnexpectedEOF)
+	if string(prePopulated.Body) != "existing" {
+		t.Fatalf("expected FinishAborted not to overwrite existing resp.Body, got %q", prePopulated.Body)
+	}
+
+	// 3. Bounded capture stops at defaultStreamBodyCap (4 MiB).
+	capSR, capCB := NewStreamRendererTo(&config.Config{Stream: true, Silent: true}, styles.NewForWriter(&outBuf), Sinks{Stdout: &outBuf, Stderr: &errBuf})
+	_, _ = capCB.OnHeaders(200, "200 OK", http.Header{"Content-Type": {"text/plain"}}, client.StreamModeRaw, 1*time.Millisecond)
+	chunk := bytes.Repeat([]byte("a"), 1<<20) // 1 MiB
+	for i := 0; i < 5; i++ {
+		_, _ = capCB.OnEvent(client.StreamEvent{Data: chunk, At: time.Duration(i) * time.Millisecond})
+	}
+	cappedResp := &client.Response{StatusCode: 200, Streamed: true, StreamMode: client.StreamModeRaw}
+	if err := capSR.Finish(cappedResp); err != nil {
+		t.Fatalf("Finish capped: %v", err)
+	}
+	if len(cappedResp.Body) != defaultStreamBodyCap {
+		t.Fatalf("expected resp.Body capped at %d bytes, got %d", defaultStreamBodyCap, len(cappedResp.Body))
 	}
 }

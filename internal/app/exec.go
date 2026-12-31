@@ -55,7 +55,7 @@ func DefaultCLISecurityPolicy(role string) domain.SecurityPolicy {
 		AllowPrivilegedMutators: privileged,
 		AllowLocalFiles:         true,
 		AllowProcessEnv:         true,
-		AllowInsecureTLS:        true,
+		AllowInsecureTLS:        privileged,
 		SSRFMode:                domain.SSRFModeOff,
 	}
 }
@@ -133,6 +133,7 @@ type CLIExecutionOutcome struct {
 	Usage        *output.UsageStats
 	Captured     map[string]string
 	ResolvedConn *conn.ResolvedConnection
+	Scrubber     domain.SecretScrubber
 	ExitCode     int
 }
 
@@ -146,6 +147,12 @@ func ExecuteCLIRequest(ctx context.Context, rtCtx *runtime.Context, cfg *config.
 	}
 	if cfg == nil {
 		return nil, fmt.Errorf("request config is required")
+	}
+	if strings.EqualFold(strings.TrimSpace(rtCtx.Policy.Role), domain.RoleViewer) {
+		return nil, &domain.PolicyError{
+			Code: "VIEWER_EXECUTION_DENIED",
+			Err:  fmt.Errorf("role viewer is not permitted to execute HTTP requests"),
+		}
 	}
 	ws := opts.Workspace
 	if ws == nil {
@@ -263,7 +270,7 @@ func ExecuteCLIRequest(ctx context.Context, rtCtx *runtime.Context, cfg *config.
 		if strings.TrimSpace(workCfg.Usage) == "" && strings.TrimSpace(prof.Usage) != "" {
 			workCfg.Usage = prof.Usage
 		}
-		if (workCfg.Timeout == 0 || !workCfg.HasFlag("timeout")) && prof.Timeout != "" {
+		if !workCfg.HasFlag("timeout") && prof.Timeout != "" {
 			if d, pErr := time.ParseDuration(prof.Timeout); pErr == nil && d > 0 {
 				workCfg.Timeout = d
 			}
@@ -314,25 +321,22 @@ func ExecuteCLIRequest(ctx context.Context, rtCtx *runtime.Context, cfg *config.
 			if cached, ok := rc.GetCachedToken(ctx, sessKey); ok {
 				cachedSess = cached
 				initialSessionToken = cached.AccessToken
-				extraSecrets = append(extraSecrets, cached.AccessToken)
+				extraSecrets = append(extraSecrets, cached.AccessToken, cached.RefreshToken)
+			} else if prof.Auth.RefreshOn401 &&
+				(strings.EqualFold(prof.Auth.Type, "oauth2_cc") || strings.EqualFold(prof.Auth.Type, "collection_login")) {
+				refreshed, _, refErr := refreshCLISession(ctx, ws, pool, rc, reqCtx.Policy, prof, resolver, envKey, sessKey, "", reqScope, scrubber)
+				if refErr != nil {
+					return nil, scrubber.ScrubError(refErr)
+				}
+				cachedSess = refreshed
+				initialSessionToken = refreshed.AccessToken
+				extraSecrets = append(extraSecrets, refreshed.AccessToken, refreshed.RefreshToken)
 			}
 		}
 
 		connHeaders, authErr := conn.BuildAuthHeaders(prof, cachedSess, reqScope.Lookup)
 		if authErr != nil {
-			if prof.Auth != nil && prof.Auth.RefreshOn401 && cachedSess == nil &&
-				(strings.EqualFold(prof.Auth.Type, "oauth2_cc") || strings.EqualFold(prof.Auth.Type, "collection_login")) {
-				refreshed, _, refErr := refreshCLISession(ctx, ws, pool, rc, reqCtx.Policy, prof, sessKey, "", reqScope)
-				if refErr != nil {
-					return nil, scrubber.ScrubError(refErr)
-				}
-				initialSessionToken = refreshed.AccessToken
-				extraSecrets = append(extraSecrets, refreshed.AccessToken)
-				connHeaders, authErr = conn.BuildAuthHeaders(prof, refreshed, reqScope.Lookup)
-			}
-			if authErr != nil {
-				return nil, scrubber.ScrubError(authErr)
-			}
+			return nil, scrubber.ScrubError(authErr)
 		}
 		if len(connHeaders) > 0 {
 			if workCfg.Headers == nil {
@@ -355,6 +359,9 @@ func ExecuteCLIRequest(ctx context.Context, rtCtx *runtime.Context, cfg *config.
 	scrubber = refreshScrubber()
 
 	if err := runtime.ValidateRuntimePolicy(reqCtx, workCfg); err != nil {
+		return nil, scrubber.ScrubError(err)
+	}
+	if err := runtime.ValidateProfileTLS(reqCtx, workCfg, connTLS); err != nil {
 		return nil, scrubber.ScrubError(err)
 	}
 	if err := config.CheckRequestPolicy(workCfg, workCfg.URL); err != nil {
@@ -419,12 +426,15 @@ func ExecuteCLIRequest(ctx context.Context, rtCtx *runtime.Context, cfg *config.
 		resp, crossed, err := runAttempt(scrubber, "", cb)
 		if err == nil && resp != nil && resp.StatusCode == http.StatusUnauthorized &&
 			!crossed && hasSessionKey && resolvedConn != nil && resolvedConn.Profile.Auth != nil && resolvedConn.Profile.Auth.RefreshOn401 {
-			refreshed, _, refErr := refreshCLISession(ctx, ws, pool, rc, reqCtx.Policy, resolvedConn.Profile, sessKey, initialSessionToken, reqScope)
+			refreshed, _, refErr := refreshCLISession(ctx, ws, pool, rc, reqCtx.Policy, resolvedConn.Profile, resolver, explicitEnv, sessKey, initialSessionToken, reqScope, scrubber)
 			if refErr != nil {
 				return nil, scrubber.ScrubError(refErr)
 			}
-			extraSecrets = append(extraSecrets, refreshed.AccessToken)
+			extraSecrets = append(extraSecrets, refreshed.AccessToken, refreshed.RefreshToken)
 			scrubber = refreshScrubber()
+			outW = reqCtx.Out()
+			errW = reqCtx.Err()
+			sinks.Scrubber = scrubber
 			sc, cb = output.NewStreamCollector(workCfg)
 			resp, _, err = runAttempt(scrubber, refreshed.AccessToken, cb)
 		}
@@ -432,18 +442,19 @@ func ExecuteCLIRequest(ctx context.Context, rtCtx *runtime.Context, cfg *config.
 			var aborted *client.StreamAbortedError
 			if errors.As(err, &aborted) && aborted.Resp != nil {
 				usage := sc.Finalize(aborted.Resp)
-				history.Record(workCfg, aborted.Resp.StatusCode, aborted.Resp.Duration.Milliseconds())
-				return &CLIExecutionOutcome{Resp: aborted.Resp, Collector: sc, Usage: usage, ResolvedConn: resolvedConn, ExitCode: 1}, scrubber.ScrubError(err)
+				history.RecordWithScrubber(workCfg, aborted.Resp.StatusCode, aborted.Resp.Duration.Milliseconds(), scrubber)
+				return &CLIExecutionOutcome{Resp: aborted.Resp, Collector: sc, Usage: usage, ResolvedConn: resolvedConn, Scrubber: scrubber, ExitCode: 1}, scrubber.ScrubError(err)
 			}
-			return &CLIExecutionOutcome{Collector: sc, ResolvedConn: resolvedConn, ExitCode: 1}, scrubber.ScrubError(err)
+			return &CLIExecutionOutcome{Collector: sc, ResolvedConn: resolvedConn, Scrubber: scrubber, ExitCode: 1}, scrubber.ScrubError(err)
 		}
-		history.Record(workCfg, resp.StatusCode, resp.Duration.Milliseconds())
+		history.RecordWithScrubber(workCfg, resp.StatusCode, resp.Duration.Milliseconds(), scrubber)
 		usage := sc.Finalize(resp)
 		return &CLIExecutionOutcome{
 			Resp:         resp,
 			Collector:    sc,
 			Usage:        usage,
 			ResolvedConn: resolvedConn,
+			Scrubber:     scrubber,
 			ExitCode:     0,
 		}, nil
 	}
@@ -452,13 +463,15 @@ func ExecuteCLIRequest(ctx context.Context, rtCtx *runtime.Context, cfg *config.
 	resp, crossed, err := runAttempt(scrubber, "", streamCB)
 	if err == nil && resp != nil && resp.StatusCode == http.StatusUnauthorized &&
 		!resp.Streamed && !crossed && hasSessionKey && resolvedConn != nil && resolvedConn.Profile.Auth != nil && resolvedConn.Profile.Auth.RefreshOn401 {
-		refreshed, _, refErr := refreshCLISession(ctx, ws, pool, rc, reqCtx.Policy, resolvedConn.Profile, sessKey, initialSessionToken, reqScope)
+		refreshed, _, refErr := refreshCLISession(ctx, ws, pool, rc, reqCtx.Policy, resolvedConn.Profile, resolver, explicitEnv, sessKey, initialSessionToken, reqScope, scrubber)
 		if refErr != nil {
 			renderer.Close()
 			return nil, scrubber.ScrubError(refErr)
 		}
-		extraSecrets = append(extraSecrets, refreshed.AccessToken)
+		extraSecrets = append(extraSecrets, refreshed.AccessToken, refreshed.RefreshToken)
 		scrubber = refreshScrubber()
+		outW = reqCtx.Out()
+		errW = reqCtx.Err()
 		sinks.Scrubber = scrubber
 		renderer, streamCB = output.NewStreamRendererTo(workCfg, st, sinks)
 		resp, _, err = runAttempt(scrubber, refreshed.AccessToken, streamCB)
@@ -466,16 +479,16 @@ func ExecuteCLIRequest(ctx context.Context, rtCtx *runtime.Context, cfg *config.
 	if err != nil {
 		var aborted *client.StreamAbortedError
 		if errors.As(err, &aborted) && aborted.Resp != nil {
-			history.Record(workCfg, aborted.Resp.StatusCode, aborted.Resp.Duration.Milliseconds())
+			history.RecordWithScrubber(workCfg, aborted.Resp.StatusCode, aborted.Resp.Duration.Milliseconds(), scrubber)
 			renderer.FinishAborted(aborted.Resp, scrubber.ScrubError(aborted.Err))
 		} else {
 			renderer.Close()
 		}
 		fmt.Fprintf(errW, "Error executing request: %v\n", scrubber.ScrubError(err))
-		return &CLIExecutionOutcome{ResolvedConn: resolvedConn, ExitCode: 1}, nil
+		return &CLIExecutionOutcome{ResolvedConn: resolvedConn, Scrubber: scrubber, ExitCode: 1}, nil
 	}
 
-	history.Record(workCfg, resp.StatusCode, resp.Duration.Milliseconds())
+	history.RecordWithScrubber(workCfg, resp.StatusCode, resp.Duration.Milliseconds(), scrubber)
 
 	var usageStats *output.UsageStats
 	if resp.Streamed {
@@ -548,6 +561,7 @@ func ExecuteCLIRequest(ctx context.Context, rtCtx *runtime.Context, cfg *config.
 		Usage:        usageStats,
 		Captured:     captured,
 		ResolvedConn: resolvedConn,
+		Scrubber:     scrubber,
 		ExitCode:     exitCode,
 	}, nil
 }
@@ -559,11 +573,14 @@ func refreshCLISession(
 	rc *conn.RefreshCoordinator,
 	policy domain.SecurityPolicy,
 	prof domain.ConnectionProfile,
+	resolver *conn.ConnectionResolver,
+	envName string,
 	sessKey domain.SessionKey,
 	failedToken string,
 	envScope *runtime.EnvScope,
+	scrubber domain.SecretScrubber,
 ) (*domain.SessionRecord, bool, error) {
-	return refreshConnectionWithLoader(ctx, pool, rc, policy, prof, sessKey, failedToken, envScope, func(_ context.Context, name string) (*config.Config, error) {
+	return refreshConnectionWithLoader(ctx, pool, rc, policy, prof, resolver, envName, sessKey, failedToken, envScope, scrubber, policy.MaxBufferedBodyBytes, func(_ context.Context, name string) (*config.Config, error) {
 		return collections.GetRequest(name)
 	})
 }

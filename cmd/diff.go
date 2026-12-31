@@ -10,6 +10,7 @@ import (
 	"github.com/I-invincib1e/httli/internal/client"
 	"github.com/I-invincib1e/httli/internal/collections"
 	"github.com/I-invincib1e/httli/internal/config"
+	"github.com/I-invincib1e/httli/internal/domain"
 	"github.com/I-invincib1e/httli/internal/output"
 	"github.com/I-invincib1e/httli/internal/redact"
 	"github.com/I-invincib1e/httli/internal/runtime"
@@ -78,6 +79,10 @@ func runDiffCommand(args []string) int {
 	}
 
 	policy := app.DefaultCLISecurityPolicy(app.DefaultCLIRole())
+	if strings.EqualFold(policy.Role, domain.RoleViewer) {
+		fmt.Fprintln(os.Stderr, "Error: role viewer cannot execute HTTP requests")
+		return 1
+	}
 	if !policy.AllowLocalFiles {
 		if err := checkLocalFileArgsBlocked(flagArgs); err != nil {
 			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
@@ -177,6 +182,12 @@ func runDiffCommand(args []string) int {
 
 func loadDiffTarget(rtCtx *runtime.Context, target string, runCfg *config.Config) (*config.Config, error) {
 	if config.IsLikelyURLTarget(target) || strings.HasPrefix(strings.TrimSpace(target), "@") {
+		if rtCtx != nil && !rtCtx.Policy.AllowPrivilegedMutators {
+			return nil, &domain.PolicyError{
+				Code: "MUTATORS_DENIED",
+				Err:  fmt.Errorf("role %s cannot diff ad-hoc URLs", rtCtx.Policy.Role),
+			}
+		}
 		clone := runtime.CloneConfig(runCfg)
 		clone.URL = target
 		if clone.Headers == nil {
@@ -208,7 +219,7 @@ func executeDiffSide(
 	}
 	sideCtx := baseCtx.Clone()
 	sideCtx.Env = sideScope
-	sideCtx.Scrubber = redact.NewScrubber(sideScope)
+	sideCtx.Scrubber = redact.NewScrubber(sideScope, redact.WithHeuristic(false))
 
 	outcome, err := app.ExecuteCLIRequest(context.Background(), sideCtx, cfg, app.CLIExecuteOptions{
 		Workspace:     ws,
@@ -223,6 +234,11 @@ func executeDiffSide(
 	sc := outcome.Collector
 	usageStats := outcome.Usage
 
+	activeScrubber := domain.SecretScrubber(sideCtx.Scrubber)
+	if outcome.Scrubber != nil {
+		activeScrubber = outcome.Scrubber
+	}
+
 	side := output.DiffSide{
 		Label:         label,
 		Method:        cfg.Method,
@@ -232,9 +248,9 @@ func executeDiffSide(
 		DurationMs:    resp.Duration.Milliseconds(),
 		TTFBMs:        resp.TTFB.Milliseconds(),
 		Headers:       resp.Headers,
-		Body:          sideCtx.Scrubber.ScrubBytes(resp.Body),
+		Body:          activeScrubber.ScrubBytes(resp.Body),
 		Usage:         usageStats,
-		ExtractedText: sideCtx.Scrubber.ScrubString(sc.ExtractedText()),
+		ExtractedText: activeScrubber.ScrubString(sc.ExtractedText()),
 		StreamEvents:  sc.Events(),
 	}
 	if outcome.ResolvedConn != nil {

@@ -3,11 +3,15 @@ package cmd
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"os"
+	"os/signal"
 	"strings"
 	"time"
 
@@ -28,10 +32,11 @@ type remoteCredentials struct {
 }
 
 type remoteRunFlags struct {
-	Remote    bool
-	ServerURL string
-	Token     string
-	Workspace string
+	Remote            bool
+	ServerURL         string
+	Token             string
+	Workspace         string
+	AllowInsecureHTTP bool
 }
 
 func extractRemoteFlags(args []string) (remoteRunFlags, []string, error) {
@@ -55,6 +60,11 @@ func extractRemoteFlags(args []string) (remoteRunFlags, []string, error) {
 		case strings.HasPrefix(a, "--remote="):
 			v := strings.TrimPrefix(a, "--remote=")
 			out.Remote = v == "" || strings.EqualFold(v, "true") || v == "1"
+		case a == "--allow-insecure-http":
+			out.AllowInsecureHTTP = true
+		case strings.HasPrefix(a, "--allow-insecure-http="):
+			v := strings.TrimPrefix(a, "--allow-insecure-http=")
+			out.AllowInsecureHTTP = v == "" || strings.EqualFold(v, "true") || v == "1"
 		case a == "--server":
 			if i+1 >= len(args) {
 				return out, nil, fmt.Errorf("--server requires a URL")
@@ -96,6 +106,7 @@ var LoginCmd = &Command{
 		password := fs.String("password", "", "Password for password login")
 		token := fs.String("token", "", "Personal Access Token (httli_pat_...) to store directly")
 		wsSlug := fs.String("workspace", "", "Default remote workspace ID or slug")
+		allowInsecureHTTP := fs.Bool("allow-insecure-http", false, "Allow sending credentials over non-loopback HTTP (unsafe)")
 		if err := fs.Parse(args); err != nil {
 			return err
 		}
@@ -103,6 +114,9 @@ var LoginCmd = &Command{
 		base := strings.TrimRight(strings.TrimSpace(*serverURL), "/")
 		if base == "" {
 			return fmt.Errorf("--server is required")
+		}
+		if err := validateRemoteServerURL(base, *allowInsecureHTTP); err != nil {
+			return err
 		}
 
 		tok := strings.TrimSpace(*token)
@@ -114,7 +128,12 @@ var LoginCmd = &Command{
 				"username": strings.TrimSpace(*username),
 				"password": *password,
 			})
-			hc := &http.Client{Timeout: 15 * time.Second}
+			hc := &http.Client{
+				Timeout: 15 * time.Second,
+				CheckRedirect: func(*http.Request, []*http.Request) error {
+					return http.ErrUseLastResponse
+				},
+			}
 			resp, err := hc.Post(base+"/v1/auth/login", "application/json", bytes.NewReader(payload))
 			if err != nil {
 				return fmt.Errorf("login request failed: %w", err)
@@ -181,6 +200,9 @@ func runRemoteCollectionRequest(fullName string, runCfg *config.Config, remote r
 	if creds.ServerURL == "" || creds.Token == "" {
 		return fmt.Errorf("remote server credentials not configured; run 'httli login --server <url>' or pass --server and --token")
 	}
+	if err := validateRemoteServerURL(creds.ServerURL, remote.AllowInsecureHTTP); err != nil {
+		return err
+	}
 	if creds.Workspace == "" {
 		creds.Workspace = "default"
 	}
@@ -193,10 +215,10 @@ func runRemoteCollectionRequest(fullName string, runCfg *config.Config, remote r
 	safe, mut := runtime.SplitConfigOverrides(runCfg)
 	// -e/--env selects target env_name for /run, not a mutator override.
 	mut.Env = nil
-	if runtime.HasPrivilegedMutators(&mut) {
+	if runtime.HasPrivilegedMutators(&mut) || hasUnsupportedRemoteFlags(runCfg) {
 		return &domain.PolicyError{
 			Code: "REMOTE_MUTATOR_DENIED",
-			Err:  fmt.Errorf("privileged mutators cannot be sent in --remote collection runs"),
+			Err:  fmt.Errorf("privileged mutators or local file/auth flags cannot be used in --remote collection runs"),
 		}
 	}
 
@@ -213,8 +235,11 @@ func runRemoteCollectionRequest(fullName string, runCfg *config.Config, remote r
 		return err
 	}
 
-	endpoint := fmt.Sprintf("%s/v1/workspaces/%s/run", strings.TrimRight(creds.ServerURL, "/"), creds.Workspace)
-	httpReq, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(rawBody))
+	endpoint := fmt.Sprintf("%s/v1/workspaces/%s/run", strings.TrimRight(creds.ServerURL, "/"), url.PathEscape(creds.Workspace))
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(rawBody))
 	if err != nil {
 		return err
 	}
@@ -224,9 +249,18 @@ func runRemoteCollectionRequest(fullName string, runCfg *config.Config, remote r
 		httpReq.Header.Set("Accept", "text/event-stream")
 	}
 
-	hc := &http.Client{Timeout: runCfg.Timeout}
-	if hc.Timeout <= 0 {
-		hc.Timeout = 30 * time.Second
+	var clientTimeout time.Duration
+	if !runCfg.Stream {
+		clientTimeout = runCfg.Timeout
+		if clientTimeout <= 0 {
+			clientTimeout = 30 * time.Second
+		}
+	}
+	hc := &http.Client{
+		Timeout: clientTimeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
 	}
 	resp, err := hc.Do(httpReq)
 	if err != nil {
@@ -240,15 +274,27 @@ func runRemoteCollectionRequest(fullName string, runCfg *config.Config, remote r
 	}
 
 	if strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
+		lastStatusCode := 0
 		scanner := bufio.NewScanner(resp.Body)
 		scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 		for scanner.Scan() {
 			line := scanner.Text()
 			if strings.HasPrefix(line, "data:") {
-				fmt.Println(strings.TrimSpace(strings.TrimPrefix(line, "data:")))
+				dataStr := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+				fmt.Println(dataStr)
+				var chunk domain.StreamChunk
+				if json.Unmarshal([]byte(dataStr), &chunk) == nil && chunk.Summary != nil {
+					lastStatusCode = chunk.Summary.StatusCode
+				}
 			}
 		}
-		return scanner.Err()
+		if err := scanner.Err(); err != nil {
+			return err
+		}
+		if runCfg.Fail && lastStatusCode >= 400 {
+			return runtime.NewExitError(22, nil)
+		}
+		return nil
 	}
 
 	rawResp, err := io.ReadAll(io.LimitReader(resp.Body, 16*1024*1024))
@@ -272,6 +318,38 @@ func runRemoteCollectionRequest(fullName string, runCfg *config.Config, remote r
 	}
 	fmt.Println(string(rawResp))
 	return nil
+}
+
+func validateRemoteServerURL(raw string, allowInsecureHTTP bool) error {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" {
+		return fmt.Errorf("invalid --server URL %q", raw)
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	switch scheme {
+	case "https":
+		return nil
+	case "http":
+		host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+		if allowInsecureHTTP || host == "localhost" || host == "127.0.0.1" || host == "::1" || strings.HasSuffix(host, ".localhost") {
+			return nil
+		}
+		return fmt.Errorf("refusing to send credentials over plaintext HTTP to non-loopback host %q (use https:// or pass --allow-insecure-http)", u.Host)
+	default:
+		return fmt.Errorf("unsupported --server scheme %q (expected https or http)", u.Scheme)
+	}
+}
+
+func hasUnsupportedRemoteFlags(cfg *config.Config) bool {
+	if cfg == nil {
+		return false
+	}
+	return strings.TrimSpace(cfg.BodyFile) != "" ||
+		strings.TrimSpace(cfg.BearerToken) != "" ||
+		strings.TrimSpace(cfg.BasicAuth) != "" ||
+		strings.TrimSpace(cfg.OutputFile) != "" ||
+		strings.TrimSpace(cfg.Conn) != "" ||
+		len(cfg.Assert) > 0
 }
 
 func init() {

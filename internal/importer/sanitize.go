@@ -16,6 +16,7 @@ import (
 	"github.com/I-invincib1e/httli/internal/collections"
 	"github.com/I-invincib1e/httli/internal/config"
 	"github.com/I-invincib1e/httli/internal/domain"
+	"github.com/I-invincib1e/httli/internal/redact"
 	"github.com/I-invincib1e/httli/internal/workspace"
 )
 
@@ -157,6 +158,9 @@ func SanitizeConnectionProfile(cp *domain.ConnectionProfile) {
 		return
 	}
 	cp.BaseURL = sanitizeURLSecrets(normalizeBracedPlaceholders(cp.BaseURL), nil)
+	if cp.ProxyURL != "" {
+		cp.ProxyURL = sanitizeURLSecrets(normalizeBracedPlaceholders(cp.ProxyURL), nil)
+	}
 	for k, v := range cp.Headers {
 		cp.Headers[k] = normalizeBracedPlaceholders(v)
 	}
@@ -173,7 +177,7 @@ func sanitizeHeadersMap(headers map[string]string, extraSecretSet map[string]boo
 			continue
 		}
 		lk := strings.ToLower(strings.TrimSpace(k))
-		if !config.IsSensitiveHeader(k) && !extraSecretSet[lk] {
+		if !redact.IsSensitiveHeader(k) && !extraSecretSet[lk] {
 			continue
 		}
 		switch lk {
@@ -375,7 +379,7 @@ func sanitizeJSONTree(node interface{}) bool {
 }
 
 func isSensitiveImporterJSONKey(k string) bool {
-	if config.IsSensitiveJSONKey(k) {
+	if redact.IsSensitiveJSONKey(k) {
 		return true
 	}
 	lower := strings.ToLower(strings.TrimSpace(k))
@@ -404,8 +408,12 @@ func isSensitiveImporterJSONKey(k string) bool {
 	return false
 }
 
+func isSensitiveImporterHeader(k string) bool {
+	return redact.IsSensitiveHeader(k)
+}
+
 func isSensitiveImporterParam(k string) bool {
-	return config.IsSensitiveParam(k) || isSensitiveImporterJSONKey(k)
+	return redact.IsSensitiveParam(k) || isSensitiveImporterJSONKey(k)
 }
 
 func normalizeBracedPlaceholders(s string) string {

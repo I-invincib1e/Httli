@@ -3,6 +3,7 @@ package cmd
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -17,7 +18,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/I-invincib1e/httli/internal/domain"
 	"github.com/I-invincib1e/httli/internal/store"
+	"github.com/I-invincib1e/httli/internal/workspace"
 )
 
 func TestCLI_Wave2_Connections_AtSyntax_And_ExactScrubbing(t *testing.T) {
@@ -276,7 +279,8 @@ func TestCLI_Wave2_ServeFailFast_ServerAdmin_Login_And_RemoteRun(t *testing.T) {
 		{"server", "user-create", "--db", dbPath, "--username", "bob", "--password", "BobStrongPass!1", "--role", "runner"},
 		{"server", "member-set", "--db", dbPath, "--workspace", "acme", "--user", "bob", "--env", "prod", "--role", "runner"},
 		{"server", "secret-put", "--db", dbPath, "--workspace", "acme", "--env", "prod", "--key", "PROD_KEY", "--value", "server-prod-secret-xyz"},
-		{"server", "sync", "--db", dbPath, "--workspace", "acme", "--workspace-dir", workDir},
+		// Deliberately omit --workspace-dir so --workspace acme verifies [H-2] no collision with local workspace
+		{"server", "sync", "--db", dbPath, "--workspace", "acme"},
 	}
 	for _, s := range steps {
 		res := runCLI(t, workDir, tmpRoot, srvEnv, s...)
@@ -333,9 +337,9 @@ func TestCLI_Wave2_ServeFailFast_ServerAdmin_Login_And_RemoteRun(t *testing.T) {
 		t.Fatalf("httli serve did not become healthy in time; stderr=%s", srvStderr.String())
 	}
 
-	// Login via CLI as runner bob
+	// Login via CLI as runner bob without --workspace-dir (proves [H-2] --workspace acme is not treated as a local path)
 	loginRes := runCLI(t, workDir, tmpRoot, nil,
-		"login", "--workspace-dir", workDir, "--server", serverURL,
+		"login", "--server", serverURL,
 		"--username", "bob", "--password", "BobStrongPass!1", "--workspace", "acme",
 	)
 	if loginRes.ExitCode != 0 {
@@ -362,4 +366,315 @@ func TestCLI_Wave2_ServeFailFast_ServerAdmin_Login_And_RemoteRun(t *testing.T) {
 	}
 
 	var _ = json.Valid
+}
+
+func TestCLI_Wave2_MCP_BoltDB_WorkspaceLocked(t *testing.T) {
+	workDir, tmpRoot := setupCLIWorkspace(t)
+	homeDir := filepath.Join(filepath.Dir(workDir), "home")
+
+	masterKey, err := store.GenerateMasterKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawKey, err := store.ParseMasterKey(masterKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vault, err := store.NewVault(rawKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dbPath := filepath.Join(workDir, "mcp-workspaces.db")
+	bs, err := store.NewBoltStore(dbPath, vault, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	now := time.Now().UTC()
+	for _, spec := range []struct {
+		id         string
+		slug       string
+		colID      string
+		reqID      string
+		url        string
+		connName   string
+		connOrigin string
+		secretKey  string
+		secretVal  string
+	}{
+		{
+			id:         "ws_alpha",
+			slug:       "alpha",
+			colID:      "alpha-col",
+			reqID:      "ping",
+			url:        "https://127.0.0.1:9999/alpha",
+			connName:   "alpha-conn",
+			connOrigin: "https://127.0.0.1:9999",
+			secretKey:  "ALPHA_SECRET",
+			secretVal:  "alpha-secret-111",
+		},
+		{
+			id:         "ws_beta",
+			slug:       "beta",
+			colID:      "beta-col",
+			reqID:      "steal",
+			url:        "https://127.0.0.1:9999/beta",
+			connName:   "beta-conn",
+			connOrigin: "https://beta.internal.example",
+			secretKey:  "BETA_SECRET",
+			secretVal:  "beta-secret-999",
+		},
+	} {
+		if err := bs.CreateWorkspace(ctx, domain.Workspace{
+			ID:        spec.id,
+			Slug:      spec.slug,
+			Name:      spec.slug,
+			CreatedAt: now,
+			UpdatedAt: now,
+		}); err != nil {
+			_ = bs.Close()
+			t.Fatal(err)
+		}
+		if err := bs.PutConnection(ctx, spec.id, domain.ConnectionProfile{
+			Name:    spec.connName,
+			BaseURL: spec.connOrigin,
+		}); err != nil {
+			_ = bs.Close()
+			t.Fatal(err)
+		}
+		if err := bs.PutCollectionRequest(ctx, spec.id, spec.colID, spec.reqID, domain.RequestData{
+			Method:      "GET",
+			URL:         spec.url,
+			BearerToken: "{{" + spec.secretKey + "}}",
+			Connection:  spec.connName,
+			Description: "endpoint for " + spec.slug,
+		}); err != nil {
+			_ = bs.Close()
+			t.Fatal(err)
+		}
+		if err := bs.PutEnvVar(ctx, domain.EnvVarRecord{
+			WorkspaceID: spec.id,
+			EnvName:     "prod",
+			Scope:       domain.ScopeShared,
+			Key:         spec.secretKey,
+			IsSecret:    true,
+			PlainValue:  spec.secretVal,
+			UpdatedBy:   "test",
+			UpdatedAt:   now,
+		}); err != nil {
+			_ = bs.Close()
+			t.Fatal(err)
+		}
+	}
+	if err := bs.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	mcpEnv := map[string]string{"HTTLI_MASTER_KEY": masterKey}
+
+	// 1. --db without --workspace-id must fail fast.
+	missingWS := runCLI(t, workDir, tmpRoot, mcpEnv, "mcp", "--db", dbPath)
+	if missingWS.ExitCode == 0 || !strings.Contains(missingWS.Stderr, "--workspace-id") {
+		t.Fatalf("expected --db without --workspace-id to fail fast: exit=%d stderr=%s", missingWS.ExitCode, missingWS.Stderr)
+	}
+
+	// 2. --db with unknown --workspace-id must fail fast.
+	unknownWS := runCLI(t, workDir, tmpRoot, mcpEnv, "mcp", "--db", dbPath, "--workspace-id", "does-not-exist")
+	if unknownWS.ExitCode == 0 {
+		t.Fatalf("expected --db with unknown workspace to fail fast, got exit=0 stdout=%s stderr=%s", unknownWS.Stdout, unknownWS.Stderr)
+	}
+
+	// 3. --db locked to alpha (slug resolves to ws_alpha): alpha works, ws_beta / beta fail closed with zero leaks.
+	cmd := exec.Command(testBinPath, "mcp", "--db", dbPath, "--workspace-id", "alpha")
+	cmd.Dir = workDir
+	cmd.Env = []string{
+		"HOME=" + homeDir,
+		"USERPROFILE=" + homeDir,
+		"APPDATA=" + homeDir,
+		"TMPDIR=" + tmpRoot,
+		"TEMP=" + tmpRoot,
+		"TMP=" + tmpRoot,
+		"HTTLI_MASTER_KEY=" + masterKey,
+		"PATH=" + os.Getenv("PATH"),
+	}
+	cmd.Stdin = strings.NewReader(strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_collections","arguments":{}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"inspect_request","arguments":{"collection_id":"alpha-col","request_id":"ping"}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"list_connections","arguments":{}}}`,
+		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"run_request","arguments":{"collection_id":"alpha-col","request_id":"ping","env_name":"prod"}}}`,
+		`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"list_collections","arguments":{"workspace_id":"ws_beta"}}}`,
+		`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"inspect_request","arguments":{"collection_id":"beta-col","request_id":"steal","workspace_id":"ws_beta"}}}`,
+		`{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"run_request","arguments":{"collection_id":"beta-col","request_id":"steal","env_name":"prod","workspace_id":"ws_beta"}}}`,
+		`{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"list_connections","arguments":{"workspace_id":"ws_beta"}}}`,
+		`{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"list_collections","arguments":{"workspace_id":"beta"}}}`,
+	}, "\n") + "\n")
+
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("httli mcp --db --workspace-id alpha failed: %v\nstderr=%s\nstdout=%s", err, stderr.String(), stdout.String())
+	}
+
+	outStr := stdout.String()
+	combinedOut := outStr + "\n" + stderr.String()
+	for _, forbidden := range []string{
+		"beta-col",
+		"beta-conn",
+		"beta.internal.example",
+		"beta-secret-999",
+		"alpha-secret-111",
+		"ws_beta",
+		"steal",
+	} {
+		if strings.Contains(combinedOut, forbidden) {
+			t.Fatalf("workspace-locked mcp output leaked %q:\nstdout:\n%s\nstderr:\n%s", forbidden, outStr, stderr.String())
+		}
+	}
+
+	type rpcResp struct {
+		ID     json.RawMessage `json:"id"`
+		Result json.RawMessage `json:"result"`
+		Error  *struct {
+			Code    int    `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	var resps []rpcResp
+	sc := bufio.NewScanner(&stdout)
+	for sc.Scan() {
+		var r rpcResp
+		if err := json.Unmarshal(sc.Bytes(), &r); err != nil {
+			t.Fatalf("invalid JSON-RPC response line %q: %v", sc.Text(), err)
+		}
+		resps = append(resps, r)
+	}
+	if len(resps) != 10 {
+		t.Fatalf("expected 10 JSON-RPC responses, got %d:\n%s", len(resps), outStr)
+	}
+
+	// Responses 1..4 (init, alpha list_collections, alpha inspect_request, alpha list_connections) succeed cleanly.
+	if resps[0].Error != nil {
+		t.Fatalf("initialize error: %+v", resps[0].Error)
+	}
+	if resps[1].Error != nil || !strings.Contains(string(resps[1].Result), "alpha-col") {
+		t.Fatalf("alpha list_collections failed: err=%+v result=%s", resps[1].Error, string(resps[1].Result))
+	}
+	if resps[2].Error != nil || !strings.Contains(string(resps[2].Result), "alpha-conn") {
+		t.Fatalf("alpha inspect_request failed: err=%+v result=%s", resps[2].Error, string(resps[2].Result))
+	}
+	if resps[3].Error != nil || !strings.Contains(string(resps[3].Result), "https://127.0.0.1:9999") {
+		t.Fatalf("alpha list_connections failed: err=%+v result=%s", resps[3].Error, string(resps[3].Result))
+	}
+	// Response 5 (alpha run_request) runs against ws_alpha and hits strict SSRF block on loopback.
+	if resps[4].Error != nil || !strings.Contains(string(resps[4].Result), "ssrf_blocked") {
+		t.Fatalf("expected alpha run_request to reach runner and hit ssrf_blocked, got err=%+v result=%s", resps[4].Error, string(resps[4].Result))
+	}
+
+	// Responses 6..10 (all cross-workspace ws_beta / beta attempts) MUST fail closed with JSON-RPC error -32602.
+	for idx := 5; idx < 10; idx++ {
+		if resps[idx].Error == nil {
+			t.Fatalf("cross-workspace response[%d] expected JSON-RPC error, got result=%s", idx, string(resps[idx].Result))
+		}
+		if resps[idx].Error.Code != -32602 {
+			t.Fatalf("cross-workspace response[%d] error code = %d, want -32602 (%s)", idx, resps[idx].Error.Code, resps[idx].Error.Message)
+		}
+	}
+}
+
+func TestCLI_Wave2_ReviewRegressions(t *testing.T) {
+	workDir, tmpRoot := setupCLIWorkspace(t)
+	homeDir := filepath.Join(filepath.Dir(workDir), "home")
+
+	var postMethods []string
+	diffSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/a":
+			_, _ = io.WriteString(w, `{"token":"public-alpha-111"}`)
+		case "/b":
+			_, _ = io.WriteString(w, `{"token":"public-beta-222"}`)
+		case "/create":
+			postMethods = append(postMethods, r.Method)
+			_, _ = io.WriteString(w, `{"method":"`+r.Method+`"}`)
+		case "/botpath-sec-999/getMe":
+			_, _ = io.WriteString(w, `{"ok":true}`)
+		default:
+			_, _ = io.WriteString(w, `{"ok":true}`)
+		}
+	}))
+	defer diffSrv.Close()
+
+	// 1. [H-4] diff must NOT heuristically redact non-secret JSON fields like "token" into false equality
+	diffRes := runCLI(t, workDir, tmpRoot, nil, "diff", diffSrv.URL+"/a", diffSrv.URL+"/b", "--fail-on-diff", "--no-history")
+	if diffRes.ExitCode == 0 {
+		t.Fatalf("expected diff --fail-on-diff to exit nonzero when token JSON fields differ, got exit=0 stdout=%s", diffRes.Stdout)
+	}
+	if !strings.Contains(diffRes.Stdout, "public-alpha-111") || !strings.Contains(diffRes.Stdout, "public-beta-222") {
+		t.Fatalf("diff output heuristically altered non-secret JSON fields:\n%s", diffRes.Stdout)
+	}
+
+	// 2. [H-3] HTTLI_ROLE=runner blocks ad-hoc URLs; HTTLI_ROLE=viewer blocks execution
+	runnerAdHoc := runCLI(t, workDir, tmpRoot, map[string]string{"HTTLI_ROLE": "runner"}, diffSrv.URL+"/a", "--no-history")
+	if runnerAdHoc.ExitCode == 0 {
+		t.Fatalf("expected HTTLI_ROLE=runner to reject ad-hoc URL request, got exit=0")
+	}
+	runnerDiff := runCLI(t, workDir, tmpRoot, map[string]string{"HTTLI_ROLE": "runner"}, "diff", diffSrv.URL+"/a", diffSrv.URL+"/b", "--no-history")
+	if runnerDiff.ExitCode == 0 {
+		t.Fatalf("expected HTTLI_ROLE=runner to reject ad-hoc URL diff, got exit=0")
+	}
+	viewerSend := runCLI(t, workDir, tmpRoot, map[string]string{"HTTLI_ROLE": "viewer"}, diffSrv.URL+"/a", "--no-history")
+	if viewerSend.ExitCode == 0 {
+		t.Fatalf("expected HTTLI_ROLE=viewer to reject request execution, got exit=0")
+	}
+
+	// 3. [H-7] Exact URL path secrets scrubbed before history.json write
+	if err := os.WriteFile(filepath.Join(workDir, ".env"), []byte("BOT_TOKEN=botpath-sec-999\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	histReq := runCLI(t, workDir, tmpRoot, nil, diffSrv.URL+"/{{BOT_TOKEN}}/getMe", "-q")
+	if histReq.ExitCode != 0 {
+		t.Fatalf("history request failed: %s", histReq.Stderr)
+	}
+	ws, err := workspace.Resolve(workspace.ResolveOptions{CWD: workDir, HomeDir: homeDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	histRaw, err := os.ReadFile(ws.HistoryPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(histRaw), "botpath-sec-999") {
+		t.Fatalf("history.json leaked URL path secret:\n%s", string(histRaw))
+	}
+
+	// 4. [M-2] serve rejects /0 in --allow-cidr; [M-4] login refuses plaintext non-loopback HTTP
+	badCIDR := runCLI(t, workDir, tmpRoot, nil, "serve", "--allow-cidr", "0.0.0.0/0")
+	if badCIDR.ExitCode == 0 || !strings.Contains(badCIDR.Stderr, "/0") {
+		t.Fatalf("expected /0 --allow-cidr rejection, got exit=%d stderr=%s", badCIDR.ExitCode, badCIDR.Stderr)
+	}
+	badLogin := runCLI(t, workDir, tmpRoot, nil, "login", "--server", "http://api.example.com", "--token", "pat_123")
+	if badLogin.ExitCode == 0 || !strings.Contains(badLogin.Stderr, "plaintext HTTP") {
+		t.Fatalf("expected plaintext non-loopback login rejection, got exit=%d stderr=%s", badLogin.ExitCode, badLogin.Stderr)
+	}
+
+	// 5. [R-1] Zero-flag collection runs preserve non-GET methods and work under HTTLI_ROLE=runner
+	savePost := runCLI(t, workDir, tmpRoot, nil, "col", "save", "api/create", "-m", "POST", "-u", diffSrv.URL+"/create", "-d", `{"ok":true}`)
+	if savePost.ExitCode != 0 {
+		t.Fatalf("col save POST failed: %s", savePost.Stderr)
+	}
+	zeroRun := runCLI(t, workDir, tmpRoot, nil, "col", "run", "api/create")
+	if zeroRun.ExitCode != 0 {
+		t.Fatalf("zero-flag col run failed (exit %d): %s", zeroRun.ExitCode, zeroRun.Stderr)
+	}
+	runnerZeroRun := runCLI(t, workDir, tmpRoot, map[string]string{"HTTLI_ROLE": "runner"}, "col", "run", "api/create")
+	if runnerZeroRun.ExitCode != 0 {
+		t.Fatalf("HTTLI_ROLE=runner zero-flag col run failed (exit %d): %s", runnerZeroRun.ExitCode, runnerZeroRun.Stderr)
+	}
+	if len(postMethods) != 2 || postMethods[0] != "POST" || postMethods[1] != "POST" {
+		t.Fatalf("expected POST preserved on zero-flag collection runs, got: %v", postMethods)
+	}
 }

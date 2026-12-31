@@ -78,11 +78,12 @@ type Scrubber struct {
 	mask          string
 	heuristic     bool
 
-	cachedVersion  uint64
-	hasVersion     bool
-	cachedSecrets  []string
-	cachedVariants []string
-	cachedReplacer *strings.Replacer
+	cachedVersion        uint64
+	hasVersion           bool
+	cachedSecrets        []string
+	cachedVariants       []string
+	cachedProperPrefixes map[string]struct{}
+	cachedReplacer       *strings.Replacer
 }
 
 var _ domain.SecretScrubber = (*Scrubber)(nil)
@@ -384,9 +385,10 @@ func (s *Scrubber) WrapWriter(w io.Writer) io.Writer {
 	}
 }
 
-// WrapStreamWriter returns an io.WriteCloser that buffers a sliding tail window equal to the
-// longest active secret variant so secrets split across chunk boundaries are scrubbed before reaching w.
-// Callers must call Close() or Flush() at end-of-stream to emit remaining trailing bytes.
+// WrapStreamWriter returns an io.WriteCloser that holds back only the longest trailing
+// suffix of pending bytes that matches a proper prefix of an active secret variant,
+// flushing all non-matching bytes immediately. Callers must call Close() or Flush() at
+// end-of-stream to emit any remaining trailing bytes through ScrubBytes.
 func (s *Scrubber) WrapStreamWriter(w io.Writer) *StreamWriter {
 	if w == nil {
 		w = io.Discard
@@ -449,21 +451,8 @@ func (w *StreamWriter) Write(p []byte) (int, error) {
 	}
 	w.pending = append(w.pending, p...)
 
-	keepTail := 0
-	if w.scrubber != nil {
-		_, variants := w.scrubber.exactReplacer()
-		if len(variants) > 0 && len(variants[0]) > 1 {
-			keepTail = len(variants[0]) - 1
-		}
-	}
-
-	if keepTail == 0 {
-		var out []byte
-		if w.scrubber != nil {
-			out = w.scrubber.ScrubBytes(w.pending)
-		} else {
-			out = append([]byte(nil), w.pending...)
-		}
+	if w.scrubber == nil {
+		out := append([]byte(nil), w.pending...)
 		w.pending = w.pending[:0]
 		if err := writeAll(w.dst, out); err != nil {
 			return 0, err
@@ -471,22 +460,26 @@ func (w *StreamWriter) Write(p []byte) (int, error) {
 		return len(p), nil
 	}
 
-	if len(w.pending) <= keepTail {
+	replacer, variants, properPrefixes := w.scrubber.exactReplacerWithPrefixes()
+	if len(variants) == 0 {
+		out := w.scrubber.ScrubBytes(w.pending)
+		w.pending = w.pending[:0]
+		if err := writeAll(w.dst, out); err != nil {
+			return 0, err
+		}
 		return len(p), nil
 	}
 
-	// Scrub the whole pending buffer first, then hold back up to keepTail bytes
-	// ONLY if the tail ends with a potential split prefix of an active secret variant.
-	scrubbed := w.scrubber.ScrubBytes(w.pending)
-	flushLen := len(scrubbed) - keepTail
-	if flushLen <= 0 {
-		w.pending = scrubbed
-		return len(p), nil
+	flushStr, heldStr := replaceExactWithTailHold(string(w.pending), replacer, variants, properPrefixes, w.scrubber.Mask())
+	if flushStr != "" && w.scrubber.heuristic {
+		flushStr = w.scrubber.scrubHeuristics(flushStr)
 	}
-	if err := writeAll(w.dst, scrubbed[:flushLen]); err != nil {
-		return 0, err
+	if flushStr != "" {
+		if err := writeAll(w.dst, []byte(flushStr)); err != nil {
+			return 0, err
+		}
 	}
-	w.pending = append(w.pending[:0], scrubbed[flushLen:]...)
+	w.pending = append(w.pending[:0], heldStr...)
 	return len(p), nil
 }
 
@@ -545,22 +538,28 @@ func writeAll(dst io.Writer, data []byte) error {
 }
 
 func (s *Scrubber) exactReplacer() (*strings.Replacer, []string) {
+	r, v, _ := s.exactReplacerWithPrefixes()
+	return r, v
+}
+
+func (s *Scrubber) exactReplacerWithPrefixes() (*strings.Replacer, []string, map[string]struct{}) {
 	secrets, ver, hasVer := s.collectSecrets()
 
 	s.mu.RLock()
 	if hasVer && s.hasVersion && s.cachedVersion == ver {
-		r, v := s.cachedReplacer, s.cachedVariants
+		r, v, p := s.cachedReplacer, s.cachedVariants, s.cachedProperPrefixes
 		s.mu.RUnlock()
-		return r, v
+		return r, v, p
 	}
 	if !hasVer && !s.hasVersion && slicesEqual(s.cachedSecrets, secrets) && (len(secrets) == 0 || s.cachedReplacer != nil) {
-		r, v := s.cachedReplacer, s.cachedVariants
+		r, v, p := s.cachedReplacer, s.cachedVariants, s.cachedProperPrefixes
 		s.mu.RUnlock()
-		return r, v
+		return r, v, p
 	}
 	s.mu.RUnlock()
 
 	variants := expandSecretVariants(secrets)
+	properPrefixes := computeProperPrefixes(variants)
 	var replacer *strings.Replacer
 	if len(variants) > 0 {
 		mask := s.Mask()
@@ -576,10 +575,120 @@ func (s *Scrubber) exactReplacer() (*strings.Replacer, []string) {
 	s.hasVersion = hasVer
 	s.cachedSecrets = append([]string(nil), secrets...)
 	s.cachedVariants = variants
+	s.cachedProperPrefixes = properPrefixes
 	s.cachedReplacer = replacer
 	s.mu.Unlock()
 
-	return replacer, variants
+	return replacer, variants, properPrefixes
+}
+
+func computeProperPrefixes(variants []string) map[string]struct{} {
+	if len(variants) < 2 {
+		return nil
+	}
+	var prefixes map[string]struct{}
+	for i, v := range variants {
+		for j := 0; j < i; j++ {
+			if len(variants[j]) > len(v) && strings.HasPrefix(variants[j], v) {
+				if prefixes == nil {
+					prefixes = make(map[string]struct{})
+				}
+				prefixes[v] = struct{}{}
+				break
+			}
+		}
+	}
+	return prefixes
+}
+
+func replaceExactWithTailHold(s string, replacer *strings.Replacer, variants []string, properPrefixes map[string]struct{}, mask string) (string, string) {
+	if s == "" || len(variants) == 0 || replacer == nil {
+		return s, ""
+	}
+
+	hasTrailingProper := false
+	for p := range properPrefixes {
+		if strings.HasSuffix(s, p) {
+			hasTrailingProper = true
+			break
+		}
+	}
+
+	var (
+		post        string
+		lastMaskEnd int
+		heldTail    string
+	)
+
+	if !hasTrailingProper {
+		post = replacer.Replace(s)
+		if post != s {
+			if idx := strings.LastIndex(post, mask); idx >= 0 {
+				lastMaskEnd = idx + len(mask)
+			}
+		}
+	} else {
+		var b strings.Builder
+		b.Grow(len(s))
+		for i := 0; i < len(s); {
+			matched := ""
+			for _, v := range variants {
+				if len(v) <= len(s)-i && strings.HasPrefix(s[i:], v) {
+					matched = v
+					break
+				}
+			}
+			if matched == "" {
+				b.WriteByte(s[i])
+				i++
+				continue
+			}
+			if i+len(matched) == len(s) {
+				if _, isPrefix := properPrefixes[matched]; isPrefix {
+					heldTail = s[i:]
+					break
+				}
+			}
+			b.WriteString(mask)
+			lastMaskEnd = b.Len()
+			i += len(matched)
+		}
+		post = b.String()
+	}
+
+	if heldTail != "" {
+		return post, heldTail
+	}
+
+	tail := post[lastMaskEnd:]
+	holdLen := longestProperPrefixSuffix(tail, variants)
+	if holdLen == 0 {
+		return post, ""
+	}
+	split := len(post) - holdLen
+	return post[:split], post[split:]
+}
+
+func longestProperPrefixSuffix(s string, variants []string) int {
+	if len(s) == 0 || len(variants) == 0 || len(variants[0]) <= 1 {
+		return 0
+	}
+	maxCheck := len(variants[0]) - 1
+	if len(s) < maxCheck {
+		maxCheck = len(s)
+	}
+	for l := maxCheck; l >= 1; l-- {
+		suf := s[len(s)-l:]
+		for _, v := range variants {
+			if len(v) <= l {
+				break
+			}
+			if strings.HasPrefix(v, suf) {
+				return l
+			}
+		}
+	}
+	return 0
 }
 
 func (s *Scrubber) collectSecrets() ([]string, uint64, bool) {

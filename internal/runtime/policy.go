@@ -74,19 +74,8 @@ func ValidateRuntimePolicy(ctx *Context, cfg *config.Config) error {
 		}
 	}
 
-	if cfg.Insecure {
-		if !policy.AllowInsecureTLS {
-			return &domain.PolicyError{
-				Code: "INSECURE_TLS_DENIED",
-				Err:  fmt.Errorf("--insecure (-k) is blocked by security policy"),
-			}
-		}
-		if !isPrivilegedTLSRole(policy.Role) && IsSecretBearingRequest(cfg, env) {
-			return &domain.PolicyError{
-				Code: "INSECURE_TLS_SECRET_DENIED",
-				Err:  fmt.Errorf("--insecure (-k) is denied for role %q on secret-bearing requests", policy.Role),
-			}
-		}
+	if err := validateEffectiveInsecureTLS(policy, env, cfg, cfg.Insecure); err != nil {
+		return err
 	}
 
 	if (policy.ReadOnly || cfg.ReadOnly) && !config.IsReadOnlyMethod(cfg.Method) {
@@ -109,6 +98,60 @@ func ValidateRuntimePolicy(ctx *Context, cfg *config.Config) error {
 		}
 	}
 
+	return nil
+}
+
+// ValidateProfileTLS enforces TLS policy rules across both cfg and an optional ConnectionProfile's TLSProfile.
+// It checks local certificate file path usage when AllowLocalFiles is false, and enforces AllowInsecureTLS
+// as well as non-privileged secret-bearing restrictions against the effective insecure flag
+// (cfg.Insecure || (tlsProfile != nil && tlsProfile.Insecure)).
+func ValidateProfileTLS(ctx *Context, cfg *config.Config, tlsProfile *domain.TLSProfile) error {
+	var policy domain.SecurityPolicy
+	var env *EnvScope
+	if ctx != nil {
+		policy = ctx.Policy
+		env = ctx.Env
+	}
+
+	if !policy.AllowLocalFiles {
+		if cfg != nil && strings.TrimSpace(cfg.CACert) != "" {
+			return &domain.PolicyError{
+				Code: "LOCAL_FILES_BLOCKED",
+				Err:  fmt.Errorf("--cacert file path %q is blocked when AllowLocalFiles is false", cfg.CACert),
+			}
+		}
+		if tlsProfile != nil {
+			if strings.TrimSpace(tlsProfile.CACert) != "" ||
+				strings.TrimSpace(tlsProfile.ClientCert) != "" ||
+				strings.TrimSpace(tlsProfile.ClientKey) != "" {
+				return &domain.PolicyError{
+					Code: "LOCAL_FILES_BLOCKED",
+					Err:  fmt.Errorf("connection TLS file paths (cacert/client_cert/client_key) are blocked when AllowLocalFiles is false"),
+				}
+			}
+		}
+	}
+
+	effectiveInsecure := (cfg != nil && cfg.Insecure) || (tlsProfile != nil && tlsProfile.Insecure)
+	return validateEffectiveInsecureTLS(policy, env, cfg, effectiveInsecure)
+}
+
+func validateEffectiveInsecureTLS(policy domain.SecurityPolicy, env *EnvScope, cfg *config.Config, insecure bool) error {
+	if !insecure {
+		return nil
+	}
+	if !policy.AllowInsecureTLS {
+		return &domain.PolicyError{
+			Code: "INSECURE_TLS_DENIED",
+			Err:  fmt.Errorf("--insecure (-k) / insecure TLS is blocked by security policy"),
+		}
+	}
+	if !isPrivilegedTLSRole(policy.Role) && IsSecretBearingRequest(cfg, env) {
+		return &domain.PolicyError{
+			Code: "INSECURE_TLS_SECRET_DENIED",
+			Err:  fmt.Errorf("--insecure (-k) / insecure TLS is denied for role %q on secret-bearing requests", policy.Role),
+		}
+	}
 	return nil
 }
 

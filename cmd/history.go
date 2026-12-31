@@ -4,10 +4,12 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/I-invincib1e/httli/internal/app"
 	"github.com/I-invincib1e/httli/internal/config"
+	"github.com/I-invincib1e/httli/internal/domain"
 	"github.com/I-invincib1e/httli/internal/history"
 	"github.com/I-invincib1e/httli/internal/runtime"
 )
@@ -84,6 +86,12 @@ var RerunCmd = &Command{
 		}
 
 		policy := app.DefaultCLISecurityPolicy(app.DefaultCLIRole())
+		if strings.EqualFold(policy.Role, domain.RoleViewer) || !policy.AllowPrivilegedMutators {
+			return &domain.PolicyError{
+				Code: "MUTATORS_DENIED",
+				Err:  fmt.Errorf("role %s cannot re-run raw history URLs (use saved collections via 'httli col run')", policy.Role),
+			}
+		}
 		if !policy.AllowLocalFiles {
 			if err := checkLocalFileArgsBlocked(flagArgs); err != nil {
 				return err

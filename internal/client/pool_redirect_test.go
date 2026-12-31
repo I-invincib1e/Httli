@@ -1,6 +1,7 @@
 package client
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
@@ -22,7 +23,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/I-invincib1e/httli/internal/config"
 	"github.com/I-invincib1e/httli/internal/domain"
+	"github.com/I-invincib1e/httli/internal/redact"
 )
 
 func TestTransportPool_StrictModeProxyNilAndNoDialTLSBypass(t *testing.T) {
@@ -469,4 +472,167 @@ func generateSelfSignedCertPEM(t *testing.T) []byte {
 		t.Fatal(err)
 	}
 	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+}
+
+func TestCheckRedirect_AllActiveHostAllowlistsAndPathCredentialHardening(t *testing.T) {
+	var destURL *url.URL
+	var destHeaders http.Header
+	destSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		destURL = r.URL
+		destHeaders = r.Header.Clone()
+		w.WriteHeader(200)
+	}))
+	defer destSrv.Close()
+
+	originSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/to-dest":
+			http.Redirect(w, r, destSrv.URL+"/ok?x-amz-signature=sig123&x-amz-credential=cred123&keep=1", http.StatusFound)
+		case "/to-dest-path-secret":
+			http.Redirect(w, r, destSrv.URL+"/leak/top-secret-tok/end", http.StatusFound)
+		case "/to-dest-encoded-path-secret":
+			http.Redirect(w, r, destSrv.URL+"/leak/top%2Dsecret%2Dtok/end", http.StatusFound)
+		case "/same-path-secret":
+			http.Redirect(w, r, "/ok/top-secret-tok", http.StatusFound)
+		case "/ok/top-secret-tok":
+			w.WriteHeader(200)
+			_, _ = w.Write([]byte("same-secret-ok"))
+		}
+	}))
+	defer originSrv.Close()
+
+	originHost := strings.TrimPrefix(originSrv.URL, "http://")
+	destHost := strings.TrimPrefix(destSrv.URL, "http://")
+
+	// [M-1] Table-driven redirect allowlist intersection tests
+	allowTests := []struct {
+		name             string
+		policyAllowed    string
+		optsAllowed      string
+		cfgAllowed       string
+		wantRedirectPass bool
+	}{
+		{
+			name:             "all lists allow both origin and dest",
+			policyAllowed:    originHost + "," + destHost,
+			optsAllowed:      originHost + "," + destHost,
+			cfgAllowed:       originHost + "," + destHost,
+			wantRedirectPass: true,
+		},
+		{
+			name:             "opts.AllowedHosts restricts redirect even when policy & cfg allow dest",
+			policyAllowed:    originHost + "," + destHost,
+			optsAllowed:      originHost,
+			cfgAllowed:       originHost + "," + destHost,
+			wantRedirectPass: false,
+		},
+		{
+			name:             "cfg.AllowedHosts restricts redirect even when policy & opts allow dest",
+			policyAllowed:    originHost + "," + destHost,
+			optsAllowed:      originHost + "," + destHost,
+			cfgAllowed:       originHost,
+			wantRedirectPass: false,
+		},
+		{
+			name:             "policy.AllowedHosts restricts redirect even when opts & cfg allow dest",
+			policyAllowed:    originHost,
+			optsAllowed:      originHost + "," + destHost,
+			cfgAllowed:       originHost + "," + destHost,
+			wantRedirectPass: false,
+		},
+	}
+
+	for _, tc := range allowTests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &config.Config{
+				Method:          http.MethodGet,
+				URL:             originSrv.URL + "/to-dest",
+				FollowRedirects: true,
+				AllowedHosts:    tc.cfgAllowed,
+				Timeout:         3 * time.Second,
+			}
+			opts := ExecutionOptions{
+				HasPolicy: true,
+				Policy: domain.SecurityPolicy{
+					Mode:         domain.ModeCLI,
+					SSRFMode:     domain.SSRFModeOff,
+					AllowedHosts: tc.policyAllowed,
+				},
+				AllowedHosts: tc.optsAllowed,
+			}
+			resp, err := ExecuteRequestWithOptions(context.Background(), cfg, opts)
+			if tc.wantRedirectPass {
+				if err != nil || resp == nil || resp.StatusCode != 200 {
+					t.Fatalf("expected redirect to succeed, got resp=%+v err=%v", resp, err)
+				}
+			} else {
+				if err == nil {
+					t.Fatal("expected redirect to unapproved host to be blocked")
+				}
+				var pe *config.PolicyError
+				if !errors.As(err, &pe) {
+					t.Fatalf("expected *config.PolicyError for blocked redirect host, got %T: %v", err, err)
+				}
+			}
+		})
+	}
+
+	// [M-3] Cross-origin strips x-amz-signature & x-amz-credential even with heuristic disabled
+	scrubberNoHeuristic := redact.NewScrubber(
+		redact.SecretProviderFunc(func() []string { return []string{"top-secret-tok"} }),
+		redact.WithHeuristic(false),
+	)
+	hc := &http.Client{
+		CheckRedirect: NewCheckRedirect(RedirectPolicy{
+			FollowRedirects: true,
+			Scrubber:        scrubberNoHeuristic,
+		}),
+	}
+
+	req, _ := http.NewRequest(http.MethodGet, originSrv.URL+"/to-dest", nil)
+	req.Header.Set("X-Amz-Signature", "aws-sig-val")
+	req.Header.Set("X-Amz-Credential", "aws-cred-val")
+	req.Header.Set("X-Safe", "keep-me")
+	resp, err := hc.Do(req)
+	if err != nil {
+		t.Fatalf("redirect failed: %v", err)
+	}
+	_ = resp.Body.Close()
+
+	if destHeaders.Get("X-Amz-Signature") != "" || destHeaders.Get("X-Amz-Credential") != "" {
+		t.Fatalf("expected x-amz-* headers stripped, got sig=%q cred=%q", destHeaders.Get("X-Amz-Signature"), destHeaders.Get("X-Amz-Credential"))
+	}
+	if destHeaders.Get("X-Safe") != "keep-me" {
+		t.Fatalf("expected non-sensitive header preserved, got %q", destHeaders.Get("X-Safe"))
+	}
+	q := destURL.Query()
+	if q.Get("x-amz-signature") != "" || q.Get("x-amz-credential") != "" {
+		t.Fatalf("expected x-amz-* query params stripped, got rawQuery=%q", destURL.RawQuery)
+	}
+	if q.Get("keep") != "1" {
+		t.Fatalf("expected non-sensitive query param preserved, got rawQuery=%q", destURL.RawQuery)
+	}
+
+	// [M-3] Cross-origin redirect with secret in URL Path or RawPath is blocked with PolicyError
+	for _, pathTarget := range []string{"/to-dest-path-secret", "/to-dest-encoded-path-secret"} {
+		_, err := hc.Get(originSrv.URL + pathTarget)
+		if err == nil {
+			t.Fatalf("expected cross-origin redirect with secret path (%s) to be blocked", pathTarget)
+		}
+		var pe *domain.PolicyError
+		if !errors.As(err, &pe) || pe.Code != "redirect_secret_path_blocked" {
+			t.Fatalf("expected PolicyError(redirect_secret_path_blocked) for %s, got %T: %v", pathTarget, err, err)
+		}
+	}
+
+	// Same-origin redirect with secret in path remains allowed
+	sameResp, err := hc.Get(originSrv.URL + "/same-path-secret")
+	if err != nil {
+		t.Fatalf("expected same-origin redirect to succeed, got: %v", err)
+	}
+	body, _ := io.ReadAll(sameResp.Body)
+	_ = sameResp.Body.Close()
+	if string(body) != "same-secret-ok" {
+		t.Fatalf("unexpected body: %q", body)
+	}
 }

@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -158,7 +159,13 @@ func (r *CollectionRunner) execute(
 		}
 	}
 
-	envScope, err := r.loadEnvScope(ctx, wsID, envName, req.UserID, policy)
+	resolver, err := r.loadConnectionResolver(ctx, wsID)
+	if err != nil {
+		return nil, err
+	}
+
+	referencedKeys := collectRunnerReferencedKeys(ctx, r.store, wsID, rd, resolver)
+	envScope, err := r.loadEnvScope(ctx, wsID, envName, req.UserID, policy, referencedKeys)
 	if err != nil {
 		return nil, err
 	}
@@ -179,11 +186,6 @@ func (r *CollectionRunner) execute(
 		runtime.WithScrubber(scrubber),
 		runtime.WithWorkspaceID(wsID),
 	)
-
-	resolver, err := r.loadConnectionResolver(ctx, wsID)
-	if err != nil {
-		return nil, scrubber.ScrubError(err)
-	}
 
 	// Pre-interpolate URL/target if connection hint isn't using @conn syntax so exact origin matching sees concrete URL.
 	rawTarget := cfg.URL
@@ -207,6 +209,7 @@ func (r *CollectionRunner) execute(
 	var connTLS *domain.TLSProfile
 	var connProxy string
 	var connResolve map[string]string
+	var connAllowedHosts string
 	var sessKey domain.SessionKey
 	var hasSessionKey bool
 	var initialSessionToken string
@@ -226,7 +229,7 @@ func (r *CollectionRunner) execute(
 		if strings.TrimSpace(cfg.Usage) == "" && strings.TrimSpace(prof.Usage) != "" {
 			cfg.Usage = prof.Usage
 		}
-		if cfg.Timeout == 0 && prof.Timeout != "" {
+		if !cfg.HasFlag("timeout") && prof.Timeout != "" {
 			if d, pErr := time.ParseDuration(prof.Timeout); pErr == nil && d > 0 {
 				cfg.Timeout = d
 			}
@@ -237,7 +240,8 @@ func (r *CollectionRunner) execute(
 			}
 		}
 		if strings.TrimSpace(prof.AllowedHosts) != "" {
-			if err := config.CheckRequestPolicy(&config.Config{Method: cfg.Method, AllowedHosts: prof.AllowedHosts}, resolvedConn.TargetURL); err != nil {
+			connAllowedHosts = strings.TrimSpace(prof.AllowedHosts)
+			if err := config.CheckRequestPolicy(&config.Config{Method: cfg.Method, AllowedHosts: connAllowedHosts}, resolvedConn.TargetURL); err != nil {
 				return nil, scrubber.ScrubError(&domain.PolicyError{Code: "HOST_NOT_ALLOWED", Err: err})
 			}
 		}
@@ -276,27 +280,23 @@ func (r *CollectionRunner) execute(
 			if cached, ok := r.refresh.GetCachedToken(ctx, sessKey); ok {
 				cachedSess = cached
 				initialSessionToken = cached.AccessToken
-				extraSecrets = append(extraSecrets, cached.AccessToken)
+				extraSecrets = append(extraSecrets, cached.AccessToken, cached.RefreshToken)
+			} else if prof.Auth.RefreshOn401 &&
+				(strings.EqualFold(prof.Auth.Type, "oauth2_cc") || strings.EqualFold(prof.Auth.Type, "collection_login")) {
+				// Pre-authenticate on cold start when RefreshOn401 is enabled so we don't waste an unauthenticated round trip.
+				refreshed, _, refErr := r.refreshConnectionSession(ctx, wsID, envName, req.UserID, policy, prof, resolver, sessKey, "", envScope, buildScrubber())
+				if refErr != nil {
+					return nil, scrubber.ScrubError(refErr)
+				}
+				cachedSess = refreshed
+				initialSessionToken = refreshed.AccessToken
+				extraSecrets = append(extraSecrets, refreshed.AccessToken, refreshed.RefreshToken)
 			}
 		}
 
 		connHeaders, authErr := conn.BuildAuthHeaders(prof, cachedSess, envScope.Lookup)
 		if authErr != nil {
-			// When 401 refresh is configured for collection_login/oauth2_cc and session is empty,
-			// pre-authenticate before failing if no static token is present.
-			if prof.Auth != nil && prof.Auth.RefreshOn401 && cachedSess == nil &&
-				(strings.EqualFold(prof.Auth.Type, "oauth2_cc") || strings.EqualFold(prof.Auth.Type, "collection_login")) {
-				refreshed, _, refErr := r.refreshConnectionSession(ctx, wsID, envName, req.UserID, policy, prof, sessKey, "", envScope, extraSecrets)
-				if refErr != nil {
-					return nil, scrubber.ScrubError(refErr)
-				}
-				initialSessionToken = refreshed.AccessToken
-				extraSecrets = append(extraSecrets, refreshed.AccessToken)
-				connHeaders, authErr = conn.BuildAuthHeaders(prof, refreshed, envScope.Lookup)
-			}
-			if authErr != nil {
-				return nil, scrubber.ScrubError(authErr)
-			}
+			return nil, scrubber.ScrubError(authErr)
 		}
 
 		if len(connHeaders) > 0 {
@@ -336,6 +336,10 @@ func (r *CollectionRunner) execute(
 	if err := runtime.ValidateRuntimePolicy(rtCtx, cfg); err != nil {
 		return nil, scrubber.ScrubError(err)
 	}
+	if err := runtime.ValidateProfileTLS(rtCtx, cfg, connTLS); err != nil {
+		return nil, scrubber.ScrubError(err)
+	}
+	cfg.Timeout = clampNonCLITimeout(policy, cfg.Timeout)
 
 	maxBytes := policy.MaxBufferedBodyBytes
 	if cfg.MaxBytes > 0 && (maxBytes <= 0 || int64(cfg.MaxBytes) < maxBytes) {
@@ -369,6 +373,7 @@ func (r *CollectionRunner) execute(
 			Scrubber:     attemptScrubber,
 			SecretValues: append(envScope.SecretValues(), extraSecrets...),
 			MaxBodyBytes: maxBytes,
+			AllowedHosts: connAllowedHosts,
 			Stderr:       io.Discard,
 			OnCrossOriginRedirect: func(_, _ *url.URL) {
 				crossed.Store(true)
@@ -381,23 +386,43 @@ func (r *CollectionRunner) execute(
 		}
 
 		tracker := output.NewStreamUsageTracker(attemptCfg)
+		var streamBuf bytes.Buffer
+		streamScrubber := attemptScrubber.WrapStreamWriter(&streamBuf)
 		execOpts.StreamCallbacks = &client.StreamCallbacks{
 			OnEvent: func(ev client.StreamEvent) (bool, error) {
 				emittedToken := tracker.Observe(ev)
-				chunk := domain.StreamChunk{
-					Type:      "event",
-					Event:     ev.Event,
-					ID:        ev.ID,
-					ElapsedMs: ev.At.Milliseconds(),
-					Data:      attemptScrubber.ScrubBytes(ev.Data),
+				var scrubbedData []byte
+				if len(ev.Data) > 0 {
+					_, _ = streamScrubber.Write(ev.Data)
+					if streamBuf.Len() > 0 {
+						scrubbedData = append([]byte(nil), streamBuf.Bytes()...)
+						streamBuf.Reset()
+					}
 				}
-				if err := emit(chunk); err != nil {
-					return emittedToken, err
+				if len(scrubbedData) > 0 || ev.Event != "" || ev.ID != "" {
+					chunk := domain.StreamChunk{
+						Type:      "event",
+						Event:     ev.Event,
+						ID:        ev.ID,
+						ElapsedMs: ev.At.Milliseconds(),
+						Data:      scrubbedData,
+					}
+					if err := emit(chunk); err != nil {
+						return emittedToken, err
+					}
 				}
 				return emittedToken, nil
 			},
 		}
 		resp, execErr := client.ExecuteRequestWithOptions(ctx, attemptCfg, execOpts)
+		_ = streamScrubber.Close()
+		if streamBuf.Len() > 0 && execErr == nil {
+			_ = emit(domain.StreamChunk{
+				Type: "event",
+				Data: append([]byte(nil), streamBuf.Bytes()...),
+			})
+			streamBuf.Reset()
+		}
 		if execErr != nil {
 			var aborted *client.StreamAbortedError
 			if errors.As(execErr, &aborted) && aborted.Resp != nil {
@@ -413,11 +438,11 @@ func (r *CollectionRunner) execute(
 	if execErr == nil && resp != nil && resp.StatusCode == http.StatusUnauthorized &&
 		emit == nil && !crossedOrigin && hasSessionKey &&
 		resolvedConn != nil && resolvedConn.Profile.Auth != nil && resolvedConn.Profile.Auth.RefreshOn401 {
-		refreshed, _, refErr := r.refreshConnectionSession(ctx, wsID, envName, req.UserID, policy, resolvedConn.Profile, sessKey, initialSessionToken, envScope, extraSecrets)
+		refreshed, _, refErr := r.refreshConnectionSession(ctx, wsID, envName, req.UserID, policy, resolvedConn.Profile, resolver, sessKey, initialSessionToken, envScope, scrubber)
 		if refErr != nil {
 			return nil, scrubber.ScrubError(refErr)
 		}
-		extraSecrets = append(extraSecrets, refreshed.AccessToken)
+		extraSecrets = append(extraSecrets, refreshed.AccessToken, refreshed.RefreshToken)
 		scrubber = buildScrubber()
 		resp, usageStats, _, execErr = executeAttempt(scrubber, refreshed.AccessToken)
 	}
@@ -440,15 +465,34 @@ func (r *CollectionRunner) execute(
 	return result, nil
 }
 
+const maxNonCLITimeout = 2 * time.Minute
+
+func clampNonCLITimeout(policy domain.SecurityPolicy, d time.Duration) time.Duration {
+	if policy.Mode != domain.ModeServer && policy.Mode != domain.ModeMCP {
+		return d
+	}
+	if d <= 0 {
+		return 30 * time.Second
+	}
+	if d > maxNonCLITimeout {
+		return maxNonCLITimeout
+	}
+	return d
+}
+
 func refreshConnectionWithLoader(
 	ctx context.Context,
 	pool *client.TransportPool,
 	rc *conn.RefreshCoordinator,
 	policy domain.SecurityPolicy,
 	prof domain.ConnectionProfile,
+	resolver *conn.ConnectionResolver,
+	envName string,
 	sessKey domain.SessionKey,
 	failedToken string,
 	envScope *runtime.EnvScope,
+	scrubber domain.SecretScrubber,
+	maxBodyBytes int64,
 	loadLogin func(ctx context.Context, name string) (*config.Config, error),
 ) (*domain.SessionRecord, bool, error) {
 	httpClient, err := pool.NewHTTPClient(client.TransportOptions{
@@ -484,20 +528,71 @@ func refreshConnectionWithLoader(
 				return nil, fmt.Errorf("load login_collection %q: %w", loginName, lErr)
 			}
 			lScope := envScope.Clone()
+			var loginTLS = prof.TLS
+			var loginProxy = prof.ProxyURL
+			var loginResolve = prof.Resolve
+			var loginAllowedHosts = strings.TrimSpace(prof.AllowedHosts)
+
+			if resolver != nil {
+				rawTarget := lcfg.URL
+				if !strings.HasPrefix(strings.TrimSpace(rawTarget), "@") && strings.Contains(rawTarget, "{{") {
+					if interp, iErr := lScope.Interpolate(rawTarget, lcfg.IgnoreMissingEnv); iErr == nil {
+						rawTarget = interp
+					}
+				}
+				if lConn, rErr := resolver.Resolve(rCtx, conn.ResolveInput{
+					Target:      rawTarget,
+					ProfileHint: lcfg.Conn,
+					Env:         envName,
+					Policy:      policy,
+				}); rErr != nil {
+					return nil, rErr
+				} else if lConn != nil {
+					if _, _, isAt, _ := conn.ParseConnTarget(lcfg.URL); isAt || !strings.Contains(lcfg.URL, "{{") {
+						lcfg.URL = lConn.TargetURL
+					}
+					if lConn.Profile.TLS != nil {
+						loginTLS = lConn.Profile.TLS
+					}
+					if lConn.Profile.ProxyURL != "" {
+						loginProxy = lConn.Profile.ProxyURL
+					}
+					if len(lConn.Profile.Resolve) > 0 {
+						loginResolve = lConn.Profile.Resolve
+					}
+					if strings.TrimSpace(lConn.Profile.AllowedHosts) != "" {
+						loginAllowedHosts = strings.TrimSpace(lConn.Profile.AllowedHosts)
+					}
+				}
+			}
+
 			if iErr := lScope.InterpolateConfig(lcfg); iErr != nil {
 				return nil, iErr
 			}
+			lcfg.Timeout = clampNonCLITimeout(policy, lcfg.Timeout)
 			lCtx := runtime.NewContext(runtime.WithPolicy(policy), runtime.WithEnv(lScope))
 			if vErr := runtime.ValidateRuntimePolicy(lCtx, lcfg); vErr != nil {
 				return nil, vErr
 			}
+			if vErr := runtime.ValidateProfileTLS(lCtx, lcfg, loginTLS); vErr != nil {
+				return nil, vErr
+			}
+			capBytes := maxBodyBytes
+			if capBytes <= 0 {
+				capBytes = 1 << 20
+			}
 			lResp, execErr := client.ExecuteRequestWithOptions(rCtx, lcfg, client.ExecutionOptions{
-				Policy:    policy,
-				HasPolicy: true,
-				Pool:      pool,
-				TLS:       prof.TLS,
-				ProxyURL:  prof.ProxyURL,
-				Resolve:   prof.Resolve,
+				Policy:       policy,
+				HasPolicy:    true,
+				Pool:         pool,
+				TLS:          loginTLS,
+				ProxyURL:     loginProxy,
+				Resolve:      loginResolve,
+				Scrubber:     scrubber,
+				SecretValues: lScope.SecretValues(),
+				MaxBodyBytes: capBytes,
+				AllowedHosts: loginAllowedHosts,
+				Stderr:       io.Discard,
 			})
 			if execErr != nil {
 				return nil, execErr
@@ -545,15 +640,16 @@ func refreshConnectionWithLoader(
 
 func (r *CollectionRunner) refreshConnectionSession(
 	ctx context.Context,
-	wsID, _, _ string,
+	wsID, envName, _ string,
 	policy domain.SecurityPolicy,
 	prof domain.ConnectionProfile,
+	resolver *conn.ConnectionResolver,
 	sessKey domain.SessionKey,
 	failedToken string,
 	envScope *runtime.EnvScope,
-	_ []string,
+	scrubber domain.SecretScrubber,
 ) (*domain.SessionRecord, bool, error) {
-	return refreshConnectionWithLoader(ctx, r.pool, r.refresh, policy, prof, sessKey, failedToken, envScope, func(rCtx context.Context, name string) (*config.Config, error) {
+	return refreshConnectionWithLoader(ctx, r.pool, r.refresh, policy, prof, resolver, envName, sessKey, failedToken, envScope, scrubber, policy.MaxBufferedBodyBytes, func(rCtx context.Context, name string) (*config.Config, error) {
 		lCol, lReq := SplitCollectionRequestName(name)
 		lrd, lErr := r.store.GetCollectionRequest(rCtx, wsID, lCol, lReq)
 		if lErr != nil {
@@ -563,12 +659,52 @@ func (r *CollectionRunner) refreshConnectionSession(
 	})
 }
 
-func (r *CollectionRunner) loadEnvScope(ctx context.Context, wsID, envName, userID string, policy domain.SecurityPolicy) (*runtime.EnvScope, error) {
+func collectRunnerReferencedKeys(ctx context.Context, store RequestStore, wsID string, rd *domain.RequestData, resolver *conn.ConnectionResolver) map[string]struct{} {
+	keys := make(map[string]struct{})
+	addReq := func(r *domain.RequestData) {
+		if r == nil {
+			return
+		}
+		extractPlaceholders(r.URL, keys)
+		extractPlaceholders(r.Body, keys)
+		extractPlaceholders(r.BearerToken, keys)
+		extractPlaceholders(r.BasicAuth, keys)
+		for _, v := range r.Headers {
+			extractPlaceholders(v, keys)
+		}
+	}
+	addReq(rd)
+	if resolver != nil {
+		for _, sum := range resolver.Summaries() {
+			if prof, ok := resolver.Get(sum.Name); ok {
+				if prof.Auth != nil {
+					for _, ref := range []string{prof.Auth.TokenRef, prof.Auth.BasicRef, prof.Auth.ClientIDRef, prof.Auth.ClientSecretRef} {
+						if tr := strings.TrimSpace(ref); tr != "" {
+							keys[tr] = struct{}{}
+						}
+					}
+					if strings.EqualFold(strings.TrimSpace(prof.Auth.Type), "collection_login") && strings.TrimSpace(prof.Auth.LoginCollection) != "" {
+						lCol, lReq := SplitCollectionRequestName(prof.Auth.LoginCollection)
+						if lrd, err := store.GetCollectionRequest(ctx, wsID, lCol, lReq); err == nil {
+							addReq(lrd)
+						}
+					}
+				}
+				for _, v := range prof.Headers {
+					extractPlaceholders(v, keys)
+				}
+			}
+		}
+	}
+	return keys
+}
+
+func (r *CollectionRunner) loadEnvScope(ctx context.Context, wsID, envName, userID string, policy domain.SecurityPolicy, referencedKeys map[string]struct{}) (*runtime.EnvScope, error) {
 	scope := runtime.NewEnvScope(policy)
 
 	// Load optional workspace defaults ("*") if present cleanly.
 	if defVars, err := r.store.ListEnvVars(ctx, wsID, "*"); err == nil && len(defVars) > 0 {
-		resolvedDef, dErr := r.resolveEnvVarPlaintexts(ctx, wsID, userID, defVars)
+		resolvedDef, dErr := r.resolveEnvVarPlaintexts(ctx, wsID, userID, defVars, referencedKeys)
 		if dErr != nil {
 			return nil, dErr
 		}
@@ -582,7 +718,7 @@ func (r *CollectionRunner) loadEnvScope(ctx context.Context, wsID, envName, user
 		}
 		return nil, err
 	}
-	resolved, err := r.resolveEnvVarPlaintexts(ctx, wsID, userID, vars)
+	resolved, err := r.resolveEnvVarPlaintexts(ctx, wsID, userID, vars, referencedKeys)
 	if err != nil {
 		return nil, err
 	}
@@ -590,13 +726,21 @@ func (r *CollectionRunner) loadEnvScope(ctx context.Context, wsID, envName, user
 	return scope, nil
 }
 
-func (r *CollectionRunner) resolveEnvVarPlaintexts(ctx context.Context, wsID, userID string, vars []domain.EnvVarRecord) ([]domain.EnvVarRecord, error) {
+func (r *CollectionRunner) resolveEnvVarPlaintexts(ctx context.Context, wsID, userID string, vars []domain.EnvVarRecord, referencedKeys map[string]struct{}) ([]domain.EnvVarRecord, error) {
 	out := make([]domain.EnvVarRecord, 0, len(vars))
 	for _, v := range vars {
 		if v.Scope == domain.ScopeUserOverride && v.OwnerUserID != "" && v.OwnerUserID != userID {
 			continue
 		}
 		if v.IsSecret && v.PlainValue == "" {
+			if referencedKeys != nil {
+				if _, needed := referencedKeys[v.Key]; !needed {
+					continue
+				}
+			}
+			if v.AdminOnly && v.Scope != domain.ScopeShared {
+				continue
+			}
 			dec, err := r.store.GetEnvVar(ctx, wsID, v.EnvName, v.Scope, v.OwnerUserID, v.Key)
 			if err != nil {
 				return nil, err

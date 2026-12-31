@@ -28,15 +28,10 @@ func WorkspaceDir() string {
 }
 
 // ResolveWorkspace resolves the active workspace using precedence:
-// --workspace flag (or SetWorkspaceDir) > HTTLI_HOME > ./.httli > ~/.httli/.
+// WorkspaceDir() (set from --workspace / --workspace-dir when applicable) > HTTLI_HOME > ./.httli > ~/.httli/.
 func ResolveWorkspace() (*workspace.Workspace, error) {
-	var args []string
-	if len(os.Args) > 1 {
-		args = os.Args[1:]
-	}
 	return workspace.Resolve(workspace.ResolveOptions{
 		WorkspaceFlag: WorkspaceDir(),
-		Args:          args,
 	})
 }
 

@@ -165,6 +165,69 @@ func TestConnectionResolver_AtSyntaxAndBarePathSafety(t *testing.T) {
 	}
 }
 
+func TestConnectionResolver_TrailingSlashPreservation(t *testing.T) {
+	tests := []struct {
+		name    string
+		baseURL string
+		target  string
+		wantURL string
+	}{
+		{
+			name:    "root base with trailing slash path",
+			baseURL: "https://api.example.com",
+			target:  "@svc/v1/items/",
+			wantURL: "https://api.example.com/v1/items/",
+		},
+		{
+			name:    "base path with trailing slash suffix and query",
+			baseURL: "https://api.example.com/api",
+			target:  "@svc/v1/items/?active=true#top",
+			wantURL: "https://api.example.com/api/v1/items/?active=true#top",
+		},
+		{
+			name:    "base path with trailing slash and suffix without trailing slash",
+			baseURL: "https://api.example.com/api/",
+			target:  "@svc/v1/items",
+			wantURL: "https://api.example.com/api/v1/items",
+		},
+		{
+			name:    "root slash suffix on base path",
+			baseURL: "https://api.example.com/api",
+			target:  "@svc/",
+			wantURL: "https://api.example.com/api/",
+		},
+		{
+			name:    "dot-dot normalization preserves trailing slash",
+			baseURL: "https://api.example.com",
+			target:  "@svc/v1/foo/../items/",
+			wantURL: "https://api.example.com/v1/items/",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			resolver := NewConnectionResolver(&domain.ConnectionsFile{
+				Connections: map[string]domain.ConnectionProfile{
+					"svc": {
+						Name:    "svc",
+						BaseURL: tc.baseURL,
+					},
+				},
+			})
+			res, err := resolver.Resolve(context.Background(), ResolveInput{
+				Target: tc.target,
+				Policy: domain.SecurityPolicy{Mode: domain.ModeCLI},
+			})
+			if err != nil {
+				t.Fatalf("Resolve(%q) failed: %v", tc.target, err)
+			}
+			if res == nil || res.TargetURL != tc.wantURL {
+				t.Fatalf("Resolve(%q) = %+v, want TargetURL %q", tc.target, res, tc.wantURL)
+			}
+		})
+	}
+}
+
 func TestConnectionResolver_OriginLockAndWildcardProtection(t *testing.T) {
 	cf := &domain.ConnectionsFile{
 		Connections: map[string]domain.ConnectionProfile{

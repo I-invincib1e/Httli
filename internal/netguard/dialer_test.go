@@ -338,3 +338,76 @@ func TestNewDialContext_ResolveOverrideWorksInCLIMode(t *testing.T) {
 		t.Fatalf("expected Host header preserved as custom.api.test:%s, got %q", port, body)
 	}
 }
+
+func TestNetguard_HardBlocksMetadataLinkLocalAndSlashZeroAllowedCIDRs(t *testing.T) {
+	// Even with permissive /0, link-local, and CGNAT AllowedCIDRs, metadata/link-local targets
+	// stay hard-blocked and /0 entries never disable RFC1918/private blocking.
+	policyWithSlashZero := domain.SecurityPolicy{
+		Mode:     domain.ModeServer,
+		SSRFMode: domain.SSRFModeStrict,
+		AllowedCIDRs: []netip.Prefix{
+			netip.MustParsePrefix("0.0.0.0/0"),
+			netip.MustParsePrefix("::/0"),
+			netip.MustParsePrefix("169.254.0.0/16"),
+			netip.MustParsePrefix("fe80::/10"),
+			netip.MustParsePrefix("100.64.0.0/10"),
+			netip.MustParsePrefix("100.100.100.200/32"),
+			netip.MustParsePrefix("64:ff9b::/96"),
+		},
+	}
+
+	tests := []struct {
+		name      string
+		addrPort  string
+		wantBlock bool
+	}{
+		{name: "ecs metadata", addrPort: "169.254.170.2:80", wantBlock: true},
+		{name: "imds v4", addrPort: "169.254.169.254:80", wantBlock: true},
+		{name: "ipv4 link-local general", addrPort: "169.254.1.1:80", wantBlock: true},
+		{name: "ipv4-mapped ecs metadata", addrPort: "[::ffff:169.254.170.2]:80", wantBlock: true},
+		{name: "ipv6 link-local", addrPort: "[fe80::1]:80", wantBlock: true},
+		{name: "alibaba imds", addrPort: "100.100.100.200:80", wantBlock: true},
+		{name: "ipv4-mapped alibaba imds", addrPort: "[::ffff:100.100.100.200]:80", wantBlock: true},
+		{name: "nat64 ecs metadata", addrPort: "[64:ff9b::169.254.170.2]:80", wantBlock: true},
+		{name: "nat64 alibaba imds", addrPort: "[64:ff9b::100.100.100.200]:80", wantBlock: true},
+		{name: "general cgnat explicitly allowed", addrPort: "100.64.0.1:443", wantBlock: false},
+		{name: "rfc1918 not allowed by /0", addrPort: "10.0.0.1:443", wantBlock: true},
+		{name: "rfc1918 192.168 not allowed by /0", addrPort: "192.168.1.10:443", wantBlock: true},
+		{name: "ipv6 ula not allowed by /0", addrPort: "[fd00::1]:443", wantBlock: true},
+	}
+
+	ctrl := Control(policyWithSlashZero)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ctrl("tcp", tc.addrPort, nil)
+			if tc.wantBlock {
+				if err == nil {
+					t.Fatalf("expected %s to be blocked", tc.addrPort)
+				}
+				var pe *domain.PolicyError
+				if !errors.As(err, &pe) {
+					t.Fatalf("expected *domain.PolicyError, got %T: %v", err, err)
+				}
+			} else if err != nil {
+				t.Fatalf("expected %s to be allowed by explicit 100.64.0.0/10, got: %v", tc.addrPort, err)
+			}
+
+			// Also verify NewDialContext enforces identical rules before dialing.
+			host := strings.Split(strings.Trim(tc.addrPort, "[]"), ":")[0]
+			if strings.HasPrefix(tc.addrPort, "[") {
+				host = tc.addrPort[1:strings.LastIndex(tc.addrPort, "]")]
+			}
+			dialCtx := NewDialContext(policyWithSlashZero, map[string]string{"target.test": host})
+			if tc.wantBlock {
+				conn, dErr := dialCtx(context.Background(), "tcp", "target.test:80")
+				if conn != nil {
+					_ = conn.Close()
+				}
+				var pe *domain.PolicyError
+				if !errors.As(dErr, &pe) {
+					t.Fatalf("expected NewDialContext to return *domain.PolicyError for %s, got %T: %v", tc.addrPort, dErr, dErr)
+				}
+			}
+		})
+	}
+}

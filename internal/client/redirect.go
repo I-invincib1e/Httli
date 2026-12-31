@@ -9,6 +9,7 @@ import (
 
 	"github.com/I-invincib1e/httli/internal/config"
 	"github.com/I-invincib1e/httli/internal/domain"
+	"github.com/I-invincib1e/httli/internal/redact"
 )
 
 // RedirectPolicy configures hardened HTTP redirect behavior across CLI, batch, diff, and server executions.
@@ -16,6 +17,7 @@ type RedirectPolicy struct {
 	FollowRedirects       bool
 	MaxRedirects          int
 	AllowedHosts          string
+	AllowedHostLists      []string
 	Role                  string
 	Policy                *domain.SecurityPolicy
 	Scrubber              domain.SecretScrubber
@@ -37,10 +39,7 @@ func NewCheckRedirect(opts RedirectPolicy) func(req *http.Request, via []*http.R
 		maxRedir = 10
 	}
 
-	allowedHosts := strings.TrimSpace(opts.AllowedHosts)
-	if allowedHosts == "" && opts.Policy != nil {
-		allowedHosts = strings.TrimSpace(opts.Policy.AllowedHosts)
-	}
+	allowedHostLists := collectAllowedHostLists(opts)
 
 	role := strings.ToLower(strings.TrimSpace(opts.Role))
 	if role == "" && opts.Policy != nil {
@@ -72,9 +71,12 @@ func NewCheckRedirect(opts RedirectPolicy) func(req *http.Request, via []*http.R
 			}
 		}
 
-		if allowedHosts != "" {
-			if err := config.CheckHostAllowed(req.URL.Host, allowedHosts); err != nil {
-				return err
+		for _, allowlist := range allowedHostLists {
+			if err := config.CheckHostAllowed(req.URL.Host, allowlist); err != nil {
+				return &domain.PolicyError{
+					Code: "host_not_allowed",
+					Err:  err,
+				}
 			}
 		}
 
@@ -103,11 +105,58 @@ func NewCheckRedirect(opts RedirectPolicy) func(req *http.Request, via []*http.R
 				}
 			}
 
+			if urlPathContainsSecret(req.URL, opts.SecretValues, opts.Scrubber) {
+				return &domain.PolicyError{
+					Code: "redirect_secret_path_blocked",
+					Err:  fmt.Errorf("blocked cross-origin redirect containing credential material in URL path to %s", FormatOrigin(req.URL)),
+				}
+			}
+
 			stripRedirectCredentials(req, opts.SecretValues, opts.Scrubber)
 		}
 
 		return nil
 	}
+}
+
+func collectAllowedHostLists(opts RedirectPolicy) []string {
+	var lists []string
+	seen := make(map[string]struct{})
+	add := func(raw string) {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return
+		}
+		if _, ok := seen[trimmed]; ok {
+			return
+		}
+		seen[trimmed] = struct{}{}
+		lists = append(lists, trimmed)
+	}
+	for _, list := range opts.AllowedHostLists {
+		add(list)
+	}
+	add(opts.AllowedHosts)
+	if opts.Policy != nil {
+		add(opts.Policy.AllowedHosts)
+	}
+	return lists
+}
+
+func urlPathContainsSecret(u *url.URL, secretValues []string, scrubber domain.SecretScrubber) bool {
+	if u == nil {
+		return false
+	}
+	if valueContainsSecret(u.Path, secretValues, scrubber) {
+		return true
+	}
+	if u.RawPath != "" && valueContainsSecret(u.RawPath, secretValues, scrubber) {
+		return true
+	}
+	if ep := u.EscapedPath(); ep != "" && ep != u.Path && ep != u.RawPath && valueContainsSecret(ep, secretValues, scrubber) {
+		return true
+	}
+	return false
 }
 
 func buildCheckRedirect(cfg *config.Config, allowedHosts string) func(req *http.Request, via []*http.Request) error {
@@ -130,7 +179,7 @@ func buildCheckRedirect(cfg *config.Config, allowedHosts string) func(req *http.
 
 func stripRedirectCredentials(req *http.Request, secretValues []string, scrubber domain.SecretScrubber) {
 	for k, vals := range req.Header {
-		if config.IsSensitiveHeader(k) {
+		if redact.IsSensitiveHeader(k) {
 			delete(req.Header, k)
 			continue
 		}
@@ -163,7 +212,7 @@ func stripSensitiveQueryParams(u *url.URL, secretValues []string, scrubber domai
 		if dec, err := url.QueryUnescape(key); err == nil {
 			key = dec
 		}
-		if config.IsSensitiveParam(key) {
+		if redact.IsSensitiveParam(key) {
 			continue
 		}
 		if len(kv) == 2 {

@@ -574,3 +574,104 @@ func signTestIDToken(t *testing.T, alg, kid string, rsaKey *rsa.PrivateKey, ecKe
 	}
 	return input + "." + base64.RawURLEncoding.EncodeToString(sig)
 }
+
+func TestFailClosedPATMembershipRevocation(t *testing.T) {
+	ctx := context.Background()
+	st, svc := newTestAuthEnv(t, nil)
+
+	_ = st.CreateWorkspace(ctx, domain.Workspace{ID: "ws_rev", Slug: "rev", Name: "Rev"})
+	_ = st.CreateUser(ctx, domain.User{ID: "usr_rev", Username: "revuser", SystemRole: domain.RoleViewer})
+
+	// Grant membership only in dev initially.
+	if err := st.SetEnvMembership(ctx, domain.EnvMembership{
+		WorkspaceID: "ws_rev", UserID: "usr_rev", EnvName: "dev", Role: domain.RoleEditor,
+	}); err != nil {
+		t.Fatalf("SetEnvMembership dev: %v", err)
+	}
+
+	// Create an active PAT listing both dev and prod directly in store (simulating stale or broad PAT).
+	rawPAT, prefix, hash, err := GeneratePAT()
+	if err != nil {
+		t.Fatalf("GeneratePAT: %v", err)
+	}
+	if err := st.CreateToken(ctx, domain.TokenRecord{
+		Prefix:      prefix,
+		TokenHash:   hash,
+		UserID:      "usr_rev",
+		WorkspaceID: "ws_rev",
+		Name:        "pat",
+		EnvRoles:    map[string]string{"dev": domain.RoleEditor, "prod": domain.RoleRunner, "*": domain.RoleEditor},
+	}); err != nil {
+		t.Fatalf("CreateToken: %v", err)
+	}
+
+	patID, err := svc.AuthenticateBearer(ctx, "Bearer "+rawPAT)
+	if err != nil {
+		t.Fatalf("AuthenticateBearer PAT: %v", err)
+	}
+
+	// Dev has active membership -> succeeds.
+	if actor, err := svc.AuthorizeEnv(ctx, patID, "ws_rev", "dev", PermSecretWrite); err != nil || actor.Role != domain.RoleEditor {
+		t.Fatalf("expected active PAT to succeed in dev, got actor=%+v err=%v", actor, err)
+	}
+
+	// Prod has NO membership in store -> MUST fail closed (ErrForbidden) even though PAT claims prod/wildcard.
+	if _, err := svc.AuthorizeEnv(ctx, patID, "ws_rev", "prod", PermRun); !errors.Is(err, domain.ErrForbidden) {
+		t.Fatalf("expected ErrForbidden for absent membership in prod, got %v", err)
+	}
+
+	// Remove user's dev membership -> existing active PAT MUST now fail closed with ErrForbidden!
+	if err := st.DeleteEnvMembership(ctx, "ws_rev", "usr_rev", "dev"); err != nil {
+		t.Fatalf("DeleteEnvMembership: %v", err)
+	}
+	if _, err := svc.AuthorizeEnv(ctx, patID, "ws_rev", "dev", PermCollectionRead); !errors.Is(err, domain.ErrForbidden) {
+		t.Fatalf("expected ErrForbidden after membership revocation, got %v", err)
+	}
+}
+
+func TestOIDCStateCapacityAndEviction(t *testing.T) {
+	ctx := context.Background()
+	var idpURL string
+	mux := http.NewServeMux()
+	mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"issuer":                 idpURL,
+			"authorization_endpoint": idpURL + "/authorize",
+			"token_endpoint":         idpURL + "/token",
+			"jwks_uri":               idpURL + "/jwks.json",
+		})
+	})
+	idp := httptest.NewServer(mux)
+	defer idp.Close()
+	idpURL = idp.URL
+
+	_, svc := newTestAuthEnv(t, &OIDCConfig{
+		Issuer:      idp.URL,
+		ClientID:    "httli-cap",
+		RedirectURL: "http://localhost/cb",
+	})
+	if svc.maxOIDCStates != DefaultMaxOIDCStates {
+		t.Fatalf("expected default maxOIDCStates=%d, got %d", DefaultMaxOIDCStates, svc.maxOIDCStates)
+	}
+
+	now := time.Date(2026, 12, 31, 0, 0, 0, 0, time.UTC)
+	svc.now = func() time.Time { return now }
+
+	// Saturate all 2048 pending state slots.
+	for i := 0; i < DefaultMaxOIDCStates; i++ {
+		if _, _, err := svc.StartOIDCLogin(ctx); err != nil {
+			t.Fatalf("StartOIDCLogin %d: %v", i, err)
+		}
+	}
+
+	// Next request MUST fail with capacity error before eviction window passes.
+	if _, _, err := svc.StartOIDCLogin(ctx); !errors.Is(err, ErrOIDCStateCapacity) || !errors.Is(err, domain.ErrValidation) {
+		t.Fatalf("expected ErrOIDCStateCapacity & ErrValidation when full, got %v", err)
+	}
+
+	// Advance clock past state TTL; expired entries must be evicted and new logins succeed.
+	now = now.Add(defaultOIDCStateTTL + time.Second)
+	if _, state, err := svc.StartOIDCLogin(ctx); err != nil || state == "" {
+		t.Fatalf("expected StartOIDCLogin to succeed after expired eviction, got state=%q err=%v", state, err)
+	}
+}

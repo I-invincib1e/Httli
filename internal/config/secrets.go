@@ -62,7 +62,7 @@ func IsSensitiveParam(name string) bool {
 		"app_key", "app_secret", "webhook_secret",
 		"password", "passwd", "pass", "auth", "authorization", "bearer",
 		"session", "session_id", "sid", "jwt", "private_key",
-		"sig", "signature", "x-amz-security-token", "x-amz-credential":
+		"sig", "signature", "x-amz-signature", "x-amz-security-token", "x-amz-credential":
 		return true
 	}
 	return false

@@ -783,3 +783,146 @@ func TestServerAuthResponsesNotHeuristicallyRedacted(t *testing.T) {
 		t.Fatalf("expected raw PAT token, got %q", patOut.Token)
 	}
 }
+
+func TestServerPATRevokedMembershipDenied(t *testing.T) {
+	ctx := context.Background()
+	h := newTestHarness(t, nil)
+
+	_ = h.store.CreateWorkspace(ctx, domain.Workspace{ID: "ws_m", Slug: "m", Name: "M"})
+	pwHash, _ := h.auth.HashPassword("pass-123")
+	_ = h.store.CreateUser(ctx, domain.User{ID: "usr_m", Username: "muser", PasswordHash: pwHash, SystemRole: domain.RoleViewer})
+	_ = h.store.SetEnvMembership(ctx, domain.EnvMembership{WorkspaceID: "ws_m", UserID: "usr_m", EnvName: "dev", Role: domain.RoleEditor})
+
+	loginRec := doReq(t, h.srv, http.MethodPost, "/v1/auth/login", "", map[string]string{"username": "muser", "password": "pass-123"})
+	if loginRec.Code != http.StatusOK {
+		t.Fatalf("login: %d %s", loginRec.Code, loginRec.Body.String())
+	}
+	var loginOut auth.LoginResult
+	_ = json.Unmarshal(loginRec.Body.Bytes(), &loginOut)
+
+	patRec := doReq(t, h.srv, http.MethodPost, "/v1/tokens", loginOut.AccessToken, map[string]interface{}{
+		"workspace_id": "ws_m",
+		"name":         "dev-pat",
+		"env_roles":    map[string]string{"dev": domain.RoleEditor},
+	})
+	if patRec.Code != http.StatusCreated {
+		t.Fatalf("create PAT: %d %s", patRec.Code, patRec.Body.String())
+	}
+	var patOut struct {
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal(patRec.Body.Bytes(), &patOut)
+
+	// Works while membership exists.
+	if rec := doReq(t, h.srv, http.MethodGet, "/v1/workspaces/ws_m/secrets/dev", patOut.Token, nil); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 with active membership, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Revoke user membership -> PAT MUST fail closed (403 Forbidden) on both secrets and run!
+	if err := h.store.DeleteEnvMembership(ctx, "ws_m", "usr_m", "dev"); err != nil {
+		t.Fatalf("DeleteEnvMembership: %v", err)
+	}
+	if rec := doReq(t, h.srv, http.MethodGet, "/v1/workspaces/ws_m/secrets/dev", patOut.Token, nil); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on secrets after membership removal, got %d", rec.Code)
+	}
+	if rec := doReq(t, h.srv, http.MethodPost, "/v1/workspaces/ws_m/run", patOut.Token, map[string]string{
+		"collection_id": "c", "request_id": "r", "env_name": "dev",
+	}); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on run after membership removal, got %d", rec.Code)
+	}
+}
+
+func TestServerCreateTokenNegativeTTLRejected(t *testing.T) {
+	ctx := context.Background()
+	h := newTestHarness(t, nil)
+
+	_ = h.store.CreateWorkspace(ctx, domain.Workspace{ID: "ws_ttl", Slug: "ttl", Name: "TTL"})
+	_ = h.store.CreateUser(ctx, domain.User{ID: "usr_ttl", Username: "ttluser", SystemRole: domain.RoleAdmin})
+	_ = h.store.SetEnvMembership(ctx, domain.EnvMembership{WorkspaceID: "ws_ttl", UserID: "usr_ttl", EnvName: "dev", Role: domain.RoleEditor})
+	jwtTok, _, _ := h.auth.IssueSessionToken(domain.User{ID: "usr_ttl", Username: "ttluser"})
+
+	for _, payload := range []map[string]interface{}{
+		{"workspace_id": "ws_ttl", "name": "neg1", "env_roles": map[string]string{"dev": "runner"}, "ttl_seconds": -1},
+		{"workspace_id": "ws_ttl", "name": "neg60", "env_roles": map[string]string{"dev": "runner"}, "ttl_seconds": -60},
+		{"workspace_id": "ws_ttl", "name": "neg_both", "env_roles": map[string]string{"dev": "runner"}, "expires_in": "1h", "ttl_seconds": -5},
+	} {
+		rec := doReq(t, h.srv, http.MethodPost, "/v1/tokens", jwtTok, payload)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("payload %+v: expected 400 bad_request, got %d (%s)", payload, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+func TestServerPutSecretsAtomicRollbackOnConflict(t *testing.T) {
+	ctx := context.Background()
+	h := newTestHarness(t, nil)
+
+	_ = h.store.CreateWorkspace(ctx, domain.Workspace{ID: "ws_at", Slug: "at", Name: "Atomic"})
+	_ = h.store.CreateUser(ctx, domain.User{ID: "usr_at", Username: "atuser", SystemRole: domain.RoleAdmin})
+	_ = h.store.SetEnvMembership(ctx, domain.EnvMembership{WorkspaceID: "ws_at", UserID: "usr_at", EnvName: "dev", Role: domain.RoleAdmin})
+	jwtTok, _, _ := h.auth.IssueSessionToken(domain.User{ID: "usr_at", Username: "atuser"})
+
+	seedRec := doReq(t, h.srv, http.MethodPut, "/v1/workspaces/ws_at/secrets/dev", jwtTok, map[string]string{
+		"key": "EXISTING", "value": "v1-secret",
+	})
+	if seedRec.Code != http.StatusOK {
+		t.Fatalf("seed PUT failed: %d %s", seedRec.Code, seedRec.Body.String())
+	}
+
+	// Second item has stale version -> whole batch MUST roll back (FIRST_NEW must not exist).
+	conflictRec := doReq(t, h.srv, http.MethodPut, "/v1/workspaces/ws_at/secrets/dev", jwtTok, map[string]interface{}{
+		"vars": []map[string]interface{}{
+			{"key": "FIRST_NEW", "value": "should-not-persist"},
+			{"key": "EXISTING", "value": "v2-secret", "version": 99},
+		},
+	})
+	if conflictRec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict on batch conflict, got %d (%s)", conflictRec.Code, conflictRec.Body.String())
+	}
+
+	getRec := doReq(t, h.srv, http.MethodGet, "/v1/workspaces/ws_at/secrets/dev?reveal=true", jwtTok, nil)
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("GET secrets: %d %s", getRec.Code, getRec.Body.String())
+	}
+	var out struct {
+		Vars []domain.EnvVarRecord `json:"vars"`
+	}
+	if err := json.Unmarshal(getRec.Body.Bytes(), &out); err != nil {
+		t.Fatalf("unmarshal secrets: %v", err)
+	}
+	if len(out.Vars) != 1 || out.Vars[0].Key != "EXISTING" || out.Vars[0].PlainValue != "v1-secret" {
+		t.Fatalf("expected only EXISTING=v1-secret after rollback, got %+v", out.Vars)
+	}
+}
+
+func TestServerFromEnvExternalAuditPathClose(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "srv.db")
+	auditPath := filepath.Join(dir, "ext-audit.jsonl")
+
+	validKey, err := store.GenerateMasterKey()
+	if err != nil {
+		t.Fatalf("GenerateMasterKey: %v", err)
+	}
+	t.Setenv(store.MasterKeyEnvVar, validKey)
+
+	srv, err := NewServerFromEnv(EnvConfig{
+		DBPath:    dbPath,
+		AuditPath: auditPath,
+	})
+	if err != nil {
+		t.Fatalf("NewServerFromEnv with AuditPath: %v", err)
+	}
+
+	// Trigger an audit event via failed login so the audit log is written and synced.
+	_ = doReq(t, srv, http.MethodPost, "/v1/auth/login", "", map[string]string{"username": "none", "password": "bad"})
+
+	if err := srv.Close(); err != nil {
+		t.Fatalf("srv.Close: %v", err)
+	}
+	// Verify file exists and is readable after srv.Close() released handle cleanly.
+	raw, err := os.ReadFile(auditPath)
+	if err != nil || len(raw) == 0 {
+		t.Fatalf("expected persisted audit log at %s, err=%v", auditPath, err)
+	}
+}

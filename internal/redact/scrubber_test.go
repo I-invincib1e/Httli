@@ -233,6 +233,75 @@ func TestScrubber_WrapWriterAndStreamWriter(t *testing.T) {
 	}
 }
 
+func TestStreamWriter_ImmediateFlushAndDynamicProvider(t *testing.T) {
+	provider := &dynamicProvider{}
+	provider.Set("sk_live_very_long_secret_token_xyz")
+	scrubber := NewScrubber(provider)
+
+	var dst bytes.Buffer
+	sw := scrubber.WrapStreamWriter(&dst)
+
+	// Non-matching short chunks must flush immediately without waiting for len(longestVariant)-1 bytes.
+	if _, err := io.WriteString(sw, "Hello"); err != nil {
+		t.Fatalf("Write failed: %v", err)
+	}
+	if got := dst.String(); got != "Hello" {
+		t.Fatalf("expected immediate flush of non-prefix chunk \"Hello\", got %q", got)
+	}
+	if _, err := io.WriteString(sw, " world!\n"); err != nil {
+		t.Fatalf("Write failed: %v", err)
+	}
+	if got := dst.String(); got != "Hello world!\n" {
+		t.Fatalf("expected immediate flush of \"Hello world!\\n\", got %q", got)
+	}
+
+	// Partial prefix holds ONLY the proper prefix while flushing preceding safe text immediately.
+	if _, err := io.WriteString(sw, "token=sk_live_"); err != nil {
+		t.Fatalf("Write failed: %v", err)
+	}
+	if got := dst.String(); got != "Hello world!\ntoken=" {
+		t.Fatalf("expected safe prefix flushed and proper secret prefix held, got %q", got)
+	}
+	if _, err := io.WriteString(sw, "very_long_secret_token_xyz!"); err != nil {
+		t.Fatalf("Write failed: %v", err)
+	}
+	if got := dst.String(); got != "Hello world!\ntoken=[REDACTED]!" {
+		t.Fatalf("expected completed secret redacted immediately, got %q", got)
+	}
+
+	// Dynamic SecretProvider update mid-stream picks up newly added secret cleanly.
+	provider.Set("sk_live_very_long_secret_token_xyz", "dyn_tok_987654")
+	if _, err := io.WriteString(sw, " next=dyn_tok_"); err != nil {
+		t.Fatalf("Write failed: %v", err)
+	}
+	if got := dst.String(); got != "Hello world!\ntoken=[REDACTED]! next=" {
+		t.Fatalf("expected dynamic secret prefix held, got %q", got)
+	}
+	if _, err := io.WriteString(sw, "987654 ok"); err != nil {
+		t.Fatalf("Write failed: %v", err)
+	}
+	if err := sw.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+	if got := dst.String(); got != "Hello world!\ntoken=[REDACTED]! next=[REDACTED] ok" {
+		t.Fatalf("unexpected final dynamic stream output: %q", got)
+	}
+
+	// Prefix-overlap secrets ("sec" and "secret_123") hold "sec" until disambiguated.
+	overlapScrubber := NewScrubber(nil, WithStaticSecrets("sec", "secret_123"))
+	var overlapBuf bytes.Buffer
+	osw := overlapScrubber.WrapStreamWriter(&overlapBuf)
+	_, _ = io.WriteString(osw, "x=sec")
+	if overlapBuf.String() != "x=" {
+		t.Fatalf("expected \"sec\" held when proper prefix of \"secret_123\", got %q", overlapBuf.String())
+	}
+	_, _ = io.WriteString(osw, "ret_123!")
+	_ = osw.Close()
+	if overlapBuf.String() != "x=[REDACTED]!" {
+		t.Fatalf("expected full longer overlap redacted, got %q", overlapBuf.String())
+	}
+}
+
 func TestScrubber_ScrubError(t *testing.T) {
 	secret := "sk_live_very_secret_value"
 	scrubber := NewScrubber(nil, WithStaticSecrets(secret))

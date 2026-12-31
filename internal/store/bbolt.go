@@ -624,6 +624,33 @@ func (s *BoltStore) GetEnvRole(ctx context.Context, workspaceID, userID, envName
 	return role, err
 }
 
+// DeleteEnvMembership removes a user's RBAC membership for (workspaceID, envName).
+func (s *BoltStore) DeleteEnvMembership(ctx context.Context, workspaceID, userID, envName string) error {
+	if err := ctxErr(ctx); err != nil {
+		return err
+	}
+	workspaceID = strings.TrimSpace(workspaceID)
+	userID = strings.TrimSpace(userID)
+	envName = strings.TrimSpace(envName)
+	if workspaceID == "" || userID == "" || envName == "" {
+		return fmt.Errorf("%w: workspace_id, user_id, and env_name are required", domain.ErrValidation)
+	}
+	return s.db.Update(func(tx *bolt.Tx) error {
+		wsBucket := tx.Bucket(bucketMemberships).Bucket([]byte(workspaceID))
+		if wsBucket == nil {
+			return domain.ErrNotFound
+		}
+		userBucket := wsBucket.Bucket([]byte(userID))
+		if userBucket == nil {
+			return domain.ErrNotFound
+		}
+		if userBucket.Get([]byte(envName)) == nil {
+			return domain.ErrNotFound
+		}
+		return userBucket.Delete([]byte(envName))
+	})
+}
+
 func (s *BoltStore) CreateToken(ctx context.Context, t domain.TokenRecord) error {
 	if err := ctxErr(ctx); err != nil {
 		return err
@@ -804,81 +831,111 @@ func (s *BoltStore) PutEnvVar(ctx context.Context, v domain.EnvVarRecord) error 
 	}
 
 	return s.db.Update(func(tx *bolt.Tx) error {
-		sw, err := getStoredWorkspaceTx(tx, v.WorkspaceID)
-		if err != nil {
+		return s.putEnvVarTx(tx, v)
+	})
+}
+
+// PutEnvVars atomically persists a batch of EnvVarRecord values in a single bbolt transaction.
+// If any item fails validation, encryption, or optimistic version checks (ErrConflict),
+// the entire transaction is rolled back with zero partial writes.
+func (s *BoltStore) PutEnvVars(ctx context.Context, vars []domain.EnvVarRecord) error {
+	if err := ctxErr(ctx); err != nil {
+		return err
+	}
+	if len(vars) == 0 {
+		return nil
+	}
+	for _, v := range vars {
+		if err := validateEnvVarKeyAndScope(v.WorkspaceID, v.EnvName, v.Scope, v.OwnerUserID, v.Key); err != nil {
 			return err
 		}
-		ws := sw.toDomain()
+	}
 
-		keyBucket, err := ensureEnvVarBucketTx(tx, v.WorkspaceID, v.EnvName, v.Scope, v.OwnerUserID)
-		if err != nil {
-			return err
-		}
-
-		var nextVersion int64 = 1
-		if prevRaw := keyBucket.Get([]byte(v.Key)); prevRaw != nil {
-			var prev storedEnvVar
-			if err := json.Unmarshal(prevRaw, &prev); err != nil {
+	return s.db.Update(func(tx *bolt.Tx) error {
+		for _, v := range vars {
+			if err := s.putEnvVarTx(tx, v); err != nil {
 				return err
 			}
-			if v.Version > 0 && prev.Version != v.Version {
-				return fmt.Errorf("%w: expected version %d, current %d", domain.ErrConflict, v.Version, prev.Version)
-			}
-			nextVersion = prev.Version + 1
-		} else if v.Version > 0 {
-			return fmt.Errorf("%w: expected existing version %d", domain.ErrConflict, v.Version)
 		}
+		return nil
+	})
+}
 
-		now := v.UpdatedAt
-		if now.IsZero() {
-			now = time.Now().UTC()
-		}
+func (s *BoltStore) putEnvVarTx(tx *bolt.Tx, v domain.EnvVarRecord) error {
+	sw, err := getStoredWorkspaceTx(tx, v.WorkspaceID)
+	if err != nil {
+		return err
+	}
+	ws := sw.toDomain()
 
-		sv := storedEnvVar{
-			WorkspaceID: v.WorkspaceID,
-			EnvName:     v.EnvName,
-			Scope:       v.Scope,
-			OwnerUserID: v.OwnerUserID,
-			Key:         v.Key,
-			IsSecret:    v.IsSecret,
-			AdminOnly:   v.AdminOnly,
-			KeyVersion:  ws.KEKVersion,
-			Version:     nextVersion,
-			UpdatedBy:   v.UpdatedBy,
-			UpdatedAt:   now,
-		}
+	keyBucket, err := ensureEnvVarBucketTx(tx, v.WorkspaceID, v.EnvName, v.Scope, v.OwnerUserID)
+	if err != nil {
+		return err
+	}
 
-		if v.IsSecret {
-			if len(v.Ciphertext) > 0 {
-				if len(v.Nonce) == 0 {
-					return fmt.Errorf("%w: nonce is required with pre-encrypted ciphertext", domain.ErrValidation)
-				}
-				sv.Ciphertext = append([]byte(nil), v.Ciphertext...)
-				sv.Nonce = append([]byte(nil), v.Nonce...)
-				if v.KeyVersion > 0 {
-					sv.KeyVersion = v.KeyVersion
-				}
-			} else {
-				enc, err := s.vault.EncryptEnvVar(ws, v)
-				if err != nil {
-					return err
-				}
-				sv.Ciphertext = enc.Ciphertext
-				sv.Nonce = enc.Nonce
-				sv.KeyVersion = enc.KeyVersion
-			}
-			// Never persist plaintext for secret records.
-			sv.PlainValue = ""
-		} else {
-			sv.PlainValue = v.PlainValue
-		}
-
-		data, err := json.Marshal(sv)
-		if err != nil {
+	var nextVersion int64 = 1
+	if prevRaw := keyBucket.Get([]byte(v.Key)); prevRaw != nil {
+		var prev storedEnvVar
+		if err := json.Unmarshal(prevRaw, &prev); err != nil {
 			return err
 		}
-		return keyBucket.Put([]byte(v.Key), data)
-	})
+		if v.Version > 0 && prev.Version != v.Version {
+			return fmt.Errorf("%w: expected version %d, current %d", domain.ErrConflict, v.Version, prev.Version)
+		}
+		nextVersion = prev.Version + 1
+	} else if v.Version > 0 {
+		return fmt.Errorf("%w: expected existing version %d", domain.ErrConflict, v.Version)
+	}
+
+	now := v.UpdatedAt
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+
+	sv := storedEnvVar{
+		WorkspaceID: v.WorkspaceID,
+		EnvName:     v.EnvName,
+		Scope:       v.Scope,
+		OwnerUserID: v.OwnerUserID,
+		Key:         v.Key,
+		IsSecret:    v.IsSecret,
+		AdminOnly:   v.AdminOnly,
+		KeyVersion:  ws.KEKVersion,
+		Version:     nextVersion,
+		UpdatedBy:   v.UpdatedBy,
+		UpdatedAt:   now,
+	}
+
+	if v.IsSecret {
+		if len(v.Ciphertext) > 0 {
+			if len(v.Nonce) == 0 {
+				return fmt.Errorf("%w: nonce is required with pre-encrypted ciphertext", domain.ErrValidation)
+			}
+			sv.Ciphertext = append([]byte(nil), v.Ciphertext...)
+			sv.Nonce = append([]byte(nil), v.Nonce...)
+			if v.KeyVersion > 0 {
+				sv.KeyVersion = v.KeyVersion
+			}
+		} else {
+			enc, err := s.vault.EncryptEnvVar(ws, v)
+			if err != nil {
+				return err
+			}
+			sv.Ciphertext = enc.Ciphertext
+			sv.Nonce = enc.Nonce
+			sv.KeyVersion = enc.KeyVersion
+		}
+		// Never persist plaintext for secret records.
+		sv.PlainValue = ""
+	} else {
+		sv.PlainValue = v.PlainValue
+	}
+
+	data, err := json.Marshal(sv)
+	if err != nil {
+		return err
+	}
+	return keyBucket.Put([]byte(v.Key), data)
 }
 
 func (s *BoltStore) GetEnvVar(ctx context.Context, workspaceID, envName, scope, ownerUserID, key string) (*domain.EnvVarRecord, error) {

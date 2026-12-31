@@ -15,8 +15,10 @@ import (
 var (
 	// hardBlockedPrefixes cannot be overridden even when SecurityPolicy.AllowedCIDRs is configured.
 	hardBlockedPrefixes = []netip.Prefix{
-		netip.MustParsePrefix("169.254.169.254/32"), // Cloud IMDS v4
+		netip.MustParsePrefix("169.254.0.0/16"),     // IPv4 link-local, AWS/GCP/Azure IMDS (169.254.169.254), ECS metadata (169.254.170.2)
 		netip.MustParsePrefix("fd00:ec2::254/128"),  // AWS IMDS v6
+		netip.MustParsePrefix("fe80::/10"),          // IPv6 link-local
+		netip.MustParsePrefix("100.100.100.200/32"), // Alibaba Cloud IMDS
 		netip.MustParsePrefix("127.0.0.0/8"),        // IPv4 loopback
 		netip.MustParsePrefix("::1/128"),            // IPv6 loopback
 		netip.MustParsePrefix("0.0.0.0/8"),          // Current network / unspecified v4
@@ -26,13 +28,11 @@ var (
 
 	// blockedPrefixes are blocked by default in strict SSRF mode unless explicitly allowed via AllowedCIDRs.
 	blockedPrefixes = []netip.Prefix{
-		netip.MustParsePrefix("100.64.0.0/10"),      // CGNAT / Alibaba IMDS (100.100.100.200)
-		netip.MustParsePrefix("169.254.0.0/16"),     // IPv4 link-local
+		netip.MustParsePrefix("100.64.0.0/10"),      // General CGNAT (Alibaba IMDS 100.100.100.200/32 is hard-blocked above)
 		netip.MustParsePrefix("10.0.0.0/8"),         // RFC 1918
 		netip.MustParsePrefix("172.16.0.0/12"),      // RFC 1918
 		netip.MustParsePrefix("192.168.0.0/16"),     // RFC 1918
 		netip.MustParsePrefix("fc00::/7"),           // IPv6 ULA
-		netip.MustParsePrefix("fe80::/10"),          // IPv6 link-local
 		netip.MustParsePrefix("64:ff9b::/96"),       // NAT64 well-known
 		netip.MustParsePrefix("64:ff9b:1::/48"),     // NAT64 local-use
 		netip.MustParsePrefix("2001::/32"),          // Teredo
@@ -107,8 +107,9 @@ func CheckAddrPort(policy domain.SecurityPolicy, ap netip.AddrPort) error {
 }
 
 // ValidateAddr enforces SSRF IP blocking rules on addr.
-// Loopback, IMDS (169.254.169.254/32, fd00:ec2::254/128), unspecified addresses,
-// and non-empty IPv6 Zone IDs remain hard-blocked even when AllowedCIDRs is set.
+// Loopback, link-local (169.254.0.0/16, fe80::/10), IMDS (169.254.169.254/32, 169.254.170.2/32,
+// 100.100.100.200/32, fd00:ec2::254/128), unspecified addresses, and non-empty IPv6 Zone IDs
+// remain hard-blocked even when AllowedCIDRs is set. Default-route (/0) AllowedCIDRs entries are ignored.
 func ValidateAddr(policy domain.SecurityPolicy, addr netip.Addr) error {
 	if !IsStrict(policy) {
 		return nil
@@ -141,7 +142,7 @@ func ValidateAddr(policy domain.SecurityPolicy, addr netip.Addr) error {
 	}
 
 	for _, allowed := range policy.AllowedCIDRs {
-		if allowed.IsValid() && allowed.Contains(addr) {
+		if allowed.IsValid() && allowed.Bits() > 0 && allowed.Contains(addr) {
 			return nil
 		}
 	}
@@ -156,7 +157,7 @@ func ValidateAddr(policy domain.SecurityPolicy, addr netip.Addr) error {
 }
 
 func isHardBlocked(addr netip.Addr) bool {
-	if addr.IsLoopback() || addr.IsUnspecified() {
+	if addr.IsLoopback() || addr.IsUnspecified() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsInterfaceLocalMulticast() {
 		return true
 	}
 	for _, p := range hardBlockedPrefixes {
@@ -215,9 +216,24 @@ type resolveTarget struct {
 	raw  string
 }
 
+func sanitizeAllowedCIDRPolicy(policy domain.SecurityPolicy) domain.SecurityPolicy {
+	if len(policy.AllowedCIDRs) == 0 {
+		return policy
+	}
+	filtered := make([]netip.Prefix, 0, len(policy.AllowedCIDRs))
+	for _, p := range policy.AllowedCIDRs {
+		if p.IsValid() && p.Bits() > 0 {
+			filtered = append(filtered, p)
+		}
+	}
+	policy.AllowedCIDRs = filtered
+	return policy
+}
+
 // NewDialContext constructs a DialContext function wired with netguard's dial-time Control
 // and pre-dial validation for any --resolve overrides.
 func NewDialContext(policy domain.SecurityPolicy, resolveOverrides map[string]string) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	policy = sanitizeAllowedCIDRPolicy(policy)
 	dialer := NewDialer(policy)
 	normalizedOverrides := normalizeResolveOverrides(resolveOverrides)
 	strict := IsStrict(policy)

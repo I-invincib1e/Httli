@@ -13,6 +13,7 @@ import (
 
 	"github.com/I-invincib1e/httli/internal/client"
 	"github.com/I-invincib1e/httli/internal/config"
+	"github.com/I-invincib1e/httli/internal/redact"
 	"github.com/I-invincib1e/httli/internal/styles"
 	"github.com/I-invincib1e/httli/internal/workspace"
 )
@@ -242,9 +243,15 @@ func NewStreamCollector(cfg *config.Config) (*StreamCollector, *client.StreamCal
 			if !hasVal {
 				return false, nil
 			}
-			sc.extractedText.WriteString(txt)
-			if !isInline {
-				sc.extractedText.WriteByte('\n')
+			if sc.extractedText.Len() < defaultStreamBodyCap {
+				rem := defaultStreamBodyCap - sc.extractedText.Len()
+				if len(txt) > rem {
+					txt = txt[:rem]
+				}
+				sc.extractedText.WriteString(txt)
+				if !isInline && sc.extractedText.Len() < defaultStreamBodyCap {
+					sc.extractedText.WriteByte('\n')
+				}
 			}
 			return true, nil
 		},
@@ -300,6 +307,8 @@ func ExecuteRequestCollectedWithOptions(ctx context.Context, cfg *config.Config,
 	return resp, sc, sc.Finalize(resp), nil
 }
 
+const defaultStreamBodyCap = 4 << 20
+
 // StreamRenderer incrementally renders streamed HTTP responses and protocol-specific metrics.
 type StreamRenderer struct {
 	cfg                  *config.Config
@@ -309,6 +318,9 @@ type StreamRenderer struct {
 	respHeaders          http.Header
 	outFile              *os.File
 	tracker              *streamTracker
+	bodyBuf              cappedBuffer
+	streamRawOut         *redact.StreamWriter
+	streamTextOut        *redact.StreamWriter
 	printedInline        bool
 	lastEndedWithNewline bool
 	binaryNoticed        bool
@@ -321,7 +333,13 @@ func NewStreamRenderer(cfg *config.Config, st *styles.Styles) (*StreamRenderer, 
 
 // NewStreamRendererTo creates a StreamRenderer writing to sinks and returns client.StreamCallbacks.
 func NewStreamRendererTo(cfg *config.Config, st *styles.Styles, sinks Sinks) (*StreamRenderer, *client.StreamCallbacks) {
-	sr := &StreamRenderer{cfg: cfg, st: st, sinks: sinks, tracker: newStreamTracker(cfg)}
+	sr := &StreamRenderer{
+		cfg:     cfg,
+		st:      st,
+		sinks:   sinks,
+		tracker: newStreamTracker(cfg),
+		bodyBuf: cappedBuffer{max: defaultStreamBodyCap},
+	}
 	cb := &client.StreamCallbacks{
 		OnHeaders: sr.onHeaders,
 		OnEvent:   sr.onEvent,
@@ -371,7 +389,7 @@ func (sr *StreamRenderer) handleHeaders(statusCode int, status string, headers h
 	}
 
 	if sr.cfg.Raw && sr.cfg.Extract == "" {
-		sinks = append(sinks, outW)
+		sinks = append(sinks, sr.rawStreamWriter())
 		return multiSink(sinks), nil
 	}
 
@@ -415,7 +433,77 @@ func multiSink(sinks []io.Writer) io.Writer {
 	}
 }
 
+func (sr *StreamRenderer) rawDst() io.Writer {
+	if sr.sinks.Stdout != nil {
+		return sr.sinks.Stdout
+	}
+	return os.Stdout
+}
+
+func (sr *StreamRenderer) rawStreamWriter() io.Writer {
+	if rs, ok := sr.sinks.Scrubber.(*redact.Scrubber); ok && rs != nil {
+		if sr.streamRawOut == nil {
+			sr.streamRawOut = rs.WrapStreamWriter(sr.rawDst())
+		}
+		return sr.streamRawOut
+	}
+	return sr.sinks.out()
+}
+
+func (sr *StreamRenderer) textStreamWriter() io.Writer {
+	if rs, ok := sr.sinks.Scrubber.(*redact.Scrubber); ok && rs != nil {
+		if sr.streamTextOut == nil {
+			sr.streamTextOut = rs.WrapStreamWriter(sr.rawDst())
+		}
+		return sr.streamTextOut
+	}
+	return sr.sinks.out()
+}
+
+func (sr *StreamRenderer) flushStreamWriters() error {
+	var firstErr error
+	if sr.streamRawOut != nil {
+		if err := sr.streamRawOut.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		sr.streamRawOut = nil
+	}
+	if sr.streamTextOut != nil {
+		if err := sr.streamTextOut.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		sr.streamTextOut = nil
+	}
+	return firstErr
+}
+
+func (sr *StreamRenderer) recordBodyEvent(ev client.StreamEvent) {
+	if sr.mode == client.StreamModeRaw {
+		if len(ev.Data) > 0 {
+			_, _ = sr.bodyBuf.Write(ev.Data)
+		}
+		return
+	}
+	trimmed := bytes.TrimSpace(ev.Data)
+	if len(trimmed) == 0 || string(trimmed) == "[DONE]" {
+		return
+	}
+	if sr.bodyBuf.buf.Len() > 0 {
+		_, _ = sr.bodyBuf.Write([]byte{'\n'})
+	}
+	_, _ = sr.bodyBuf.Write(trimmed)
+}
+
+func (sr *StreamRenderer) populateResponseBody(resp *client.Response) {
+	if resp == nil || !resp.Streamed || len(resp.Body) > 0 || sr.bodyBuf.buf.Len() == 0 {
+		return
+	}
+	resp.Body = append([]byte(nil), sr.bodyBuf.buf.Bytes()...)
+}
+
 func (sr *StreamRenderer) onEvent(ev client.StreamEvent) (bool, error) {
+	sr.recordBodyEvent(ev)
+
 	if sr.cfg.Silent || sr.cfg.StatusOnly || (sr.cfg.Raw && sr.cfg.Extract == "") {
 		_, _, hasVal, err := sr.tracker.observeEvent(ev)
 		return hasVal, err
@@ -432,13 +520,14 @@ func (sr *StreamRenderer) onEvent(ev client.StreamEvent) (bool, error) {
 		if !hasVal {
 			return false, nil
 		}
+		textW := sr.textStreamWriter()
 		if isInline {
-			_, _ = io.WriteString(outW, txt)
+			_, _ = io.WriteString(textW, txt)
 			sr.printedInline = true
 			sr.lastEndedWithNewline = txt[len(txt)-1] == '\n'
 			return true, nil
 		}
-		fmt.Fprintln(outW, txt)
+		fmt.Fprintln(textW, txt)
 		return true, nil
 	}
 
@@ -484,7 +573,7 @@ func (sr *StreamRenderer) onEvent(ev client.StreamEvent) (bool, error) {
 				fmt.Fprintf(errW, "[binary stream omitted — use -o <file> to save or --raw to write bytes]\n")
 				return false, nil
 			}
-			_, _ = outW.Write(ev.Data)
+			_, _ = sr.textStreamWriter().Write(ev.Data)
 			return false, nil
 		}
 		trimmed := bytes.TrimSpace(ev.Data)
@@ -521,7 +610,7 @@ func (sr *StreamRenderer) onEvent(ev client.StreamEvent) (bool, error) {
 			return false, nil
 		}
 		if len(ev.Data) > 0 {
-			_, _ = outW.Write(ev.Data)
+			_, _ = sr.textStreamWriter().Write(ev.Data)
 			sr.printedInline = true
 			sr.lastEndedWithNewline = ev.Data[len(ev.Data)-1] == '\n'
 		}
@@ -529,8 +618,9 @@ func (sr *StreamRenderer) onEvent(ev client.StreamEvent) (bool, error) {
 	return false, nil
 }
 
-// Close flushes an unterminated inline line and closes any open output file on stream abort.
+// Close flushes buffered stream scrubbers, an unterminated inline line, and closes any open output file on stream abort.
 func (sr *StreamRenderer) Close() {
+	_ = sr.flushStreamWriters()
 	if sr.outFile != nil {
 		_ = sr.outFile.Close()
 		sr.outFile = nil
@@ -543,6 +633,7 @@ func (sr *StreamRenderer) Close() {
 
 // FinishAborted finalizes output cleanly when a stream aborts (idle timeout, disguised HTML, or network drop).
 func (sr *StreamRenderer) FinishAborted(resp *client.Response, streamErr error) {
+	sr.populateResponseBody(resp)
 	sr.Close()
 	if resp == nil || sr.cfg.Silent {
 		return
@@ -604,13 +695,20 @@ func (sr *StreamRenderer) buildJSONSummary(resp *client.Response, usageStats *Us
 	return summary
 }
 
-// Finish closes any output file and prints protocol-specific stream timing metrics.
+// Finish closes any output file, flushes stream scrubbers, populates bounded resp.Body,
+// and prints protocol-specific stream timing metrics.
 func (sr *StreamRenderer) Finish(resp *client.Response) error {
+	sr.populateResponseBody(resp)
+
 	if sr.outFile != nil {
 		if err := sr.outFile.Close(); err != nil {
+			_ = sr.flushStreamWriters()
 			return fmt.Errorf("error closing output file: %w", err)
 		}
 		sr.outFile = nil
+	}
+	if err := sr.flushStreamWriters(); err != nil {
+		return err
 	}
 
 	usageStats := sr.UsageStats(resp)
