@@ -522,6 +522,13 @@ func ResolveExecutionOrderInWorkspace(ws *workspace.Workspace, targets []string)
 	return resolveStorageExecutionOrder(s, targets)
 }
 
+// ResolveExecutionOrderForStorage returns the execution order for targets inside s,
+// ordering explicit --order values first (ascending, ties alphabetical) and ensuring
+// --capture producers execute before requests that reference them.
+func ResolveExecutionOrderForStorage(s Storage, targets []string) ([]string, error) {
+	return resolveStorageExecutionOrder(s, targets)
+}
+
 func resolveStorageExecutionOrder(s Storage, targets []string) ([]string, error) {
 	base := append([]string(nil), targets...)
 	sort.Slice(base, func(i, j int) bool {

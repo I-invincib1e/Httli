@@ -3,6 +3,7 @@ package app
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -101,22 +102,43 @@ func NewCollectionRunner(cfg RunnerConfig) (*CollectionRunner, error) {
 
 // RunCollectionRequest executes an immutable saved collection request without caller-supplied mutators.
 func (r *CollectionRunner) RunCollectionRequest(ctx context.Context, policy domain.SecurityPolicy, req domain.RunRequest) (*domain.RunResult, error) {
-	return r.execute(ctx, policy, req, nil)
+	out, err := r.executeWithBatch(ctx, policy, req, false, nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	return out.Result, nil
 }
 
 // StreamCollectionRequest executes an immutable saved collection request and forwards scrubbed
 // SSE/NDJSON/raw chunks plus final metrics to emit.
 func (r *CollectionRunner) StreamCollectionRequest(ctx context.Context, policy domain.SecurityPolicy, req domain.RunRequest, emit func(domain.StreamChunk) error) (*domain.RunResult, error) {
 	req.Stream = true
-	return r.execute(ctx, policy, req, emit)
+	out, err := r.executeWithBatch(ctx, policy, req, false, nil, emit)
+	if err != nil {
+		return nil, err
+	}
+	return out.Result, nil
 }
 
-func (r *CollectionRunner) execute(
+// RunBatchStep executes one step of a server/remote batch run, evaluating assertions and
+// propagating in-memory captures without exposing secret capture values over HTTP responses.
+func (r *CollectionRunner) RunBatchStep(
 	ctx context.Context,
 	policy domain.SecurityPolicy,
 	req domain.RunRequest,
+	captures map[string]domain.CapturedVar,
+) (*domain.BatchStepOutcome, error) {
+	return r.executeWithBatch(ctx, policy, req, true, captures, nil)
+}
+
+func (r *CollectionRunner) executeWithBatch(
+	ctx context.Context,
+	policy domain.SecurityPolicy,
+	req domain.RunRequest,
+	batchMode bool,
+	seedCaptures map[string]domain.CapturedVar,
 	emit func(domain.StreamChunk) error,
-) (*domain.RunResult, error) {
+) (*domain.BatchStepOutcome, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -182,10 +204,28 @@ func (r *CollectionRunner) execute(
 
 	referencedKeys := collectRunnerReferencedKeys(ctx, r.store, wsID, rd, req.Mutators, resolver)
 	rejectAdminOnly := hasMutators && !isAdminOrOwnerRole(policy.Role)
-	envScope, err := r.loadEnvScope(ctx, wsID, envName, req.UserID, policy, referencedKeys, rejectAdminOnly)
+	envScope, adminKeys, err := r.loadEnvScope(ctx, wsID, envName, req.UserID, policy, referencedKeys, rejectAdminOnly)
 	if err != nil {
 		return nil, err
 	}
+
+	var extraSecrets []string
+	if batchMode {
+		for k, cv := range seedCaptures {
+			if adminKeys[k] {
+				continue
+			}
+			if !policy.AllowLocalFiles && k == "HTTLI_LAST_BODY_PATH" {
+				continue
+			}
+			isSec := cv.IsSecret || config.IsSensitiveEnvKey(k)
+			envScope.SetCapture(k, cv.Value, isSec)
+			if isSec && cv.Value != "" {
+				extraSecrets = appendUniqueSecrets(extraSecrets, cv.Value)
+			}
+		}
+	}
+
 	if hasMutators {
 		if err := runtime.ApplyPrivilegedMutators(cfg, policy, envScope, req.Mutators); err != nil {
 			return nil, err
@@ -193,7 +233,7 @@ func (r *CollectionRunner) execute(
 	}
 
 	markRequestCredentialPlaceholders(cfg, envScope)
-	extraSecrets := collectRequestLiteralSecrets(cfg)
+	extraSecrets = appendUniqueSecrets(extraSecrets, collectRequestLiteralSecrets(cfg)...)
 	buildScrubber := func() *redact.Scrubber {
 		return redact.NewScrubber(envScope, redact.WithStaticSecrets(extraSecrets...))
 	}
@@ -488,7 +528,50 @@ func (r *CollectionRunner) execute(
 			Summary: result,
 		})
 	}
-	return result, nil
+
+	outcome := &domain.BatchStepOutcome{
+		Result:      result,
+		ResolvedURL: scrubber.ScrubString(config.SanitizeURL(cfg.URL)),
+		Method:      cfg.Method,
+	}
+	if batchMode {
+		nextCaptures := make(map[string]domain.CapturedVar, len(seedCaptures)+len(cfg.Capture)+2)
+		for k, cv := range seedCaptures {
+			nextCaptures[k] = cv
+		}
+		if len(cfg.Assert) > 0 {
+			if aErr := output.EvaluateAssertionsWithUsage(resp, usageStats, cfg.Assert); aErr != nil {
+				outcome.AssertionError = "assertion failed: " + scrubber.ScrubString(aErr.Error())
+				outcome.Captures = nextCaptures
+				return outcome, nil
+			}
+		}
+		nextCaptures["HTTLI_LAST_STATUS"] = domain.CapturedVar{Value: fmt.Sprintf("%d", resp.StatusCode)}
+		if len(resp.Body) > 0 && len(resp.Body) <= 32768 && json.Valid(resp.Body) {
+			nextCaptures["HTTLI_LAST_JSON"] = domain.CapturedVar{Value: string(resp.Body)}
+		} else {
+			nextCaptures["HTTLI_LAST_JSON"] = domain.CapturedVar{Value: ""}
+		}
+		if len(cfg.Capture) > 0 {
+			captured, cErr := output.ExtractCaptures(resp, cfg.Capture)
+			if cErr != nil {
+				outcome.AssertionError = "capture failed: " + scrubber.ScrubString(cErr.Error())
+				outcome.Captures = nextCaptures
+				return outcome, nil
+			}
+			for k, v := range captured {
+				if adminKeys[k] {
+					continue
+				}
+				nextCaptures[k] = domain.CapturedVar{
+					Value:    v,
+					IsSecret: config.IsSensitiveEnvKey(k),
+				}
+			}
+		}
+		outcome.Captures = nextCaptures
+	}
+	return outcome, nil
 }
 
 const maxNonCLITimeout = 2 * time.Minute
@@ -749,14 +832,20 @@ func collectRunnerReferencedKeys(ctx context.Context, store RequestStore, wsID s
 	return keys
 }
 
-func (r *CollectionRunner) loadEnvScope(ctx context.Context, wsID, envName, userID string, policy domain.SecurityPolicy, referencedKeys map[string]struct{}, rejectAdminOnly bool) (*runtime.EnvScope, error) {
+func (r *CollectionRunner) loadEnvScope(ctx context.Context, wsID, envName, userID string, policy domain.SecurityPolicy, referencedKeys map[string]struct{}, rejectAdminOnly bool) (*runtime.EnvScope, map[string]bool, error) {
 	scope := runtime.NewEnvScope(policy)
+	adminKeys := make(map[string]bool)
 
 	// Load optional workspace defaults ("*") if present cleanly.
 	if defVars, err := r.store.ListEnvVars(ctx, wsID, "*"); err == nil && len(defVars) > 0 {
+		for _, v := range defVars {
+			if v.AdminOnly && v.Scope == domain.ScopeShared {
+				adminKeys[v.Key] = true
+			}
+		}
 		resolvedDef, dErr := r.resolveEnvVarPlaintexts(ctx, wsID, userID, defVars, referencedKeys, rejectAdminOnly)
 		if dErr != nil {
-			return nil, dErr
+			return nil, nil, dErr
 		}
 		scope.LoadRecords(resolvedDef, userID)
 	}
@@ -764,16 +853,21 @@ func (r *CollectionRunner) loadEnvScope(ctx context.Context, wsID, envName, user
 	vars, err := r.store.ListEnvVars(ctx, wsID, envName)
 	if err != nil {
 		if errors.Is(err, domain.ErrNotFound) {
-			return scope, nil
+			return scope, adminKeys, nil
 		}
-		return nil, err
+		return nil, nil, err
+	}
+	for _, v := range vars {
+		if v.AdminOnly && v.Scope == domain.ScopeShared {
+			adminKeys[v.Key] = true
+		}
 	}
 	resolved, err := r.resolveEnvVarPlaintexts(ctx, wsID, userID, vars, referencedKeys, rejectAdminOnly)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	scope.LoadRecords(resolved, userID)
-	return scope, nil
+	return scope, adminKeys, nil
 }
 
 func (r *CollectionRunner) resolveEnvVarPlaintexts(ctx context.Context, wsID, userID string, vars []domain.EnvVarRecord, referencedKeys map[string]struct{}, rejectAdminOnly bool) ([]domain.EnvVarRecord, error) {
@@ -844,6 +938,9 @@ func buildScrubbedRunResult(resp *client.Response, usage *output.UsageStats, max
 		ReusedConn: resp.ReusedConn,
 		TTFBMs:     resp.TTFB.Milliseconds(),
 		Events:     resp.EventCount,
+	}
+	if resp.Streamed {
+		metrics.StreamMode = string(resp.StreamMode)
 	}
 	if resp.HasConnectTime {
 		v := resp.ConnectTime.Milliseconds()

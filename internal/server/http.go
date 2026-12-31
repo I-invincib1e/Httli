@@ -62,6 +62,7 @@ type Config struct {
 	AuthRateLimit     int // 0 uses default (20); <0 disables per-IP auth rate limiting
 	AuthRateWindow    time.Duration
 	MaxRateLimitIPs   int
+	DisableWebUI      bool
 	Now               func() time.Time
 }
 
@@ -81,9 +82,10 @@ type EnvConfig struct {
 	AuthRateLimit     int
 	AuthRateWindow    time.Duration
 	MaxRateLimitIPs   int
+	DisableWebUI      bool
 }
 
-// Server serves the /v1 HTTP and SSE API.
+// Server serves the /v1 HTTP and SSE API and optional embedded Workbench UI.
 type Server struct {
 	store             domain.WorkspaceStore
 	auth              *auth.Service
@@ -95,6 +97,7 @@ type Server struct {
 	bodyReadTimeout   time.Duration
 	tlsCertFile       string
 	tlsKeyFile        string
+	disableWebUI      bool
 	authLimiter       *ipRateLimiter
 	now               func() time.Time
 	closer            io.Closer
@@ -165,6 +168,7 @@ func NewServer(cfg Config) (*Server, error) {
 		bodyReadTimeout:   readTimeout,
 		tlsCertFile:       certFile,
 		tlsKeyFile:        keyFile,
+		disableWebUI:      cfg.DisableWebUI,
 		authLimiter:       limiter,
 		now:               nowFn,
 	}, nil
@@ -240,6 +244,7 @@ func NewServerFromEnv(cfg EnvConfig) (*Server, error) {
 		AuthRateLimit:     cfg.AuthRateLimit,
 		AuthRateWindow:    cfg.AuthRateWindow,
 		MaxRateLimitIPs:   cfg.MaxRateLimitIPs,
+		DisableWebUI:      cfg.DisableWebUI,
 	})
 	if err != nil {
 		_ = boltStore.Close()
@@ -339,9 +344,13 @@ func (s *Server) ServeListener(ctx context.Context, ln net.Listener) error {
 	}
 }
 
-// ServeHTTP dispatches all /v1 routes using Go 1.21-compatible path routing.
+// ServeHTTP dispatches all /v1 routes and optional embedded Web UI using Go 1.21-compatible routing.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Path
+
+	if isUIPrefix(path) && s.serveWebUI(w, r) {
+		return
+	}
 
 	switch path {
 	case "/v1/health":
@@ -349,7 +358,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			s.methodNotAllowed(w, http.MethodGet)
 			return
 		}
-		s.writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+		s.writeJSON(w, http.StatusOK, map[string]interface{}{
+			"status":       "ok",
+			"oidc_enabled": s.auth.OIDCEnabled(),
+			"ui_enabled":   !s.disableWebUI,
+		})
 		return
 
 	case "/v1/auth/login":
@@ -358,6 +371,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.handleLogin(w, r)
+		return
+
+	case "/v1/auth/me":
+		if r.Method != http.MethodGet {
+			s.methodNotAllowed(w, http.MethodGet)
+			return
+		}
+		s.handleMe(w, r)
 		return
 
 	case "/v1/auth/oidc/login":
@@ -496,6 +517,16 @@ func (s *Server) dispatchWorkspaceRoute(w http.ResponseWriter, r *http.Request, 
 				return
 			}
 			s.handleRun(w, r, wsID)
+			return
+		}
+
+	case "run-all":
+		if len(parts) == 2 {
+			if r.Method != http.MethodPost {
+				s.methodNotAllowed(w, http.MethodPost)
+				return
+			}
+			s.handleRunAll(w, r, wsID)
 			return
 		}
 
@@ -3699,4 +3730,395 @@ func (s *Server) handleDeleteConnection(w http.ResponseWriter, r *http.Request, 
 		"status": "deleted",
 		"name":   connName,
 	})
+}
+
+type batchStepRunner interface {
+	RunBatchStep(ctx context.Context, policy domain.SecurityPolicy, req domain.RunRequest, captures map[string]domain.CapturedVar) (*domain.BatchStepOutcome, error)
+}
+
+type runAllHTTPRequest struct {
+	Prefix          string                     `json:"prefix,omitempty"`
+	EnvName         string                     `json:"env_name"`
+	FailFast        bool                       `json:"fail_fast,omitempty"`
+	Overrides       *domain.SafeOverrides      `json:"overrides,omitempty"`
+	Mutators        *domain.PrivilegedMutators `json:"mutators,omitempty"`
+	Method          *string                    `json:"method,omitempty"`
+	URL             *string                    `json:"url,omitempty"`
+	Headers         map[string]string          `json:"headers,omitempty"`
+	Body            *string                    `json:"body,omitempty"`
+	AllowedHosts    *string                    `json:"allowed_hosts,omitempty"`
+	Env             *string                    `json:"env,omitempty"`
+	Insecure        *bool                      `json:"insecure,omitempty"`
+	CACert          *string                    `json:"cacert,omitempty"`
+	FollowRedirects *bool                      `json:"follow_redirects,omitempty"`
+	Capture         []string                   `json:"capture,omitempty"`
+}
+
+func (r runAllHTTPRequest) asRunRequest() runHTTPRequest {
+	return runHTTPRequest{
+		EnvName:         r.EnvName,
+		Overrides:       r.Overrides,
+		Mutators:        r.Mutators,
+		Method:          r.Method,
+		URL:             r.URL,
+		Headers:         r.Headers,
+		Body:            r.Body,
+		AllowedHosts:    r.AllowedHosts,
+		Env:             r.Env,
+		Insecure:        r.Insecure,
+		CACert:          r.CACert,
+		FollowRedirects: r.FollowRedirects,
+		Capture:         r.Capture,
+	}
+}
+
+func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
+	id, err := s.auth.AuthenticateBearer(r.Context(), r.Header.Get("Authorization"))
+	if err != nil {
+		status, code := mapDomainError(err)
+		s.writeError(w, status, code, s.scrubErrMsg(err))
+		return
+	}
+
+	authType := "jwt"
+	var tokenWorkspaceID string
+	var tokenEnvRoles map[string]string
+	if id.IsPAT {
+		authType = "pat"
+		if id.Token != nil {
+			tokenWorkspaceID = id.Token.WorkspaceID
+			tokenEnvRoles = id.Token.EnvRoles
+		}
+	}
+
+	var workspaces []WorkspaceSummary
+	memberships := make([]domain.EnvMembership, 0)
+	envsByWorkspace := make(map[string][]string)
+
+	if mgmt, ok := s.store.(domain.ManagementStore); ok {
+		var wsList []domain.Workspace
+		if auth.RequireGlobalSystemAdmin(id) == nil {
+			wsList, _ = mgmt.ListWorkspaces(r.Context())
+		} else {
+			wsList, _ = mgmt.ListUserWorkspaces(r.Context(), id.User.ID)
+			if id.IsPAT && id.Token != nil {
+				filtered := wsList[:0]
+				for _, item := range wsList {
+					if item.ID == id.Token.WorkspaceID {
+						filtered = append(filtered, item)
+					}
+				}
+				wsList = filtered
+			}
+		}
+
+		for _, ws := range wsList {
+			workspaces = append(workspaces, toWorkspaceSummary(ws))
+			envSet := make(map[string]struct{})
+			ms, mErr := mgmt.ListEnvMemberships(r.Context(), ws.ID)
+			if mErr == nil {
+				for _, m := range ms {
+					if m.UserID != id.User.ID {
+						continue
+					}
+					if id.IsPAT && id.Token != nil && m.WorkspaceID != id.Token.WorkspaceID {
+						continue
+					}
+					memberships = append(memberships, m)
+					if m.EnvName != "" && m.EnvName != "*" {
+						envSet[m.EnvName] = struct{}{}
+					}
+				}
+			}
+			if id.IsPAT && id.Token != nil && id.Token.WorkspaceID == ws.ID {
+				for envName := range id.Token.EnvRoles {
+					if envName != "" && envName != "*" {
+						envSet[envName] = struct{}{}
+					}
+				}
+			}
+			if len(envSet) > 0 {
+				names := make([]string, 0, len(envSet))
+				for n := range envSet {
+					names = append(names, n)
+				}
+				envsByWorkspace[ws.ID] = names
+			}
+		}
+	}
+
+	s.writeJSON(w, http.StatusOK, map[string]interface{}{
+		"user":                   toUserSummary(id.User),
+		"auth_type":              authType,
+		"token_workspace_id":     tokenWorkspaceID,
+		"token_env_roles":        tokenEnvRoles,
+		"workspaces":             workspaces,
+		"memberships":            memberships,
+		"env_names_by_workspace": envsByWorkspace,
+	})
+}
+
+func (s *Server) handleRunAll(w http.ResponseWriter, r *http.Request, wsIDOrSlug string) {
+	id, err := s.auth.AuthenticateBearer(r.Context(), r.Header.Get("Authorization"))
+	if err != nil {
+		status, code := mapDomainError(err)
+		s.writeError(w, status, code, s.scrubErrMsg(err))
+		return
+	}
+	mgmt, ok := s.mgmtStore(w)
+	if !ok {
+		return
+	}
+	ws, err := mgmt.GetWorkspace(r.Context(), wsIDOrSlug)
+	if err != nil {
+		status, code := mapDomainError(err)
+		s.writeError(w, status, code, s.scrubErrMsg(err))
+		return
+	}
+
+	var req runAllHTTPRequest
+	if err := s.decodeJSONBody(w, r, &req); err != nil {
+		s.writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	req.EnvName = strings.TrimSpace(req.EnvName)
+	req.Prefix = strings.TrimSpace(req.Prefix)
+	if req.EnvName == "" || req.EnvName == "*" {
+		s.writeError(w, http.StatusBadRequest, "bad_request", "concrete env_name is required")
+		return
+	}
+	if !validEnvNameRe.MatchString(req.EnvName) {
+		s.writeError(w, http.StatusBadRequest, "bad_request", "env_name must match ^[A-Za-z0-9_-]+$")
+		return
+	}
+
+	actor, err := s.auth.AuthorizeEnv(r.Context(), id, ws.ID, req.EnvName, auth.PermRun)
+	if err != nil {
+		status, code := mapDomainError(err)
+		s.emitAudit(r.Context(), domain.AuditEvent{
+			WorkspaceID:  ws.ID,
+			EnvName:      req.EnvName,
+			ActorUserID:  id.User.ID,
+			ActorTokenID: actorTokenID(id),
+			Action:       "run.batch",
+			TargetType:   "collection",
+			TargetID:     req.Prefix,
+			StatusCode:   status,
+			RemoteIP:     s.clientIP(r),
+			Outcome:      "denied",
+		})
+		s.writeError(w, status, code, s.scrubErrMsg(err))
+		return
+	}
+
+	policy := auth.SecurityPolicyForRole(actor.Role, s.basePolicy)
+	checkReq := req.asRunRequest()
+	if checkReq.hasPrivilegedMutators() && !policy.AllowPrivilegedMutators {
+		s.emitAudit(r.Context(), domain.AuditEvent{
+			WorkspaceID:  ws.ID,
+			EnvName:      req.EnvName,
+			ActorUserID:  actor.UserID,
+			ActorTokenID: actor.TokenID,
+			Action:       "run.batch",
+			StatusCode:   http.StatusForbidden,
+			RemoteIP:     s.clientIP(r),
+			Outcome:      "denied",
+			Summary:      map[string]string{"reason": "privileged_mutators_forbidden"},
+		})
+		s.writeError(w, http.StatusForbidden, "forbidden", "privileged mutators are not allowed for role "+actor.Role)
+		return
+	}
+	if checkReq.requestsForbiddenServerFlag() {
+		s.writeError(w, http.StatusForbidden, "forbidden", "insecure TLS and local file overrides are disabled in server mode")
+		return
+	}
+	mutators := checkReq.normalizedMutators()
+	if mutators != nil && mutators.Env != nil && strings.TrimSpace(*mutators.Env) != "" &&
+		!strings.EqualFold(strings.TrimSpace(*mutators.Env), req.EnvName) {
+		s.writeError(w, http.StatusForbidden, "forbidden", "mutator env override must match authorized env_name")
+		return
+	}
+
+	if s.runner == nil {
+		s.writeError(w, http.StatusServiceUnavailable, "runner_unavailable", "runner is not configured")
+		return
+	}
+
+	cols, err := mgmt.ListCollections(r.Context(), ws.ID)
+	if err != nil {
+		status, code := mapDomainError(err)
+		s.writeError(w, status, code, s.scrubErrMsg(err))
+		return
+	}
+
+	storageSnap := domain.CollectionStorage{Requests: make(map[string]domain.RequestData)}
+	var targets []string
+	prefixLower := strings.ToLower(req.Prefix)
+	for _, col := range cols {
+		for _, rs := range col.Requests {
+			fullName := col.ID + "/" + rs.RequestID
+			if prefixLower != "" &&
+				!strings.HasPrefix(strings.ToLower(fullName), prefixLower) &&
+				!(col.ID == "default" && strings.HasPrefix(strings.ToLower(rs.RequestID), prefixLower)) {
+				continue
+			}
+			rd, gErr := mgmt.GetCollectionRequest(r.Context(), ws.ID, col.ID, rs.RequestID)
+			if gErr != nil || rd == nil {
+				continue
+			}
+			storageSnap.Requests[fullName] = *rd
+			targets = append(targets, fullName)
+		}
+	}
+
+	if len(targets) == 0 {
+		s.writeJSON(w, http.StatusOK, domain.RunAllResult{
+			WorkspaceID: ws.ID,
+			EnvName:     req.EnvName,
+			Results:     []domain.RunAllStepResult{},
+		})
+		return
+	}
+
+	ordered, err := collections.ResolveExecutionOrderForStorage(storageSnap, targets)
+	if err != nil {
+		s.writeError(w, http.StatusBadRequest, "bad_request", s.scrubErrMsg(err))
+		return
+	}
+
+	batchRunner, hasBatchRunner := s.runner.(batchStepRunner)
+	captures := make(map[string]domain.CapturedVar)
+	batchStart := time.Now()
+	out := domain.RunAllResult{
+		WorkspaceID: ws.ID,
+		EnvName:     req.EnvName,
+		Results:     make([]domain.RunAllStepResult, 0, len(ordered)),
+	}
+
+	for _, fullName := range ordered {
+		colID, reqID, hasSlash := strings.Cut(fullName, "/")
+		if !hasSlash || reqID == "" {
+			continue
+		}
+		rd := storageSnap.Requests[fullName]
+		stepReq := domain.RunRequest{
+			WorkspaceID:  ws.ID,
+			CollectionID: colID,
+			RequestID:    reqID,
+			EnvName:      req.EnvName,
+			UserID:       actor.UserID,
+			Overrides:    req.Overrides,
+			Mutators:     mutators,
+		}
+
+		step := domain.RunAllStepResult{
+			Name:   fullName,
+			Method: rd.Method,
+			URL:    config.SanitizeURL(rd.URL),
+		}
+		if s.scrubber != nil {
+			step.URL = s.scrubber.ScrubString(step.URL)
+		}
+
+		var res *domain.RunResult
+		var assertionErr string
+		var execErr error
+		if hasBatchRunner {
+			var outcome *domain.BatchStepOutcome
+			outcome, execErr = batchRunner.RunBatchStep(r.Context(), policy, stepReq, captures)
+			if outcome != nil {
+				res = outcome.Result
+				assertionErr = outcome.AssertionError
+				if outcome.Method != "" {
+					step.Method = outcome.Method
+				}
+				if outcome.ResolvedURL != "" {
+					step.URL = outcome.ResolvedURL
+				}
+				if execErr == nil && assertionErr == "" && outcome.Captures != nil &&
+					!(req.FailFast && res != nil && res.StatusCode >= 400) {
+					captures = outcome.Captures
+				}
+			}
+		} else {
+			res, execErr = s.runner.RunCollectionRequest(r.Context(), policy, stepReq)
+		}
+
+		if res != nil {
+			scrubbed := scrubRunResult(res, s.scrubber)
+			step.StatusCode = scrubbed.StatusCode
+			step.DurationMs = scrubbed.Metrics.DurationMs
+			step.StreamMode = scrubbed.Metrics.StreamMode
+			step.TTFEMs = scrubbed.Metrics.TTFEMs
+			step.TTFTMs = scrubbed.Metrics.TTFTMs
+			step.Events = scrubbed.Metrics.Events
+			step.Termination = scrubbed.Metrics.Termination
+			step.InputTokens = scrubbed.Metrics.InputTokens
+			step.OutputTokens = scrubbed.Metrics.OutputTokens
+			step.TokensPerSec = scrubbed.Metrics.TokensPerSec
+		}
+
+		auditOutcome := "success"
+		auditStatus := step.StatusCode
+		if execErr != nil {
+			step.Error = s.scrubErrMsg(execErr)
+			out.Failed++
+			auditOutcome = "error"
+			auditStatus, _ = mapExecutionError(execErr)
+		} else if assertionErr != "" {
+			step.Error = assertionErr
+			out.Failed++
+			auditOutcome = "error"
+		} else if step.StatusCode >= 400 {
+			out.Failed++
+		} else {
+			out.Passed++
+		}
+
+		out.Results = append(out.Results, step)
+		out.Total++
+		out.DurationMs += step.DurationMs
+
+		s.emitAudit(r.Context(), domain.AuditEvent{
+			WorkspaceID:  ws.ID,
+			EnvName:      req.EnvName,
+			ActorUserID:  actor.UserID,
+			ActorTokenID: actor.TokenID,
+			Action:       "run.execute",
+			TargetType:   "request",
+			TargetID:     fullName,
+			StatusCode:   auditStatus,
+			RemoteIP:     s.clientIP(r),
+			Outcome:      auditOutcome,
+			Summary:      map[string]string{"batch": "true"},
+		})
+
+		if req.FailFast && (execErr != nil || assertionErr != "" || step.StatusCode >= 400) {
+			out.StoppedOnFailure = true
+			break
+		}
+	}
+
+	if out.DurationMs == 0 {
+		out.DurationMs = time.Since(batchStart).Milliseconds()
+	}
+
+	s.emitAudit(r.Context(), domain.AuditEvent{
+		WorkspaceID:  ws.ID,
+		EnvName:      req.EnvName,
+		ActorUserID:  actor.UserID,
+		ActorTokenID: actor.TokenID,
+		Action:       "run.batch",
+		TargetType:   "collection",
+		TargetID:     req.Prefix,
+		StatusCode:   http.StatusOK,
+		RemoteIP:     s.clientIP(r),
+		Outcome:      "success",
+		Summary: map[string]string{
+			"total":  strconv.Itoa(out.Total),
+			"passed": strconv.Itoa(out.Passed),
+			"failed": strconv.Itoa(out.Failed),
+		},
+	})
+	s.writeJSON(w, http.StatusOK, out)
 }

@@ -841,3 +841,149 @@ func TestCLI_Wave3_RemoteTerminalSanitization(t *testing.T) {
 		t.Fatalf("unexpected sanitized SSE chunk: %q", sseOut.String())
 	}
 }
+
+func TestCLI_CollectionRunAllRemote(t *testing.T) {
+	workDir, tmpRoot := setupCLIWorkspace(t)
+	_ = workDir
+
+	var gotAuth, gotPath string
+	var gotReq struct {
+		Prefix   string `json:"prefix"`
+		EnvName  string `json:"env_name"`
+		FailFast bool   `json:"fail_fast"`
+	}
+	srvStatus := http.StatusOK
+
+	mockSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		gotPath = r.URL.Path
+		raw, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(raw, &gotReq)
+
+		w.Header().Set("Content-Type", "application/json")
+		if srvStatus == 500 {
+			_ = json.NewEncoder(w).Encode(domain.RunAllResult{
+				WorkspaceID:      "ws_acme",
+				EnvName:          gotReq.EnvName,
+				StoppedOnFailure: gotReq.FailFast,
+				Total:            2,
+				Passed:           1,
+				Failed:           1,
+				DurationMs:       25,
+				Results: []domain.RunAllStepResult{
+					{Name: "wf/login", Method: "POST", URL: "https://api.example.com/login", StatusCode: 200, DurationMs: 10},
+					{Name: "wf/me", Method: "GET", URL: "https://api.example.com/me", StatusCode: 500, DurationMs: 15},
+				},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(domain.RunAllResult{
+			WorkspaceID: "ws_acme",
+			EnvName:     gotReq.EnvName,
+			Total:       2,
+			Passed:      2,
+			Failed:      0,
+			DurationMs:  18,
+			Results: []domain.RunAllStepResult{
+				{Name: "wf/login", Method: "POST", URL: "https://api.example.com/login", StatusCode: 200, DurationMs: 8},
+				{Name: "wf/me", Method: "GET", URL: "https://api.example.com/me", StatusCode: 200, DurationMs: 10},
+			},
+		})
+	}))
+	defer mockSrv.Close()
+
+	// 1. Privileged mutator flags with col run-all --remote are denied.
+	mutRes := runCLI(t, workDir, tmpRoot, nil,
+		"col", "run-all", "wf/", "--remote", "--server", mockSrv.URL, "--token", "pat_secret_1",
+		"--remote-workspace", "acme", "-e", "prod", "-H", "X-Evil:1",
+	)
+	if mutRes.ExitCode == 0 || !strings.Contains(mutRes.Stderr, "mutator") {
+		t.Fatalf("expected col run-all --remote mutator denial, got exit=%d stderr=%s", mutRes.ExitCode, mutRes.Stderr)
+	}
+
+	// 2. Valid col run-all --remote hits POST /v1/workspaces/acme/run-all and prints JSON step array.
+	okRes := runCLI(t, workDir, tmpRoot, nil,
+		"col", "run-all", "wf/", "--remote", "--server", mockSrv.URL, "--token", "pat_secret_1",
+		"--remote-workspace", "acme", "-e", "prod", "--fail-fast", "--format", "json",
+	)
+	if okRes.ExitCode != 0 {
+		t.Fatalf("expected exit 0 from col run-all --remote, got %d stderr=%s stdout=%s", okRes.ExitCode, okRes.Stderr, okRes.Stdout)
+	}
+	if gotAuth != "Bearer pat_secret_1" || gotPath != "/v1/workspaces/acme/run-all" || gotReq.Prefix != "wf/" || gotReq.EnvName != "prod" || !gotReq.FailFast {
+		t.Fatalf("unexpected remote run-all request: auth=%q path=%q req=%+v", gotAuth, gotPath, gotReq)
+	}
+	var parsed []domain.RunAllStepResult
+	if err := json.Unmarshal([]byte(okRes.Stdout), &parsed); err != nil || len(parsed) != 2 {
+		t.Fatalf("expected 2 JSON step results, got %q err=%v", okRes.Stdout, err)
+	}
+
+	// 3. --fail returns exit 22 on remote HTTP >= 400.
+	srvStatus = 500
+	failRes := runCLI(t, workDir, tmpRoot, nil,
+		"col", "run-all", "wf/", "--remote", "--server", mockSrv.URL, "--token", "pat_secret_1",
+		"--remote-workspace", "acme", "-e", "prod", "--fail-fast", "--fail",
+	)
+	if failRes.ExitCode != 22 {
+		t.Fatalf("expected exit 22 with --fail/--fail-fast on HTTP 500, got %d stderr=%s stdout=%s", failRes.ExitCode, failRes.Stderr, failRes.Stdout)
+	}
+}
+
+func TestCLI_ExportFormatsAndRoundTrip(t *testing.T) {
+	workDir, tmpRoot := setupCLIWorkspace(t)
+
+	saveRes := runCLI(t, workDir, tmpRoot, nil,
+		"col", "save", "users/create", "-m", "POST", "-u", "https://api.example.com/v1/users",
+		"-b", "{{API_TOKEN}}", "-H", "Content-Type: application/json", "-d", `{"name":"Alice"}`,
+	)
+	if saveRes.ExitCode != 0 {
+		t.Fatalf("col save failed: %s\n%s", saveRes.Stdout, saveRes.Stderr)
+	}
+
+	// 1. Export Postman v2.1 via col export --format postman
+	pmPath := filepath.Join(workDir, "collection.postman.json")
+	pmRes := runCLI(t, workDir, tmpRoot, nil,
+		"col", "export", pmPath, "--format", "postman", "--prefix", "users/", "--name", "Users API",
+	)
+	if pmRes.ExitCode != 0 {
+		t.Fatalf("col export postman failed: %s\n%s", pmRes.Stdout, pmRes.Stderr)
+	}
+	pmBytes, err := os.ReadFile(pmPath)
+	if err != nil {
+		t.Fatalf("read exported postman: %v", err)
+	}
+	if !strings.Contains(string(pmBytes), "schema.getpostman.com/json/collection/v2.1.0") || !strings.Contains(string(pmBytes), "{{API_TOKEN}}") {
+		t.Fatalf("unexpected exported postman content:\n%s", pmBytes)
+	}
+
+	// 2. Export OpenAPI YAML to stdout via httli export openapi --prefix users/
+	oaRes := runCLI(t, workDir, tmpRoot, nil,
+		"export", "openapi", "--prefix", "users/", "--name", "Users OpenAPI",
+	)
+	if oaRes.ExitCode != 0 {
+		t.Fatalf("httli export openapi failed: %s\n%s", oaRes.Stdout, oaRes.Stderr)
+	}
+	if !strings.Contains(oaRes.Stdout, "openapi: 3.0.3") || !strings.Contains(oaRes.Stdout, "/v1/users") {
+		t.Fatalf("unexpected openapi YAML stdout:\n%s", oaRes.Stdout)
+	}
+
+	// 3. Export cURL script to stdout
+	curlRes := runCLI(t, workDir, tmpRoot, nil, "export", "curl")
+	if curlRes.ExitCode != 0 {
+		t.Fatalf("httli export curl failed: %s\n%s", curlRes.Stdout, curlRes.Stderr)
+	}
+	if !strings.Contains(curlRes.Stdout, "curl -X 'POST'") || !strings.Contains(curlRes.Stdout, "Bearer {{API_TOKEN}}") {
+		t.Fatalf("unexpected curl output:\n%s", curlRes.Stdout)
+	}
+
+	// 4. Local file export write blocked when AllowLocalFiles=false
+	err = runCollectionExportWithPolicy(
+		filepath.Join(workDir, "blocked.json"),
+		"postman",
+		"",
+		"",
+		domain.SecurityPolicy{AllowLocalFiles: false},
+	)
+	if err == nil || !strings.Contains(err.Error(), "LOCAL_FILES_BLOCKED") {
+		t.Fatalf("expected LOCAL_FILES_BLOCKED for export file write, got err=%v", err)
+	}
+}

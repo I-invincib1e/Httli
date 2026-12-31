@@ -1,0 +1,233 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Httli Workbench — Self-Hosted API &amp; LLM Runner</title>
+  <link rel="stylesheet" href="/ui/app.css">
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">H</span>
+        <div class="brand-text">
+          <span class="brand-name">Httli</span>
+          <span class="brand-sub">Self-Hosted Runner &amp; Stream Workbench</span>
+        </div>
+      </div>
+
+      <div id="session-controls" class="topbar-controls" hidden>
+        <label class="field-inline">
+          <span class="field-label">Workspace</span>
+          <select id="workspace-select" class="input-select" aria-label="Active workspace"></select>
+        </label>
+        <label class="field-inline">
+          <span class="field-label">Env</span>
+          <input id="env-input" class="input-text input-env" list="env-suggestions" value="dev" placeholder="dev | staging | prod" aria-label="Target environment">
+          <datalist id="env-suggestions">
+            <option value="dev"></option>
+            <option value="staging"></option>
+            <option value="prod"></option>
+          </datalist>
+        </label>
+        <div id="identity-pill" class="identity-pill"></div>
+        <button id="signout-btn" type="button" class="btn btn-ghost">Sign out</button>
+      </div>
+    </header>
+
+    <main id="auth-view" class="auth-stage">
+      <section class="auth-card" aria-labelledby="auth-heading">
+        <p class="eyebrow">ZERO-INFRA TEAM SERVER · SSRF-GUARDED</p>
+        <h1 id="auth-heading">Sign in to Httli</h1>
+        <p class="muted">Inspect shared Git-synced collections, masked workspace variables, and run SSE/API checks using your server RBAC credentials.</p>
+
+        <div class="auth-tabs" role="tablist" aria-label="Authentication method">
+          <button id="tab-password-btn" type="button" class="tab-btn active" role="tab" aria-selected="true">Username &amp; Password</button>
+          <button id="tab-pat-btn" type="button" class="tab-btn" role="tab" aria-selected="false">Personal Access Token</button>
+        </div>
+
+        <form id="password-login-form" class="auth-form">
+          <label class="field-block">
+            <span>Username</span>
+            <input id="login-username" type="text" class="input-text" autocomplete="username" required placeholder="alice">
+          </label>
+          <label class="field-block">
+            <span>Password</span>
+            <input id="login-password" type="password" class="input-text" autocomplete="current-password" required placeholder="••••••••••••">
+          </label>
+          <button type="submit" class="btn btn-primary">Sign in</button>
+        </form>
+
+        <form id="pat-login-form" class="auth-form" hidden>
+          <label class="field-block">
+            <span>Scoped PAT or Bearer JWT</span>
+            <input id="login-pat" type="password" class="input-text mono" required placeholder="httli_pat_...">
+          </label>
+          <button type="submit" class="btn btn-primary">Connect with Token</button>
+        </form>
+
+        <div id="oidc-panel" class="oidc-panel" hidden>
+          <div class="divider"><span>or</span></div>
+          <button id="oidc-login-btn" type="button" class="btn btn-secondary">Get OIDC SSO Authorization Link</button>
+          <p id="oidc-hint" class="muted small" hidden></p>
+        </div>
+
+        <p id="auth-error" class="alert alert-error" role="alert" hidden></p>
+      </section>
+    </main>
+
+    <div id="workbench-view" class="workbench" hidden>
+      <nav class="nav-rail" aria-label="Workbench sections">
+        <button type="button" class="nav-tab active" data-tab="explorer">Collections &amp; Runner</button>
+        <button type="button" class="nav-tab" data-tab="connections">Connections &amp; Vars</button>
+        <button type="button" class="nav-tab" data-tab="audit">Audit Trail</button>
+      </nav>
+
+      <section id="panel-explorer" class="workspace-grid">
+        <aside class="sidebar-panel" aria-label="Saved collections">
+          <div class="panel-header">
+            <h2>Saved Requests</h2>
+            <button id="refresh-collections-btn" type="button" class="btn btn-ghost btn-sm">Refresh</button>
+          </div>
+          <div class="filter-bar">
+            <input id="collection-filter" type="search" class="input-text" placeholder="Filter prefix or name (e.g. auth/)" aria-label="Filter saved requests">
+          </div>
+          <div class="batch-bar">
+            <label class="checkbox-inline">
+              <input id="batch-fail-fast" type="checkbox" checked>
+              <span>Fail fast</span>
+            </label>
+            <button id="run-all-btn" type="button" class="btn btn-secondary btn-sm">Run All Matching</button>
+          </div>
+          <div id="collections-tree" class="tree-list" role="region" aria-label="Collection requests"></div>
+        </aside>
+
+        <div class="main-column">
+          <section class="card request-panel" aria-label="Request inspector">
+            <div class="panel-header">
+              <div class="request-title-group">
+                <span id="req-method-badge" class="method-badge">—</span>
+                <code id="req-name-label" class="mono req-name">Select a request on the left</code>
+              </div>
+              <div class="action-row">
+                <label class="field-inline">
+                  <span class="field-label">Max bytes</span>
+                  <input id="max-bytes-input" type="number" min="1024" step="1024" class="input-text input-sm mono" value="262144">
+                </label>
+                <button id="run-buffered-btn" type="button" class="btn btn-primary" disabled>Run</button>
+                <button id="run-stream-btn" type="button" class="btn btn-secondary" disabled>Stream SSE</button>
+              </div>
+            </div>
+
+            <div id="req-url-bar" class="url-bar mono"></div>
+            <p id="req-desc" class="muted small" hidden></p>
+
+            <div class="meta-split">
+              <div>
+                <h3 class="subhead">Template Headers</h3>
+                <pre id="req-headers-view" class="code-box mono">{}</pre>
+              </div>
+              <div>
+                <h3 class="subhead">Template Body &amp; Rules</h3>
+                <pre id="req-body-view" class="code-box mono"></pre>
+              </div>
+            </div>
+          </section>
+
+          <section class="card response-panel" aria-label="Execution output and telemetry">
+            <div class="panel-header">
+              <div class="response-title">
+                <h2>Execution Result</h2>
+                <span id="resp-status-badge" class="status-pill" hidden></span>
+                <span id="resp-truncated-badge" class="badge-warn" hidden>Truncated</span>
+              </div>
+              <span class="trust-pill">UNTRUSTED UPSTREAM RESPONSE · SECRET-SCRUBBED</span>
+            </div>
+
+            <div id="telemetry-strip" class="telemetry-strip" hidden></div>
+            <div id="run-error-banner" class="alert alert-error" role="alert" hidden></div>
+            <div id="batch-summary-wrap" hidden></div>
+
+            <div id="single-result-wrap" class="result-split" hidden>
+              <div>
+                <div class="subhead-row">
+                  <h3 class="subhead">Response Body</h3>
+                  <button id="copy-body-btn" type="button" class="btn btn-ghost btn-sm">Copy</button>
+                </div>
+                <pre id="resp-body-view" class="code-box code-tall mono"></pre>
+              </div>
+              <div>
+                <h3 class="subhead">Scrubbed Headers</h3>
+                <pre id="resp-headers-view" class="code-box code-tall mono"></pre>
+              </div>
+            </div>
+          </section>
+        </div>
+      </section>
+
+      <section id="panel-connections" class="two-col-panel" hidden>
+        <div class="card">
+          <div class="panel-header">
+            <h2>Origin-Locked Connections</h2>
+            <button id="refresh-conns-btn" type="button" class="btn btn-ghost btn-sm">Refresh</button>
+          </div>
+          <div id="connections-list" class="stack-list"></div>
+          <pre id="connection-detail-view" class="code-box mono" hidden></pre>
+        </div>
+
+        <div class="card">
+          <div class="panel-header">
+            <h2>Masked Environment Variables (<span id="vars-env-label" class="mono">dev</span>)</h2>
+            <button id="refresh-vars-btn" type="button" class="btn btn-ghost btn-sm">Refresh</button>
+          </div>
+          <p class="muted small">Plaintext secret reveal is intentionally disabled in the Web UI to preserve zero-trust client isolation.</p>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Key</th>
+                  <th>Scope</th>
+                  <th>Secret</th>
+                  <th>Value</th>
+                  <th>Version</th>
+                </tr>
+              </thead>
+              <tbody id="vars-table-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <section id="panel-audit" class="card" hidden>
+        <div class="panel-header">
+          <h2>Workspace Audit Trail</h2>
+          <div class="action-row">
+            <input id="audit-env-filter" type="text" class="input-text input-sm mono" placeholder="Filter env (optional)">
+            <button id="refresh-audit-btn" type="button" class="btn btn-ghost btn-sm">Refresh</button>
+          </div>
+        </div>
+        <p id="audit-notice" class="alert alert-warn" hidden></p>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Timestamp</th>
+                <th>Action</th>
+                <th>Env</th>
+                <th>Actor</th>
+                <th>Target</th>
+                <th>Status</th>
+                <th>Outcome</th>
+                <th>Remote IP</th>
+              </tr>
+            </thead>
+            <tbody id="audit-table-body"></tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+  </div>
+  <script src="/ui/app.js"></script>
+</body>
+</html>

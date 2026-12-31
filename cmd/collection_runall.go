@@ -3,6 +3,7 @@ package cmd
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -38,7 +39,8 @@ HTTLI_LAST_BODY_PATH, and HTTLI_LAST_JSON.
 Examples:
   httli col run-all              # runs everything in resolved order
   httli col run-all auth         # runs auth/*
-  httli col run-all --fail-fast  # stop on first error and exit nonzero`,
+  httli col run-all --fail-fast  # stop on first error and exit nonzero
+  httli col run-all --remote -e prod --fail-fast  # run remotely via httli serve`,
 	RunE: func(args []string) error {
 		if code := runCollectionAll(args); code != 0 {
 			return runtime.NewExitError(code, nil)
@@ -48,14 +50,19 @@ Examples:
 }
 
 func runCollectionAll(args []string) int {
-	prefix, flagArgs := config.SplitPositionalAndFlags(args)
+	remoteOpts, remArgs, rErr := extractRemoteFlags(args)
+	if rErr != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", rErr)
+		return 1
+	}
+	prefix, flagArgs := config.SplitPositionalAndFlags(remArgs)
 
 	policy := app.DefaultCLISecurityPolicy(app.DefaultCLIRole())
-	if strings.EqualFold(policy.Role, domain.RoleViewer) {
+	if strings.EqualFold(policy.Role, domain.RoleViewer) && !remoteOpts.Remote {
 		fmt.Fprintln(os.Stderr, "Error: role viewer cannot execute HTTP requests")
 		return 1
 	}
-	if !policy.AllowLocalFiles {
+	if !policy.AllowLocalFiles && !remoteOpts.Remote {
 		if err := checkLocalFileArgsBlocked(flagArgs); err != nil {
 			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 			return 1
@@ -70,6 +77,21 @@ func runCollectionAll(args []string) int {
 	if err := runtime.ValidateEnvName(runCfg.Env); err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		return 1
+	}
+
+	if remoteOpts.Remote {
+		if err := runRemoteCollectionAll(prefix, runCfg, remoteOpts); err != nil {
+			var exitErr *runtime.ExitError
+			if errors.As(err, &exitErr) {
+				if exitErr.Err != nil {
+					fmt.Fprintf(os.Stderr, "Error: %v\n", exitErr.Err)
+				}
+				return exitErr.Code
+			}
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			return 1
+		}
+		return 0
 	}
 
 	rtCtx, ws, err := app.NewCLIRuntime(os.Stdout, os.Stderr, os.Stdin, runCfg.Env, policy)

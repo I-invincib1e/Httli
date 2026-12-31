@@ -392,6 +392,7 @@ type ExecutionMetrics struct {
 	DurationMs     int64   `json:"duration_ms"`
 	ConnectMs      *int64  `json:"connect_ms,omitempty"`
 	ReusedConn     bool    `json:"reused_conn,omitempty"`
+	StreamMode     string  `json:"stream_mode,omitempty"`
 	TTFBMs         int64   `json:"ttfb_ms"`
 	TTFEMs         *int64  `json:"ttfe_ms,omitempty"`
 	TTFTMs         *int64  `json:"ttft_ms,omitempty"`
@@ -422,6 +423,52 @@ type StreamChunk struct {
 	Data      []byte     `json:"data,omitempty"`
 	Summary   *RunResult `json:"summary,omitempty"`
 	Err       string     `json:"err,omitempty"`
+}
+
+// CapturedVar holds an in-memory workflow variable extracted during batch execution.
+type CapturedVar struct {
+	Value    string `json:"-"`
+	IsSecret bool   `json:"is_secret,omitempty"`
+}
+
+// BatchStepOutcome carries a single batch step's scrubbed RunResult, any assertion error,
+// and in-memory captures carried server-side into subsequent batch steps.
+type BatchStepOutcome struct {
+	Result         *RunResult             `json:"result,omitempty"`
+	AssertionError string                 `json:"assertion_error,omitempty"`
+	Captures       map[string]CapturedVar `json:"-"`
+	ResolvedURL    string                 `json:"resolved_url,omitempty"`
+	Method         string                 `json:"method,omitempty"`
+}
+
+// RunAllStepResult represents one executed request inside a server-side batch run.
+type RunAllStepResult struct {
+	Name         string  `json:"name"`
+	Method       string  `json:"method"`
+	URL          string  `json:"url"`
+	StatusCode   int     `json:"status_code"`
+	DurationMs   int64   `json:"duration_ms"`
+	StreamMode   string  `json:"stream_mode,omitempty"`
+	TTFEMs       *int64  `json:"ttfe_ms,omitempty"`
+	TTFTMs       *int64  `json:"ttft_ms,omitempty"`
+	Events       int     `json:"events,omitempty"`
+	Termination  string  `json:"termination,omitempty"`
+	InputTokens  int64   `json:"input_tokens,omitempty"`
+	OutputTokens int64   `json:"output_tokens,omitempty"`
+	TokensPerSec float64 `json:"tokens_per_sec,omitempty"`
+	Error        string  `json:"error,omitempty"`
+}
+
+// RunAllResult summarizes a sequential remote batch run over saved collection requests.
+type RunAllResult struct {
+	WorkspaceID      string             `json:"workspace_id"`
+	EnvName          string             `json:"env_name"`
+	StoppedOnFailure bool               `json:"stopped_on_failure,omitempty"`
+	Total            int                `json:"total"`
+	Passed           int                `json:"passed"`
+	Failed           int                `json:"failed"`
+	DurationMs       int64              `json:"duration_ms"`
+	Results          []RunAllStepResult `json:"results"`
 }
 
 // Runner executes immutable saved collection requests under an enforced SecurityPolicy.

@@ -83,6 +83,7 @@ Requires HTTLI_MASTER_KEY (32-byte hex or base64 key) on startup.`,
 		allowHosts := fs.String("allow-hosts", "", "Server-wide outbound host allowlist")
 		maxBytes := fs.Int64("max-bytes", 1<<20, "Maximum buffered upstream response bytes")
 		readOnly := fs.Bool("read-only", false, "Restrict executed requests to GET, HEAD, and OPTIONS")
+		noUI := fs.Bool("no-ui", false, "Disable embedded read-only/runner Web UI on / and /ui/*")
 		oidcIssuer := fs.String("oidc-issuer", os.Getenv("HTTLI_OIDC_ISSUER"), "OIDC issuer URL")
 		oidcClientID := fs.String("oidc-client-id", os.Getenv("HTTLI_OIDC_CLIENT_ID"), "OIDC client ID")
 		oidcSecret := fs.String("oidc-client-secret", os.Getenv("HTTLI_OIDC_CLIENT_SECRET"), "OIDC client secret")
@@ -175,6 +176,7 @@ Requires HTTLI_MASTER_KEY (32-byte hex or base64 key) on startup.`,
 			TrustedProxyCIDRs: trustedProxyCIDRs,
 			TLSCertFile:       certPath,
 			TLSKeyFile:        keyPath,
+			DisableWebUI:      *noUI,
 			BasePolicy: domain.SecurityPolicy{
 				Mode:                 domain.ModeServer,
 				SSRFMode:             domain.SSRFModeStrict,

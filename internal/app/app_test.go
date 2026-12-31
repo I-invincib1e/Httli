@@ -983,3 +983,149 @@ func TestCollectionRunner_CustomNonHeuristicSecretScrubbing(t *testing.T) {
 		t.Fatalf("collection_login protected run failed: res=%+v err=%v", res3, err)
 	}
 }
+
+func TestCollectionRunner_BatchStepChainingAssertionsAndAdminOnlyProtection(t *testing.T) {
+	tmp := t.TempDir()
+	rawKey, err := store.GenerateMasterKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := store.ParseMasterKey(rawKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vault, err := store.NewVault(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.NewBoltStore(filepath.Join(tmp, "httli.db"), vault, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	adminSecret := "real-admin-secret-999"
+	capturedSession := "batch-session-tok-42"
+	var gotStep2Bearer, gotStep2AdminHdr, gotStep2LastStatus string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/login":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"token":"`+capturedSession+`","hijack":"hijack-attempt"}`)
+		case "/me":
+			gotStep2Bearer = r.Header.Get("Authorization")
+			gotStep2AdminHdr = r.Header.Get("X-Admin")
+			gotStep2LastStatus = r.Header.Get("X-Prev-Status")
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"user":"alice","echo":"`+capturedSession+`"}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	ctx := context.Background()
+	ws := domain.Workspace{ID: "ws_batch", Slug: "batch", Name: "Batch"}
+	if err := st.CreateWorkspace(ctx, ws); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutEnvVar(ctx, domain.EnvVarRecord{
+		WorkspaceID: ws.ID,
+		EnvName:     "prod",
+		Scope:       domain.ScopeShared,
+		Key:         "ADMIN_KEY",
+		IsSecret:    true,
+		AdminOnly:   true,
+		PlainValue:  adminSecret,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := st.PutCollectionRequest(ctx, ws.ID, "wf", "login", domain.RequestData{
+		Method:  "POST",
+		URL:     srv.URL + "/login",
+		Capture: []string{"API_TOKEN=.token", "ADMIN_KEY=.hijack"},
+		Assert:  []string{"status==200"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutCollectionRequest(ctx, ws.ID, "wf", "me", domain.RequestData{
+		Method:      "GET",
+		URL:         srv.URL + "/me",
+		BearerToken: "{{API_TOKEN}}",
+		Headers:     map[string]string{"X-Admin": "{{ADMIN_KEY}}", "X-Prev-Status": "{{HTTLI_LAST_STATUS}}"},
+		Assert:      []string{"status==200", ".user==alice"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutCollectionRequest(ctx, ws.ID, "wf", "fail_assert", domain.RequestData{
+		Method: "GET",
+		URL:    srv.URL + "/me",
+		Assert: []string{"status==201"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	runner, err := NewCollectionRunner(RunnerConfig{Store: st})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pol := domain.SecurityPolicy{
+		Mode:                    domain.ModeServer,
+		Role:                    domain.RoleRunner,
+		AllowPrivilegedMutators: false,
+		SSRFMode:                domain.SSRFModeOff,
+	}
+
+	out1, err := runner.RunBatchStep(ctx, pol, domain.RunRequest{
+		WorkspaceID: ws.ID, CollectionID: "wf", RequestID: "login", EnvName: "prod", UserID: "u_run",
+	}, nil)
+	if err != nil {
+		t.Fatalf("step 1 err: %v", err)
+	}
+	if out1.AssertionError != "" {
+		t.Fatalf("step 1 assertion error: %s", out1.AssertionError)
+	}
+	if _, hijacked := out1.Captures["ADMIN_KEY"]; hijacked {
+		t.Fatal("capture must not overwrite workspace AdminOnly key")
+	}
+	if got := out1.Captures["API_TOKEN"]; got.Value != capturedSession || !got.IsSecret {
+		t.Fatalf("expected secret capture API_TOKEN, got %+v", got)
+	}
+	if strings.Contains(string(out1.Result.Body), capturedSession) {
+		t.Fatalf("step 1 body leaked captured secret %q: %s", capturedSession, out1.Result.Body)
+	}
+
+	out2, err := runner.RunBatchStep(ctx, pol, domain.RunRequest{
+		WorkspaceID: ws.ID, CollectionID: "wf", RequestID: "me", EnvName: "prod", UserID: "u_run",
+	}, out1.Captures)
+	if err != nil {
+		t.Fatalf("step 2 err: %v", err)
+	}
+	if out2.AssertionError != "" {
+		t.Fatalf("step 2 assertion error: %s", out2.AssertionError)
+	}
+	if gotStep2Bearer != "Bearer "+capturedSession {
+		t.Fatalf("expected captured bearer sent upstream, got %q", gotStep2Bearer)
+	}
+	if gotStep2AdminHdr != adminSecret {
+		t.Fatalf("expected real AdminOnly secret preserved, got %q", gotStep2AdminHdr)
+	}
+	if gotStep2LastStatus != "200" {
+		t.Fatalf("expected HTTLI_LAST_STATUS=200, got %q", gotStep2LastStatus)
+	}
+	if strings.Contains(string(out2.Result.Body), capturedSession) {
+		t.Fatalf("step 2 body leaked captured secret %q: %s", capturedSession, out2.Result.Body)
+	}
+
+	out3, err := runner.RunBatchStep(ctx, pol, domain.RunRequest{
+		WorkspaceID: ws.ID, CollectionID: "wf", RequestID: "fail_assert", EnvName: "prod", UserID: "u_run",
+	}, out2.Captures)
+	if err != nil {
+		t.Fatalf("step 3 unexpected hard error: %v", err)
+	}
+	if !strings.Contains(out3.AssertionError, "assertion failed") {
+		t.Fatalf("expected assertion failed error, got %q", out3.AssertionError)
+	}
+}

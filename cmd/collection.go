@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -10,10 +11,12 @@ import (
 	"github.com/I-invincib1e/httli/internal/collections"
 	"github.com/I-invincib1e/httli/internal/config"
 	"github.com/I-invincib1e/httli/internal/domain"
+	"github.com/I-invincib1e/httli/internal/exporter"
 	"github.com/I-invincib1e/httli/internal/output"
 	"github.com/I-invincib1e/httli/internal/runtime"
 	"github.com/I-invincib1e/httli/internal/storage"
 	"github.com/I-invincib1e/httli/internal/styles"
+	"github.com/I-invincib1e/httli/internal/workspace"
 )
 
 var CollectionCmd = &Command{
@@ -206,22 +209,72 @@ var CollectionRunCmd = &Command{
 
 var CollectionExportCmd = &Command{
 	Use:   "export",
-	Short: "Export collections to a JSON file",
+	Short: "Export collections (Httli JSON, Postman v2.1, OpenAPI 3.0, or cURL)",
 	RunE: func(args []string) error {
-		if len(args) < 1 {
-			fmt.Fprintf(os.Stderr, "Usage: httli collection export <file.json>\n")
+		pos, flagArgs := splitExportPositionalAndFlags(args)
+		fs := flag.NewFlagSet("httli collection export", flag.ContinueOnError)
+		outFlag := fs.String("output", "", "Output file path (or '-' for stdout)")
+		fs.StringVar(outFlag, "o", "", "Output file path (short)")
+		formatFlag := fs.String("format", "", "Export format: httli | postman | openapi | openapi-yaml | openapi-json | curl")
+		fs.StringVar(formatFlag, "f", "", "Export format (short)")
+		prefixFlag := fs.String("prefix", "", "Only export requests matching namespace prefix")
+		nameFlag := fs.String("name", "", "Collection or OpenAPI title")
+		if err := fs.Parse(flagArgs); err != nil {
+			return err
+		}
+
+		outPath := strings.TrimSpace(*outFlag)
+		if outPath == "" {
+			outPath = strings.TrimSpace(pos)
+		}
+		if outPath == "" {
+			fmt.Fprintf(os.Stderr, "Usage: httli collection export <file|-> [--format httli|postman|openapi|openapi-yaml|openapi-json|curl] [--prefix <ns>] [--name <title>]\n")
 			return runtime.NewExitError(1, nil)
 		}
-		ws, err := storage.ResolveWorkspace()
+
+		format, err := exporter.ParseFormat(*formatFlag, outPath)
 		if err != nil {
 			return err
 		}
-		if err := collections.ExportCollectionsInWorkspace(ws, args[0]); err != nil {
-			return err
-		}
-		fmt.Printf("Collections exported to %s\n", args[0])
-		return nil
+		return runCollectionExport(outPath, format, *prefixFlag, *nameFlag)
 	},
+}
+
+func runCollectionExport(outPath string, format exporter.Format, prefix, name string) error {
+	return runCollectionExportWithPolicy(outPath, format, prefix, name, app.DefaultCLISecurityPolicy(app.DefaultCLIRole()))
+}
+
+func runCollectionExportWithPolicy(outPath string, format exporter.Format, prefix, name string, policy domain.SecurityPolicy) error {
+	if outPath != "" && outPath != "-" {
+		if !policy.AllowLocalFiles {
+			return &domain.PolicyError{
+				Code: "LOCAL_FILES_BLOCKED",
+				Err:  fmt.Errorf("writing export file %q is blocked when AllowLocalFiles is false (use '-' or omit -o for stdout)", outPath),
+			}
+		}
+	}
+	ws, err := storage.ResolveWorkspace()
+	if err != nil {
+		return err
+	}
+	data, err := exporter.ExportWorkspace(exporter.Options{
+		Workspace: ws,
+		Format:    format,
+		Prefix:    strings.TrimSpace(prefix),
+		Name:      strings.TrimSpace(name),
+	})
+	if err != nil {
+		return err
+	}
+	if outPath == "" || outPath == "-" {
+		_, err = os.Stdout.Write(data)
+		return err
+	}
+	if err := workspace.WriteOutputFile(outPath, data); err != nil {
+		return err
+	}
+	fmt.Printf("Collections exported (%s) to %s\n", format, outPath)
+	return nil
 }
 
 var CollectionImportCmd = &Command{

@@ -1882,3 +1882,171 @@ func TestServerManagementCollectionsConnectionsAndRunE2E(t *testing.T) {
 		}
 	}
 }
+
+func TestServerRunAllAndAuthMe(t *testing.T) {
+	ctx := context.Background()
+	h := newTestHarness(t, nil)
+
+	_ = h.store.CreateWorkspace(ctx, domain.Workspace{ID: "ws_ra", Slug: "acme", Name: "Acme"})
+	_ = h.store.CreateWorkspace(ctx, domain.Workspace{ID: "ws_other", Slug: "other", Name: "Other"})
+
+	ciHash, _ := h.auth.HashPassword("ci-pass-123")
+	vHash, _ := h.auth.HashPassword("viewer-pass-123")
+	_ = h.store.CreateUser(ctx, domain.User{ID: "u_ci", Username: "ci", PasswordHash: ciHash, SystemRole: domain.RoleViewer})
+	_ = h.store.CreateUser(ctx, domain.User{ID: "u_view", Username: "bob", PasswordHash: vHash, SystemRole: domain.RoleViewer})
+	_ = h.store.SetEnvMembership(ctx, domain.EnvMembership{WorkspaceID: "ws_ra", UserID: "u_ci", EnvName: "prod", Role: domain.RoleRunner})
+	_ = h.store.SetEnvMembership(ctx, domain.EnvMembership{WorkspaceID: "ws_ra", UserID: "u_view", EnvName: "prod", Role: domain.RoleViewer})
+
+	// Seed two unordered collections + one dependency where consumer sorts first alphabetically unless topological sort runs.
+	_ = h.store.PutCollectionRequest(ctx, "ws_ra", "wf", "a_me", domain.RequestData{
+		Method:      "GET",
+		URL:         "https://api.example.com/me",
+		BearerToken: "{{SESSION_TOK}}",
+	})
+	_ = h.store.PutCollectionRequest(ctx, "ws_ra", "wf", "z_login", domain.RequestData{
+		Method:  "POST",
+		URL:     "https://api.example.com/login",
+		Capture: []string{"SESSION_TOK=.token"},
+	})
+	_ = h.store.PutCollectionRequest(ctx, "ws_ra", "other", "skip_me", domain.RequestData{
+		Method: "GET",
+		URL:    "https://api.example.com/skip",
+	})
+
+	ciLogin, err := h.auth.LoginPassword(ctx, "ci", "ci-pass-123")
+	if err != nil {
+		t.Fatalf("ci login: %v", err)
+	}
+	vLogin, err := h.auth.LoginPassword(ctx, "bob", "viewer-pass-123")
+	if err != nil {
+		t.Fatalf("viewer login: %v", err)
+	}
+
+	// 1. GET /v1/auth/me exposes only caller's accessible workspaces/envs and never password_hash.
+	meRec := doReq(t, h.srv, http.MethodGet, "/v1/auth/me", ciLogin.AccessToken, nil)
+	if meRec.Code != http.StatusOK {
+		t.Fatalf("GET /v1/auth/me: %d %s", meRec.Code, meRec.Body.String())
+	}
+	meBody := meRec.Body.String()
+	if strings.Contains(meBody, "password_hash") || strings.Contains(meBody, "ws_other") {
+		t.Fatalf("GET /v1/auth/me leaked secret or inaccessible workspace: %s", meBody)
+	}
+	if !strings.Contains(meBody, `"ws_ra"`) || !strings.Contains(meBody, `"prod"`) {
+		t.Fatalf("GET /v1/auth/me missing workspace/env info: %s", meBody)
+	}
+
+	// 2. Viewer and runner+mutator denied on POST /run-all.
+	if rec := doReq(t, h.srv, http.MethodPost, "/v1/workspaces/acme/run-all", vLogin.AccessToken, map[string]interface{}{
+		"prefix": "wf/", "env_name": "prod",
+	}); rec.Code != http.StatusForbidden {
+		t.Fatalf("viewer POST /run-all expected 403, got %d", rec.Code)
+	}
+	if rec := doReq(t, h.srv, http.MethodPost, "/v1/workspaces/acme/run-all", ciLogin.AccessToken, map[string]interface{}{
+		"prefix": "wf/", "env_name": "prod", "url": "https://evil.example",
+	}); rec.Code != http.StatusForbidden {
+		t.Fatalf("runner mutator POST /run-all expected 403, got %d", rec.Code)
+	}
+
+	// 3. Valid runner POST /run-all runs z_login before a_me (capture topological order), stops on fail_fast HTTP 404.
+	var execOrder []string
+	h.runner.runFn = func(_ context.Context, _ domain.SecurityPolicy, req domain.RunRequest) (*domain.RunResult, error) {
+		execOrder = append(execOrder, req.CollectionID+"/"+req.RequestID)
+		if req.RequestID == "a_me" {
+			return &domain.RunResult{
+				StatusCode: 502,
+				Status:     "502 Bad Gateway",
+				Metrics:    domain.ExecutionMetrics{DurationMs: 7, TTFBMs: 6},
+			}, nil
+		}
+		return &domain.RunResult{
+			StatusCode: 200,
+			Status:     "200 OK",
+			Metrics:    domain.ExecutionMetrics{DurationMs: 5, TTFBMs: 4},
+		}, nil
+	}
+
+	batchRec := doReq(t, h.srv, http.MethodPost, "/v1/workspaces/acme/run-all", ciLogin.AccessToken, map[string]interface{}{
+		"prefix": "wf/", "env_name": "prod", "fail_fast": true,
+	})
+	if batchRec.Code != http.StatusOK {
+		t.Fatalf("POST /run-all: expected 200, got %d (%s)", batchRec.Code, batchRec.Body.String())
+	}
+	var batch domain.RunAllResult
+	if err := json.Unmarshal(batchRec.Body.Bytes(), &batch); err != nil {
+		t.Fatalf("decode RunAllResult: %v", err)
+	}
+	if len(execOrder) != 2 || execOrder[0] != "wf/z_login" || execOrder[1] != "wf/a_me" {
+		t.Fatalf("expected topological order [wf/z_login, wf/a_me], got %v", execOrder)
+	}
+	if batch.Total != 2 || batch.Passed != 1 || batch.Failed != 1 || !batch.StoppedOnFailure {
+		t.Fatalf("unexpected RunAllResult counts: %+v", batch)
+	}
+}
+
+func TestServerEmbeddedWebUIAndSecurityHeaders(t *testing.T) {
+	h := newTestHarness(t, nil)
+
+	// 1. HTML, CSS, and JS assets serve with strict CSP + nosniff + frame-ancestors 'none'.
+	for _, tc := range []struct {
+		path string
+		want string
+		ct   string
+	}{
+		{"/", "<title>Httli Workbench", "text/html"},
+		{"/ui/", "<script src=\"/ui/app.js\">", "text/html"},
+		{"/ui/app.css", "--amber:", "text/css"},
+		{"/ui/app.js", "env_names_by_workspace", "javascript"},
+	} {
+		rec := doReq(t, h.srv, http.MethodGet, tc.path, "", nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s: got %d (%s)", tc.path, rec.Code, rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), tc.want) {
+			t.Fatalf("GET %s missing expected content %q", tc.path, tc.want)
+		}
+		if !strings.Contains(rec.Header().Get("Content-Type"), tc.ct) {
+			t.Fatalf("GET %s Content-Type = %q", tc.path, rec.Header().Get("Content-Type"))
+		}
+		if !strings.Contains(rec.Header().Get("Content-Security-Policy"), "script-src 'self'") {
+			t.Fatalf("GET %s missing strict CSP: %q", tc.path, rec.Header().Get("Content-Security-Policy"))
+		}
+		if rec.Header().Get("X-Frame-Options") != "DENY" || rec.Header().Get("X-Content-Type-Options") != "nosniff" {
+			t.Fatalf("GET %s missing frame/nosniff headers", tc.path)
+		}
+	}
+
+	// 2. Client JS must not use unsafe innerHTML or request secret ?reveal=true.
+	jsRec := doReq(t, h.srv, http.MethodGet, "/ui/app.js", "", nil)
+	if strings.Contains(jsRec.Body.String(), "innerHTML") || strings.Contains(jsRec.Body.String(), "reveal=true") {
+		t.Fatal("embedded UI script must never use innerHTML or reveal=true")
+	}
+
+	// 3. Non-GET/HEAD requests rejected cleanly.
+	if rec := doReq(t, h.srv, http.MethodPost, "/", "", nil); rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST /: expected 405, got %d", rec.Code)
+	}
+
+	// 4. Health reports ui_enabled=true by default.
+	healthRec := doReq(t, h.srv, http.MethodGet, "/v1/health", "", nil)
+	if !strings.Contains(healthRec.Body.String(), `"ui_enabled":true`) {
+		t.Fatalf("expected ui_enabled:true on /v1/health, got %s", healthRec.Body.String())
+	}
+
+	// 5. DisableWebUI=true disables UI routes and reports ui_enabled=false.
+	noUISrv, err := NewServer(Config{
+		Store:        h.store,
+		Auth:         h.auth,
+		Runner:       h.runner,
+		Scrubber:     h.scrubber,
+		DisableWebUI: true,
+	})
+	if err != nil {
+		t.Fatalf("NewServer DisableWebUI: %v", err)
+	}
+	if rec := doReq(t, noUISrv, http.MethodGet, "/", "", nil); rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 when DisableWebUI=true, got %d", rec.Code)
+	}
+	if rec := doReq(t, noUISrv, http.MethodGet, "/v1/health", "", nil); !strings.Contains(rec.Body.String(), `"ui_enabled":false`) {
+		t.Fatalf("expected ui_enabled:false when DisableWebUI=true, got %s", rec.Body.String())
+	}
+}

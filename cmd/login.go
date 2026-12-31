@@ -181,10 +181,10 @@ var LoginCmd = &Command{
 	},
 }
 
-func runRemoteCollectionRequest(fullName string, runCfg *config.Config, remote remoteRunFlags) error {
+func resolveRemoteRequestSettings(runCfg *config.Config, remote remoteRunFlags) (remoteCredentials, string, *domain.SafeOverrides, error) {
 	ws, err := storage.ResolveWorkspace()
 	if err != nil {
-		return err
+		return remoteCredentials{}, "", nil, err
 	}
 	var creds remoteCredentials
 	if data, rErr := workspace.ReadFileLocked(ws.PrivatePath(remoteCredentialsFile)); rErr == nil {
@@ -200,10 +200,10 @@ func runRemoteCollectionRequest(fullName string, runCfg *config.Config, remote r
 		creds.Workspace = remote.Workspace
 	}
 	if creds.ServerURL == "" || creds.Token == "" {
-		return fmt.Errorf("remote server credentials not configured; run 'httli login --server <url>' or pass --server and --token")
+		return remoteCredentials{}, "", nil, fmt.Errorf("remote server credentials not configured; run 'httli login --server <url>' or pass --server and --token")
 	}
 	if err := validateRemoteServerURL(creds.ServerURL, remote.AllowInsecureHTTP); err != nil {
-		return err
+		return remoteCredentials{}, "", nil, err
 	}
 	if creds.Workspace == "" {
 		creds.Workspace = "default"
@@ -211,20 +211,28 @@ func runRemoteCollectionRequest(fullName string, runCfg *config.Config, remote r
 
 	envName := strings.TrimSpace(runCfg.Env)
 	if envName == "" {
-		return fmt.Errorf("-e/--env is required with --remote")
+		return remoteCredentials{}, "", nil, fmt.Errorf("-e/--env is required with --remote")
 	}
 	if err := runtime.ValidateEnvName(envName); err != nil {
-		return err
+		return remoteCredentials{}, "", nil, err
 	}
 
 	safe, mut := runtime.SplitConfigOverrides(runCfg)
 	// -e/--env selects target env_name for /run, not a mutator override.
 	mut.Env = nil
 	if runtime.HasPrivilegedMutators(&mut) || hasUnsupportedRemoteFlags(runCfg) {
-		return &domain.PolicyError{
+		return remoteCredentials{}, "", nil, &domain.PolicyError{
 			Code: "REMOTE_MUTATOR_DENIED",
 			Err:  fmt.Errorf("privileged mutators or local file/auth flags cannot be used in --remote collection runs"),
 		}
+	}
+	return creds, envName, &safe, nil
+}
+
+func runRemoteCollectionRequest(fullName string, runCfg *config.Config, remote remoteRunFlags) error {
+	creds, envName, safe, err := resolveRemoteRequestSettings(runCfg, remote)
+	if err != nil {
+		return err
 	}
 
 	colID, reqID := app.SplitCollectionRequestName(fullName)
@@ -513,6 +521,142 @@ func skipCSISequence(s string, i int) int {
 		return i + 1
 	}
 	return i
+}
+
+func runRemoteCollectionAll(prefix string, runCfg *config.Config, remote remoteRunFlags) error {
+	creds, envName, safe, err := resolveRemoteRequestSettings(runCfg, remote)
+	if err != nil {
+		return err
+	}
+	reqBody := map[string]interface{}{
+		"prefix":    strings.TrimSpace(prefix),
+		"env_name":  envName,
+		"fail_fast": runCfg.FailFast,
+		"overrides": safe,
+	}
+	rawBody, err := json.Marshal(reqBody)
+	if err != nil {
+		return err
+	}
+
+	endpoint := fmt.Sprintf("%s/v1/workspaces/%s/run-all", strings.TrimRight(creds.ServerURL, "/"), url.PathEscape(creds.Workspace))
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(rawBody))
+	if err != nil {
+		return err
+	}
+	httpReq.Header.Set("Authorization", "Bearer "+creds.Token)
+	httpReq.Header.Set("Content-Type", "application/json")
+
+	clientTimeout := 5 * time.Minute
+	if runCfg.HasFlag("timeout") && runCfg.Timeout > 0 {
+		batchGuess := runCfg.Timeout * 10
+		if batchGuess > clientTimeout {
+			clientTimeout = batchGuess
+		}
+	}
+	hc := &http.Client{
+		Timeout: clientTimeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	resp, err := hc.Do(httpReq)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	rawResp, err := io.ReadAll(io.LimitReader(resp.Body, 16*1024*1024))
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode >= 400 {
+		return fmt.Errorf("remote server returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(rawResp)))
+	}
+
+	var batch domain.RunAllResult
+	if err := json.Unmarshal(rawResp, &batch); err != nil {
+		return fmt.Errorf("decode remote run-all response: %w", err)
+	}
+
+	outW := os.Stdout
+	isTTY := styles.IsWriterTTY(outW)
+	sanitize := shouldSanitizeRemoteTerminal(runCfg, isTTY)
+	st := styles.NewForWriter(outW)
+
+	if !runCfg.Silent {
+		if len(batch.Results) == 0 && runCfg.Format != "json" {
+			if prefix != "" {
+				fmt.Fprintf(outW, "No collections found matching prefix '%s'\n", sanitizeTerminalOutput(prefix, sanitize))
+			} else {
+				fmt.Fprintln(outW, "No collections found to run.")
+			}
+			return nil
+		}
+		if runCfg.Format == "json" {
+			data, _ := json.MarshalIndent(batch.Results, "", "  ")
+			fmt.Fprintln(outW, string(data))
+		} else {
+			fmt.Fprintf(outW, "Running %d remote requests on %s (%s)...\n\n", len(batch.Results), sanitizeTerminalOutput(batch.WorkspaceID, sanitize), sanitizeTerminalOutput(batch.EnvName, sanitize))
+			var successful, failed int
+			var totalTime int64
+			fmt.Fprintln(outW, "Run Summary:")
+			fmt.Fprintln(outW, "------------------------------------------------")
+			for _, r := range batch.Results {
+				totalTime += r.DurationMs
+				name := sanitizeTerminalOutput(r.Name, sanitize)
+				if r.Error != "" {
+					failed++
+					fmt.Fprintf(outW, "%s\t%s\tERROR: %s\n", st.Error.Render("FAIL"), name, sanitizeTerminalOutput(r.Error, sanitize))
+					continue
+				}
+				statusLabel := st.Success.Render(fmt.Sprintf("%d", r.StatusCode))
+				if r.StatusCode >= 400 {
+					failed++
+					statusLabel = st.Error.Render(fmt.Sprintf("%d", r.StatusCode))
+				} else {
+					successful++
+				}
+				fmt.Fprintf(outW, "%s\t%s\t%dms\n", statusLabel, name, r.DurationMs)
+			}
+			fmt.Fprintln(outW, "------------------------------------------------")
+			fmt.Fprintln(outW, "Summary:")
+			fmt.Fprintf(outW, "  Total:   %d\n", len(batch.Results))
+			fmt.Fprintf(outW, "  Success: %s\n", st.Success.Render(fmt.Sprintf("%d", successful)))
+			if failed > 0 {
+				fmt.Fprintf(outW, "  Failed:  %s\n", st.Error.Render(fmt.Sprintf("%d", failed)))
+			} else {
+				fmt.Fprintf(outW, "  Failed:  %d\n", failed)
+			}
+			fmt.Fprintf(outW, "  Time:    %dms\n", totalTime)
+		}
+	}
+
+	hasHTTPErr := false
+	hasReqErr := false
+	hasAssertErr := false
+	for _, r := range batch.Results {
+		if r.Error != "" {
+			if strings.HasPrefix(r.Error, "assertion failed:") || strings.HasPrefix(r.Error, "capture failed:") {
+				hasAssertErr = true
+			}
+			hasReqErr = true
+		} else if r.StatusCode >= 400 {
+			hasHTTPErr = true
+		}
+	}
+	if hasAssertErr || runCfg.Fail || (runCfg.FailFast && batch.StoppedOnFailure) {
+		if hasHTTPErr && !hasAssertErr && !hasReqErr {
+			return runtime.NewExitError(22, nil)
+		}
+		if hasReqErr || hasAssertErr {
+			return runtime.NewExitError(1, nil)
+		}
+	}
+	return nil
 }
 
 func validateRemoteServerURL(raw string, allowInsecureHTTP bool) error {
