@@ -131,33 +131,43 @@ httli import-curl ai/chat "curl -X POST https://api.example.com/v1/chat/completi
 
 ## Export & Import
 
-### Exporting
+### Exporting (`Httli`, `Postman v2.1`, `OpenAPI 3.0.3`, `cURL`)
+Every export validates that no literal secrets exist (`{{VAR}}` placeholders stay intact) and resolves `@conn/path` profiles cleanly:
+
 ```bash
+# Native Httli JSON (default)
 httli collection export my-api-collection.json
+
+# Export to Postman Collection v2.1, OpenAPI 3.0.3 (YAML/JSON), or shell-safe cURL
+httli export postman -o collection.postman_collection.json
+httli export openapi -o openapi.yaml --prefix billing/
+httli export curl -o smoke-tests.sh
+
+# Equivalent flags on collection export (use '-' to write to stdout)
+httli collection export collection.postman.json --format postman --name "Team API"
 ```
 
-This creates a shareable JSON file containing all your saved requests.
-
-### Importing
+### Importing (`Postman v2.1`, `OpenAPI 3.0/3.1`, `Httli JSON`, `cURL`)
 ```bash
-# Default: merge (add new, skip existing)
+# Postman Collection v2.1 (+ optional exported Postman environment)
+httli import postman postman_collection.json --env dev.postman_environment.json
+
+# OpenAPI 3.0/3.1 YAML or JSON specification (also infers connection profiles)
+httli import openapi openapi.yaml --namespace billing --skip-deprecated
+
+# Native Httli JSON import: merge (default), --overwrite, or --skip
 httli collection import team-collection.json
-
-# Overwrite existing conflicts
 httli collection import team-collection.json --overwrite
-
-# Skip all conflicts
-httli collection import team-collection.json --skip
 ```
 
-### Team Workflow Example
+### Team & Remote Execution Workflow
 ```bash
-# Developer A exports their collection
-httli collection export api-v2.json
-git add api-v2.json && git commit -m "Add API collection"
-
-# Developer B imports it
+# Local workspace workflow (shared .httli/ in Git + private ~/.httli/workspaces/<hash>/ state)
 git pull
-httli collection import api-v2.json
-httli collection run auth/login --env dev
+httli collection run-all --env dev
+
+# Self-hosted server workflow (executes using server-encrypted prod secrets via httli serve)
+httli login --server https://httli.example.com --username alice --workspace acme
+httli collection run auth/login --remote --env prod
+httli collection run-all --remote --env prod --fail-fast
 ```

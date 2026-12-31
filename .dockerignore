@@ -1,0 +1,10 @@
+.git
+.github
+.httli
+*.db
+*.jsonl
+*.exe
+dist
+pkg_*
+httli
+coverage.out

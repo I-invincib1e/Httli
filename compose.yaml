@@ -1,0 +1,36 @@
+services:
+  httli:
+    build:
+      context: .
+      args:
+        VERSION: dev
+    image: ghcr.io/i-invincib1e/httli:latest
+    container_name: httli-serve
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      # Generate with: openssl rand -base64 32
+      HTTLI_MASTER_KEY: "${HTTLI_MASTER_KEY:?set a 32-byte base64 or 64-char hex HTTLI_MASTER_KEY}"
+      # Optional OIDC SSO configuration:
+      # HTTLI_OIDC_ISSUER: "https://idp.example.com"
+      # HTTLI_OIDC_CLIENT_ID: "httli-server"
+      # HTTLI_OIDC_CLIENT_SECRET: "..."
+      # HTTLI_OIDC_REDIRECT_URL: "https://httli.example.com/v1/auth/oidc/callback"
+    command:
+      - serve
+      - --addr=:8080
+      - --db=/data/httli.db
+      - --audit=/data/audit.jsonl
+      # Bootstrap an initial workspace/admin on first start, then remove or keep idempotently:
+      # - --bootstrap-workspace=acme
+      # - --bootstrap-admin=admin:change-me-now
+      # Reverse proxy / TLS options:
+      # - --trusted-proxy-cidr=10.0.0.0/8
+      # - --tls-cert=/certs/fullchain.pem
+      # - --tls-key=/certs/privkey.pem
+    volumes:
+      - httli_data:/data
+
+volumes:
+  httli_data:

@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: write
+  packages: write
 
 jobs:
   test:
@@ -140,6 +141,50 @@ jobs:
           "$TEST_DIR/bin/httli" --help >/dev/null 2>&1
           "$TEST_DIR/bin/httli" -u http://127.0.0.1:18080/checksums.txt --status-only --no-history | grep -Fx "200"
 
+  docker:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/httli
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest
+
+      - name: Build and push multi-arch container image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          build-args: |
+            VERSION=${{ github.ref_name }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+
   release:
     needs: verify-downloads
     runs-on: ubuntu-latest
@@ -153,12 +198,90 @@ jobs:
           path: artifacts
           merge-multiple: true
 
-      - name: Generate checksums
+      - name: Generate checksums and package manifests
         shell: bash
         run: |
           cd artifacts
           sha256sum httli_* > checksums.txt
           cat checksums.txt
+          VERSION="${GITHUB_REF_NAME#v}"
+          REPO_URL="https://github.com/${GITHUB_REPOSITORY}"
+          DL_BASE="${REPO_URL}/releases/download/${GITHUB_REF_NAME}"
+          sha_for() { awk -v f="$1" '$2 == f { print $1; exit }' checksums.txt; }
+          DARWIN_ARM64="$(sha_for "httli_${VERSION}_darwin_arm64.tar.gz")"
+          DARWIN_AMD64="$(sha_for "httli_${VERSION}_darwin_amd64.tar.gz")"
+          LINUX_ARM64="$(sha_for "httli_${VERSION}_linux_arm64.tar.gz")"
+          LINUX_AMD64="$(sha_for "httli_${VERSION}_linux_amd64.tar.gz")"
+          WIN_AMD64="$(sha_for "httli_${VERSION}_windows_amd64.zip")"
+          WIN_ARM64="$(sha_for "httli_${VERSION}_windows_arm64.zip")"
+
+          cat > httli.rb <<EOF
+          class Httli < Formula
+            desc "Single-binary HTTP client, LLM/SSE stream diagnostics, MCP runner, and self-hosted team server"
+            homepage "${REPO_URL}"
+            version "${VERSION}"
+            license "MIT"
+
+            on_macos do
+              if Hardware::CPU.arm?
+                url "${DL_BASE}/httli_${VERSION}_darwin_arm64.tar.gz"
+                sha256 "${DARWIN_ARM64}"
+              else
+                url "${DL_BASE}/httli_${VERSION}_darwin_amd64.tar.gz"
+                sha256 "${DARWIN_AMD64}"
+              end
+            end
+
+            on_linux do
+              if Hardware::CPU.arm?
+                url "${DL_BASE}/httli_${VERSION}_linux_arm64.tar.gz"
+                sha256 "${LINUX_ARM64}"
+              else
+                url "${DL_BASE}/httli_${VERSION}_linux_amd64.tar.gz"
+                sha256 "${LINUX_AMD64}"
+              end
+            end
+
+            def install
+              bin.install "httli"
+            end
+
+            test do
+              assert_match "httli v${VERSION}", shell_output("#{bin}/httli version")
+            end
+          end
+          EOF
+
+          cat > httli.json <<EOF
+          {
+            "version": "${VERSION}",
+            "description": "Single-binary HTTP client, LLM/SSE diagnostics, MCP runner, and self-hosted team server",
+            "homepage": "${REPO_URL}",
+            "license": "MIT",
+            "architecture": {
+              "64bit": {
+                "url": "${DL_BASE}/httli_${VERSION}_windows_amd64.zip",
+                "hash": "${WIN_AMD64}"
+              },
+              "arm64": {
+                "url": "${DL_BASE}/httli_${VERSION}_windows_arm64.zip",
+                "hash": "${WIN_ARM64}"
+              }
+            },
+            "bin": "httli.exe",
+            "checkver": "github",
+            "autoupdate": {
+              "architecture": {
+                "64bit": {
+                  "url": "${REPO_URL}/releases/download/v\$version/httli_\$version_windows_amd64.zip"
+                },
+                "arm64": {
+                  "url": "${REPO_URL}/releases/download/v\$version/httli_\$version_windows_arm64.zip"
+                }
+              }
+            }
+          }
+          EOF
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
@@ -167,3 +290,5 @@ jobs:
           files: |
             artifacts/httli_*
             artifacts/checksums.txt
+            artifacts/httli.rb
+            artifacts/httli.json

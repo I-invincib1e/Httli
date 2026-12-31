@@ -14,17 +14,24 @@ For quick orientation, see [README.md](../README.md), [Getting Started](GETTING_
 | `httli request send [flags]` | Explicit request command with full flag support |
 | `httli collection save <name> [flags]` | Save a request (rejects literal secrets; requires `{{VAR}}` placeholders) |
 | `httli collection update <name> [flags]` | Partially update a saved request |
-| `httli collection run <name> [flags]` | Execute a saved request with optional runtime overrides |
-| `httli collection run-all [prefix] [flags]` | Execute saved requests sequentially with chaining and assertions |
+| `httli collection run <name> [flags]` | Execute a saved request locally or via `--remote` on a self-hosted server |
+| `httli collection run-all [prefix] [flags]` | Execute saved requests sequentially locally or via `--remote` with chaining and assertions |
 | `httli collection list` | List saved requests grouped by namespace |
 | `httli collection show <name>` | Display a saved request without executing it |
 | `httli collection describe <name> <text>` | Annotate a saved request with a description |
 | `httli collection delete <name>` | Delete a saved request |
-| `httli collection export <file>` | Export collections to JSON |
-| `httli collection import <file> [--overwrite\|--skip]` | Import collections (`merge` default, `--overwrite`, or `--skip`) |
-| `httli import-curl <name> ["curl..."]` | *(Secondary)* Import a `curl` snippet (or stdin), auto-sanitizing literals into `{{VAR}}` |
-| `httli collection skill [prefix]` | *(Secondary)* Emit a compact markdown reference of saved endpoints for AI agents |
-| `httli diff <A> [B] [flags]` | *(Secondary)* Compare two endpoints, collections, or `--envs a,b` |
+| `httli collection export <file\|-> [flags]` | Export collections (`httli`, `postman`, `openapi`, `openapi-yaml`, `openapi-json`, `curl`) |
+| `httli collection import <file> [--overwrite\|--skip]` | Import native Httli collections (`merge` default, `--overwrite`, or `--skip`) |
+| `httli export <postman\|openapi\|curl\|httli> [flags]` | Export collections with `--format`, `-o`, `--prefix`, `--name` (stdout if `-o` omitted) |
+| `httli import <postman\|openapi\|curl> ...` | Import Postman v2.1, OpenAPI 3.0/3.1 YAML/JSON, or `curl` with secret sanitization |
+| `httli conn <list\|show\|add\|delete>` | Manage origin-locked `.httli/connections.json` profiles (`@conn/path`, 401 refresh, TLS) |
+| `httli login --server <url> ...` | Authenticate (`--username`/`--password` or `--token`) against self-hosted `httli serve` |
+| `httli mcp [flags]` | Start runner-locked JSON-RPC 2.0 stdio MCP server for AI agents |
+| `httli serve [flags]` | Start self-hosted multi-user HTTP/SSE server, Vault, RBAC, audit log & embedded Web UI |
+| `httli server <subcommand>` | Offline server `bbolt` admin (`workspace-create`, `user-create`, `member-set`, `sync`, `secret-put`, `rotate-kek`) |
+| `httli import-curl <name> ["curl..."]` | Import a `curl` snippet (or stdin), auto-sanitizing literals into `{{VAR}}` |
+| `httli collection skill [prefix]` | Emit a compact markdown reference of saved endpoints for AI agents |
+| `httli diff <A> [B] [flags]` | Compare two endpoints, collections, or `--envs a,b` |
 | `httli history` | View request history (last 50 metadata-only entries; supports `--format json`) |
 | `httli history show <n>` | Inspect a history entry |
 | `httli history clear` | Clear all history |
@@ -49,6 +56,8 @@ For quick orientation, see [README.md](../README.md), [Getting Started](GETTING_
 | `-b` | `--bearer` | — | Bearer token (`Authorization: Bearer <token>`) |
 | `-a` | `--auth` | — | Basic auth as `user:pass` (`Authorization: Basic ...`) |
 | `-e` | `--env` | — | Environment name (loads `.env`, `.env.local`, `.env.<name>`) |
+| | `--conn` | — | Explicit origin-locked connection profile name (`@conn/path` also supported) |
+| | `--workspace` / `--workspace-dir` | — | Explicitly target a workspace root directory (overrides `HTTLI_HOME` / `./.httli`) |
 | `-t` | `--timeout` | `30s` | Total request timeout across connection, redirects, headers, and body/stream consumption (`5s`, `1m30s`) |
 | `-L` | `--follow` | `false` | Follow HTTP redirects *(strips sensitive headers on cross-origin redirects and `https` -> `http` downgrades)* |
 | `-k` | `--insecure` | `false` | Skip TLS certificate verification *(for self-signed dev certificates)* |
@@ -95,6 +104,18 @@ For quick orientation, see [README.md](../README.md), [Getting Started](GETTING_
 | | `--no-history` | Do not record this request in history |
 | | `--dry-run` | Print resolved request (including masked body) without making a network call |
 | | `--ignore-missing-env` | Leave unresolved `{{VAR}}` placeholders as-is instead of failing |
+
+### Remote Execution Flags (`collection run` & `collection run-all`)
+
+| Flag | Description |
+|---|---|
+| `--remote` | Execute saved collection request(s) remotely via `httli serve` (requires `-e <env>`) |
+| `--server <url>` | Override server URL stored by `httli login` |
+| `--token <token>` | Override Bearer JWT / PAT (`httli_pat_...`) stored by `httli login` |
+| `--remote-workspace <id\|slug>` | Target remote workspace ID or slug |
+| `--allow-insecure-http` | Permit non-loopback plaintext HTTP server URLs (unsafe; disabled by default) |
+
+See [Self-Hosting Guide](SELF_HOSTING.md) for `httli serve` / `httli server` flags and [MCP Guide](MCP.md) for `httli mcp` flags.
 
 ### `httli diff` Flags *(Secondary)*
 
@@ -151,49 +172,53 @@ In default buffered mode (and for `application/json`, `*+json`, `text/html`, and
 
 ```
 httli/
-├── cmd/                        # Thin CLI command dispatch layer
-│   ├── httli/main.go           # Binary entry point
-│   ├── root.go                 # Recursive command dispatcher
+├── cmd/                        # CLI dispatch & subcommands
+│   ├── httli/main.go           # Binary entry point (ExitError mapping)
+│   ├── root.go                 # Global --workspace-dir resolution & command tree
 │   ├── request.go              # httli [flags] / request send
 │   ├── collection.go           # collection save/update/run/list/describe/export/import/import-curl/skill
-│   ├── collection_runall.go    # collection run-all batch runner & capture chaining
-│   ├── diff.go                 # endpoint & isolated env diffing
-│   ├── history.go              # history / rerun
-│   ├── env.go                  # env list
-│   ├── completion.go           # shell completions
-│   └── version.go              # version formatting
+│   ├── collection_runall.go    # collection run-all (local + --remote batch execution)
+│   ├── conn.go                 # Origin-locked connection profiles CLI
+│   ├── import.go               # Postman v2.1 & OpenAPI 3.x & curl importers
+│   ├── export.go               # Top-level Postman/OpenAPI/cURL/Httli exporters
+│   ├── login.go                # Server auth & remote collection execution
+│   ├── mcp.go                  # Runner-locked stdio MCP server command
+│   ├── serve.go                # Self-hosted server & offline bbolt admin commands (incl. rotate-kek)
+│   ├── diff.go                 # Endpoint & isolated env diffing
+│   ├── history.go              # Metadata-only history / rerun
+│   ├── env.go                  # Isolated EnvScope inspection
+│   ├── completion.go           # Shell completions
+│   └── version.go              # Version formatting
 ├── internal/
-│   ├── client/                 # HTTP execution, redirects, retry/429, streaming & idle timeouts
-│   ├── config/                 # Flag parsing, .env layering, policy rules, secret masking
-│   ├── collections/            # Collection persistence, ordering resolution, curl sanitizer, skill export
-│   ├── history/                # Metadata-only history ring buffer
+│   ├── app/                    # Shared CLI/MCP/Server request runner & LocalStore
+│   ├── auth/                   # Argon2id, JWT, PATs, OIDC PKCE (S256), per-env RBAC
+│   ├── client/                 # Pooled TransportPool, HTTP execution, redirect & retry logic
+│   ├── collections/            # Collection persistence, secret checks, ordering resolution, curl sanitizer
+│   ├── config/                 # Flag parsing, policy rules, secret detection
+│   ├── conn/                   # Origin-locked connection profiles & singleflight 401 refresh
+│   ├── domain/                 # Canonical interfaces (Runner, WorkspaceStore, ManagementStore, RBAC)
+│   ├── exporter/               # Postman v2.1, OpenAPI 3.0.3 (YAML/JSON), and POSIX cURL exporters
+│   ├── history/                # Metadata-only history ring buffer (0600)
+│   ├── importer/               # Postman v2.1 & OpenAPI 3.0/3.1 importers with secret sanitization
+│   ├── mcp/                    # JSON-RPC 2.0 stdio MCP server & strict runner lock
+│   ├── netguard/               # Dial-time SSRF guard (blocks IMDS, loopback, RFC1918, proxy bypass)
 │   ├── output/                 # Terminal, JSON, stream, diagnostics, assertions, diff renderers
-│   ├── storage/                # Project-local (.httli/) vs global (~/.httli/) path resolution
-│   └── styles/                 # Terminal lipgloss styles
+│   ├── redact/                 # Exact-value secret scrubber (plaintext, URL-encoded, Base64, streams)
+│   ├── runtime/                # Isolated Context, non-mutating EnvScope, ExitError, SafeOverrides/Mutators
+│   ├── server/                 # Self-hosted HTTP/SSE server, rate limiter, + embed.FS Workbench UI
+│   ├── storage/                # Workspace resolution bridge (--workspace > HTTLI_HOME > ./.httli > ~/.httli)
+│   ├── store/                  # Pure-Go bbolt store, XChaCha20-Poly1305 Vault (KEK/DEK), batched audit logger
+│   ├── styles/                 # Writer-aware terminal lipgloss styles
+│   └── workspace/              # Cross-platform file locks, atomic writes (0600), encrypted sessions
 ```
-
-### Request Lifecycle
-
-1. `ParseFlags()` parses CLI flags (and loads `.env` -> `.env.local` -> `.env.<env>` without overwriting pre-existing shell/CI variables).
-2. `InterpolateAll()` resolves `{{VAR}}` across URL, body, bearer token, basic auth, `--cacert`, and headers (errors on missing vars unless `--ignore-missing-env`).
-3. `CheckRequestPolicy()` validates `--read-only` and `--allow-hosts` / `HTTLI_ALLOWED_HOSTS`.
-4. If `--dry-run`, `DisplayRequest()` prints the resolved, redacted request and exits `0`.
-5. `ExecuteRequestWithStream()` applies TLS config (`-k`/`--insecure`, `--cacert`), validates JSON if applicable, enforces `cfg.Timeout` via `context.WithTimeout`, enforces redirect origin/downgrade credential stripping + host allowlists, and either streams (`SSE`/`NDJSON`/`raw`) or buffers the response.
-6. `history.Record()` records metadata-only history unless `--no-history` is set.
-7. Output renders (`--output` writes first, orthogonal to `--silent`, `--raw`, `--extract`, `--format json`, `--status-only`, `--quiet`, `--diag`), followed by `--assert` and `--capture`.
 
 ### Storage Locations
 
-Httli uses **project-local storage** when a `.httli/` directory exists in the current working directory; otherwise it falls back to:
+Httli resolves workspaces in priority order `--workspace` / `--workspace-dir` > `HTTLI_HOME` > `./.httli/` > `~/.httli/`:
 
-| Platform | Global directory |
-|----------|------------------|
-| Windows | `%USERPROFILE%\.httli\` |
-| macOS / Linux | `~/.httli/` |
-
-- `collections.json` — saved requests (`{{VAR}}` placeholders only)
-- `history.json` — last 50 executed requests (metadata only, `0600`)
-- `config.json` — optional global defaults (e.g. `{"default_env": "dev"}`)
+- **Shared workspace artifacts (`0600`):** `collections.json` and `connections.json` (both reject literal secrets and enforce `{{VAR}}` placeholders).
+- **Isolated per-user private state (`~/.httli/workspaces/<sha256-hash>/`, `0700`/`0600`):** `history.json`, `sessions.enc` (encrypted only when `HTTLI_MASTER_KEY` is configured; strictly in-memory fallback otherwise), and `remote.json`.
+- **Self-hosted server state (`httli serve`):** `httli.db` (`bbolt`, `0600`) and `audit.jsonl` (append-only `0600`, scrubbed & group-commit synced).
 
 ### Retry Strategy
 

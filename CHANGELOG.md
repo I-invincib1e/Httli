@@ -4,6 +4,31 @@ All notable changes to Httli are documented here.
 
 ---
 
+## [Unreleased]
+
+Multi-user workspace isolation, origin-locked connection profiles, Postman/OpenAPI migration & export, runner-locked MCP server, self-hosted `httli serve` with embedded Workbench Web UI, and production security hardening.
+
+### 🚀 Multi-User Server, Workbench UI & Remote CLI
+
+- **Self-hosted team server (`httli serve`)** — Single `CGO_ENABLED=0` binary embedding `go.etcd.io/bbolt` + XChaCha20-Poly1305 per-workspace DEK Vault (`HTTLI_MASTER_KEY`), Argon2id passwords, JWT sessions, OIDC PKCE (`S256`), scoped Personal Access Tokens (`httli_pat_...`), 5-tier per-environment RBAC (`owner`/`admin`/`editor`/`runner`/`viewer`), batched group-commit `0600` JSONL audit logs, and dial-time SSRF protection (`internal/netguard`).
+- **Embedded Workbench Web UI (`/` & `/ui/*`)** — Zero-CDN read-only & runner UI compiled via `embed.FS` with strict CSP (`script-src 'self'`), displaying saved collections, connection profiles, masked vars, live SSE/buffered responses, stream telemetry (`TTFB`/`TTFE`/`TTFT`/`tokens/sec`), batch `Run All`, and audit logs (`--no-ui` to disable).
+- **HTTP management & key rotation** — Full RBAC-enforced HTTP endpoints for workspaces, users, per-env memberships, collections, connections, secrets, `POST /v1/workspaces/{ws}/run-all`, and `httli server rotate-kek`.
+- **Remote CLI workflows** — `httli login`, `httli col run --remote`, and `httli col run-all --remote` with server-side capture chaining, assertion evaluation, and TTY escape-sequence sanitization.
+
+### 🔄 Migration, Connections & AI Safety
+
+- **Origin-locked connections (`httli conn`)** — `@conn/path` resolution, exact `(scheme, host, port)` origin locking, `TransportPool` connection reuse, encrypted session caching, and `singleflight` 401 refresh (`oauth2_cc`, `collection_login`).
+- **Importers & exporters (`httli import` / `httli export`)** — Import Postman Collection v2.1 (+ environment) and OpenAPI 3.0/3.1 YAML/JSON with automatic `{{VAR}}` secret sanitization, plus export secret-free suites to Postman v2.1, OpenAPI 3.0.3 (YAML/JSON), POSIX `curl`, or Httli JSON (`httli export`, `httli collection export --format`).
+- **Runner-locked MCP (`httli mcp`)** — JSON-RPC 2.0 stdio server exposing 4 strict tools (`list_collections`, `inspect_request`, `run_request`, `list_connections`) with immutable template execution, strict SSRF protection, exact secret scrubbing, and `untrusted_external_data` framing.
+
+### 🔒 Security & Runtime Hardening
+
+- **Isolated runtime & exact secret scrubbing** — Eliminated global `os.Setenv`/`os.Exit` coupling via `runtime.Context` and `EnvScope`; added exact-value scrubbing (plaintext, URL-encoded, Base64) across output, headers, SSE chunks, errors, and isolated per-workspace history.
+- **Auth & DoS defense** — Bounded Argon2id concurrency slots, per-IP rate limiting, per-client OIDC quotas with oldest-entry eviction + AEAD `HttpOnly` state cookies, JSON body read deadlines, `--trusted-proxy-cidr`, and `--tls-cert`/`--tls-key`.
+- **Packaging & containers** — Added multi-stage distroless [`Dockerfile`](Dockerfile), [`compose.yaml`](compose.yaml), GHCR multi-arch builds, and Homebrew/Scoop manifest generation in [`.github/workflows/release.yml`](.github/workflows/release.yml).
+
+---
+
 ## [v1.3.3] — 2026-12-18
 
 Pre-release audit fixes for TLS self-hosted routers, `go install` versioning, shell-safe docs, and `import-curl` secret sanitization.
