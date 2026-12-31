@@ -6,11 +6,15 @@ import (
 	"os"
 	"strings"
 
+	"github.com/I-invincib1e/httli/internal/app"
+	"github.com/I-invincib1e/httli/internal/client"
 	"github.com/I-invincib1e/httli/internal/collections"
 	"github.com/I-invincib1e/httli/internal/config"
-	"github.com/I-invincib1e/httli/internal/history"
 	"github.com/I-invincib1e/httli/internal/output"
+	"github.com/I-invincib1e/httli/internal/redact"
+	"github.com/I-invincib1e/httli/internal/runtime"
 	"github.com/I-invincib1e/httli/internal/styles"
+	"github.com/I-invincib1e/httli/internal/workspace"
 )
 
 var DiffCmd = &Command{
@@ -73,11 +77,26 @@ func runDiffCommand(args []string) int {
 		positionals = append(positionals, a)
 	}
 
+	policy := app.DefaultCLISecurityPolicy(app.DefaultCLIRole())
+	if !policy.AllowLocalFiles {
+		if err := checkLocalFileArgsBlocked(flagArgs); err != nil {
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			return 1
+		}
+	}
+
 	runCfg, err := config.ParseFlagsNoEnv(flagArgs)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error parsing arguments: %v\n", err)
 		return 1
 	}
+
+	baseCtx, ws, err := app.NewCLIRuntime(os.Stdout, os.Stderr, os.Stdin, runCfg.Env, policy)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error initializing runtime: %v\n", err)
+		return 1
+	}
+	pool := client.DefaultTransportPool()
 
 	var leftSide, rightSide output.DiffSide
 
@@ -94,25 +113,25 @@ func runDiffCommand(args []string) int {
 		envA := strings.TrimSpace(envParts[0])
 		envB := strings.TrimSpace(envParts[1])
 
-		leftCfg, err := loadDiffTarget(positionals[0], runCfg)
+		leftCfg, err := loadDiffTarget(baseCtx, positionals[0], runCfg)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error loading target: %v\n", err)
 			return 1
 		}
-		rightCfg, err := loadDiffTarget(positionals[0], runCfg)
+		rightCfg, err := loadDiffTarget(baseCtx, positionals[0], runCfg)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error loading target: %v\n", err)
 			return 1
 		}
 
-		leftSide, err = executeDiffSide(envA, leftCfg, envA)
+		leftSide, err = executeDiffSide(baseCtx, ws, pool, envA, leftCfg, envA)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error executing %s: %v\n", envA, err)
+			fmt.Fprintf(os.Stderr, "Error executing %s: %v\n", envA, baseCtx.ScrubError(err))
 			return 1
 		}
-		rightSide, err = executeDiffSide(envB, rightCfg, envB)
+		rightSide, err = executeDiffSide(baseCtx, ws, pool, envB, rightCfg, envB)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error executing %s: %v\n", envB, err)
+			fmt.Fprintf(os.Stderr, "Error executing %s: %v\n", envB, baseCtx.ScrubError(err))
 			return 1
 		}
 	} else {
@@ -120,31 +139,32 @@ func runDiffCommand(args []string) int {
 			fmt.Fprintf(os.Stderr, "Usage:\n  httli diff <collection|url> --envs <envA>,<envB> [flags]\n  httli diff <urlA|colA> <urlB|colB> [flags]\n")
 			return 1
 		}
-		leftCfg, err := loadDiffTarget(positionals[0], runCfg)
+		leftCfg, err := loadDiffTarget(baseCtx, positionals[0], runCfg)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error loading left target: %v\n", err)
 			return 1
 		}
-		rightCfg, err := loadDiffTarget(positionals[1], runCfg)
+		rightCfg, err := loadDiffTarget(baseCtx, positionals[1], runCfg)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error loading right target: %v\n", err)
 			return 1
 		}
-		leftSide, err = executeDiffSide(positionals[0], leftCfg, runCfg.Env)
+		leftSide, err = executeDiffSide(baseCtx, ws, pool, positionals[0], leftCfg, runCfg.Env)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error executing %s: %v\n", positionals[0], err)
+			fmt.Fprintf(os.Stderr, "Error executing %s: %v\n", positionals[0], baseCtx.ScrubError(err))
 			return 1
 		}
-		rightSide, err = executeDiffSide(positionals[1], rightCfg, runCfg.Env)
+		rightSide, err = executeDiffSide(baseCtx, ws, pool, positionals[1], rightCfg, runCfg.Env)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error executing %s: %v\n", positionals[1], err)
+			fmt.Fprintf(os.Stderr, "Error executing %s: %v\n", positionals[1], baseCtx.ScrubError(err))
 			return 1
 		}
 	}
 
 	report := output.CompareResponses(leftSide, rightSide)
-	st := styles.New()
-	if err := output.DisplayDiff(report, st, runCfg.Format == "json"); err != nil {
+	outW := baseCtx.Out()
+	st := styles.NewForWriter(outW)
+	if err := output.DisplayDiffTo(outW, report, st, runCfg.Format == "json"); err != nil {
 		fmt.Fprintf(os.Stderr, "Error formatting diff: %v\n", err)
 		return 1
 	}
@@ -155,54 +175,70 @@ func runDiffCommand(args []string) int {
 	return 0
 }
 
-func loadDiffTarget(target string, runCfg *config.Config) (*config.Config, error) {
-	if config.IsLikelyURLTarget(target) {
-		clone := *runCfg
+func loadDiffTarget(rtCtx *runtime.Context, target string, runCfg *config.Config) (*config.Config, error) {
+	if config.IsLikelyURLTarget(target) || strings.HasPrefix(strings.TrimSpace(target), "@") {
+		clone := runtime.CloneConfig(runCfg)
 		clone.URL = target
-		clone.Headers = make(map[string]string, len(runCfg.Headers))
-		for k, v := range runCfg.Headers {
-			clone.Headers[k] = v
+		if clone.Headers == nil {
+			clone.Headers = make(map[string]string)
 		}
-		return &clone, nil
+		return clone, nil
 	}
 	cfg, err := collections.GetRequest(target)
 	if err != nil {
 		return nil, err
 	}
-	cfg.ApplyOverrides(runCfg)
+	if err := runtime.ApplyConfigOverrides(rtCtx, cfg, runCfg); err != nil {
+		return nil, err
+	}
 	return cfg, nil
 }
 
-func executeDiffSide(label string, cfg *config.Config, envName string) (output.DiffSide, error) {
-	envMap := config.BuildEnvMap(envName)
-	lookup := func(k string) (string, bool) {
-		v, ok := envMap[k]
-		return v, ok
-	}
-	if err := cfg.InterpolateAllWithLookup(lookup); err != nil {
+func executeDiffSide(
+	baseCtx *runtime.Context,
+	ws *workspace.Workspace,
+	pool *client.TransportPool,
+	label string,
+	cfg *config.Config,
+	envName string,
+) (output.DiffSide, error) {
+	sideScope := runtime.NewEnvScope(baseCtx.Policy, runtime.WithEnvWorkDir(baseCtx.WorkDir))
+	if err := sideScope.LoadDotEnv(envName); err != nil {
 		return output.DiffSide{}, err
 	}
-	if err := config.CheckRequestPolicy(cfg, cfg.URL); err != nil {
-		return output.DiffSide{}, err
-	}
-	resp, sc, usageStats, err := output.ExecuteRequestCollected(context.Background(), cfg)
+	sideCtx := baseCtx.Clone()
+	sideCtx.Env = sideScope
+	sideCtx.Scrubber = redact.NewScrubber(sideScope)
+
+	outcome, err := app.ExecuteCLIRequest(context.Background(), sideCtx, cfg, app.CLIExecuteOptions{
+		Workspace:     ws,
+		Pool:          pool,
+		ExplicitEnv:   envName,
+		SuppressWrite: true,
+	})
 	if err != nil {
 		return output.DiffSide{}, err
 	}
-	history.Record(cfg, resp.StatusCode, resp.Duration.Milliseconds())
+	resp := outcome.Resp
+	sc := outcome.Collector
+	usageStats := outcome.Usage
+
 	side := output.DiffSide{
 		Label:         label,
 		Method:        cfg.Method,
-		URL:           cfg.URL,
+		URL:           config.SanitizeURL(cfg.URL),
 		StatusCode:    resp.StatusCode,
 		StatusText:    resp.Status,
 		DurationMs:    resp.Duration.Milliseconds(),
 		TTFBMs:        resp.TTFB.Milliseconds(),
 		Headers:       resp.Headers,
-		Body:          resp.Body,
+		Body:          sideCtx.Scrubber.ScrubBytes(resp.Body),
 		Usage:         usageStats,
-		ExtractedText: sc.ExtractedText(),
+		ExtractedText: sideCtx.Scrubber.ScrubString(sc.ExtractedText()),
 		StreamEvents:  sc.Events(),
+	}
+	if outcome.ResolvedConn != nil {
+		side.URL = config.SanitizeURL(outcome.ResolvedConn.TargetURL)
 	}
 	if resp.Streamed {
 		side.StreamMode = string(resp.StreamMode)

@@ -3,8 +3,10 @@ package output
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
+	"os"
 	"sort"
 	"strings"
 
@@ -305,70 +307,78 @@ func diffTextLines(left, right string) []string {
 	return out
 }
 
-// DisplayDiff renders a DiffReport either as structured JSON or clean colorized terminal output.
+// DisplayDiff renders a DiffReport either as structured JSON or clean colorized terminal output to os.Stdout.
 func DisplayDiff(rep DiffReport, st *styles.Styles, jsonFormat bool) error {
+	return DisplayDiffTo(os.Stdout, rep, st, jsonFormat)
+}
+
+// DisplayDiffTo renders a DiffReport either as structured JSON or clean terminal output to w.
+func DisplayDiffTo(w io.Writer, rep DiffReport, st *styles.Styles, jsonFormat bool) error {
+	if w == nil {
+		w = os.Stdout
+	}
 	if jsonFormat {
 		data, err := marshalPrettyJSON(rep)
 		if err != nil {
 			return err
 		}
-		fmt.Println(string(data))
+		fmt.Fprintln(w, string(data))
 		return nil
 	}
 
-	fmt.Println()
-	fmt.Printf("%s  %s %s %s\n\n", st.Header.Render("DIFF"), st.Value.Render(rep.Left.Label), st.Key.Render("->"), st.Value.Render(rep.Right.Label))
-	fmt.Printf("  %-9s %s -> %s\n", st.Key.Render("Status:"), renderStatus(rep.Left.Status, rep.Left.StatusText), renderStatus(rep.Right.Status, rep.Right.StatusText))
-	fmt.Printf("  %-9s %dms -> %dms (%+dms)\n", st.Key.Render("Time:"), rep.Left.DurationMs, rep.Right.DurationMs, rep.LatencyDeltaMs)
-	fmt.Printf("  %-9s %dms -> %dms (%+dms)\n", st.Key.Render("TTFB:"), rep.Left.TTFBMs, rep.Right.TTFBMs, rep.TTFBDeltaMs)
+	fmt.Fprintln(w)
+	fmt.Fprintf(w, "%s  %s %s %s\n\n", st.Header.Render("DIFF"), st.Value.Render(rep.Left.Label), st.Key.Render("->"), st.Value.Render(rep.Right.Label))
+	fmt.Fprintf(w, "  %-9s %s -> %s\n", st.Key.Render("Status:"), renderStatusForWriter(w, rep.Left.Status, rep.Left.StatusText), renderStatusForWriter(w, rep.Right.Status, rep.Right.StatusText))
+	fmt.Fprintf(w, "  %-9s %dms -> %dms (%+dms)\n", st.Key.Render("Time:"), rep.Left.DurationMs, rep.Right.DurationMs, rep.LatencyDeltaMs)
+	fmt.Fprintf(w, "  %-9s %dms -> %dms (%+dms)\n", st.Key.Render("TTFB:"), rep.Left.TTFBMs, rep.Right.TTFBMs, rep.TTFBDeltaMs)
 	if rep.Left.StreamMode != "" || rep.Right.StreamMode != "" {
 		if rep.Left.TTFEMs != nil && rep.Right.TTFEMs != nil && rep.TTFEDeltaMs != nil {
-			fmt.Printf("  %-9s %dms -> %dms (%+dms)\n", st.Key.Render("TTFE:"), *rep.Left.TTFEMs, *rep.Right.TTFEMs, *rep.TTFEDeltaMs)
+			fmt.Fprintf(w, "  %-9s %dms -> %dms (%+dms)\n", st.Key.Render("TTFE:"), *rep.Left.TTFEMs, *rep.Right.TTFEMs, *rep.TTFEDeltaMs)
 		}
 		if rep.Left.TTFTMs != nil && rep.Right.TTFTMs != nil && rep.TTFTDeltaMs != nil {
-			fmt.Printf("  %-9s %dms -> %dms (%+dms)\n", st.Key.Render("TTFT:"), *rep.Left.TTFTMs, *rep.Right.TTFTMs, *rep.TTFTDeltaMs)
+			fmt.Fprintf(w, "  %-9s %dms -> %dms (%+dms)\n", st.Key.Render("TTFT:"), *rep.Left.TTFTMs, *rep.Right.TTFTMs, *rep.TTFTDeltaMs)
 		}
 		if rep.Left.Events > 0 || rep.Right.Events > 0 {
-			fmt.Printf("  %-9s %d (%s) -> %d (%s)\n", st.Key.Render("Events:"), rep.Left.Events, rep.Left.Termination, rep.Right.Events, rep.Right.Termination)
+			fmt.Fprintf(w, "  %-9s %d (%s) -> %d (%s)\n", st.Key.Render("Events:"), rep.Left.Events, rep.Left.Termination, rep.Right.Events, rep.Right.Termination)
 		}
 		if rep.Left.Usage != nil || rep.Right.Usage != nil {
-			fmt.Printf("  %-9s %s -> %s\n", st.Key.Render("Usage:"), formatDiffUsage(rep.Left.Usage), formatDiffUsage(rep.Right.Usage))
+			fmt.Fprintf(w, "  %-9s %s -> %s\n", st.Key.Render("Usage:"), formatDiffUsage(rep.Left.Usage), formatDiffUsage(rep.Right.Usage))
 		}
 	}
-	fmt.Println()
+	fmt.Fprintln(w)
 
 	if rep.BodyEqual {
-		fmt.Println(st.Success.Render("  Bodies match (no differences)."))
-		fmt.Println()
+		fmt.Fprintln(w, st.Success.Render("  Bodies match (no differences)."))
+		fmt.Fprintln(w)
 		return nil
 	}
 
 	if len(rep.Changes) > 0 {
-		fmt.Printf("%s (%d):\n", st.Key.Render("JSON Changes"), len(rep.Changes))
+		fmt.Fprintf(w, "%s (%d):\n", st.Key.Render("JSON Changes"), len(rep.Changes))
 		for _, ch := range rep.Changes {
 			switch ch.Kind {
 			case "added":
-				fmt.Printf("  %s %s: %s\n", st.Success.Render("+"), st.Key.Render(ch.Path), formatDiffVal(ch.Right))
+				fmt.Fprintf(w, "  %s %s: %s\n", st.Success.Render("+"), st.Key.Render(ch.Path), formatDiffVal(ch.Right))
 			case "removed":
-				fmt.Printf("  %s %s: %s\n", st.Error.Render("-"), st.Key.Render(ch.Path), formatDiffVal(ch.Left))
+				fmt.Fprintf(w, "  %s %s: %s\n", st.Error.Render("-"), st.Key.Render(ch.Path), formatDiffVal(ch.Left))
 			default:
-				fmt.Printf("  %s %s: %s -> %s\n", st.Warning.Render("~"), st.Key.Render(ch.Path), formatDiffVal(ch.Left), formatDiffVal(ch.Right))
+				fmt.Fprintf(w, "  %s %s: %s -> %s\n", st.Warning.Render("~"), st.Key.Render(ch.Path), formatDiffVal(ch.Left), formatDiffVal(ch.Right))
 			}
 		}
 	} else if len(rep.TextDiff) > 0 {
-		fmt.Println(st.Key.Render("Text Diff:"))
+		fmt.Fprintln(w, st.Key.Render("Text Diff:"))
 		for _, line := range rep.TextDiff {
 			switch {
 			case strings.HasPrefix(line, "- "):
-				fmt.Println("  " + st.Error.Render(line))
+				fmt.Fprintln(w, "  "+st.Error.Render(line))
 			case strings.HasPrefix(line, "+ "):
-				fmt.Println("  " + st.Success.Render(line))
+				fmt.Fprintln(w, "  "+st.Success.Render(line))
 			default:
-				fmt.Println("  " + line)
+				fmt.Fprintln(w, "  "+line)
 			}
 		}
 	}
-	fmt.Println()
+	fmt.Fprintln(w)
 	return nil
 }
 

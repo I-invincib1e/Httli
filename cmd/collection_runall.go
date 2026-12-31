@@ -8,11 +8,15 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/I-invincib1e/httli/internal/app"
+	"github.com/I-invincib1e/httli/internal/client"
 	"github.com/I-invincib1e/httli/internal/collections"
 	"github.com/I-invincib1e/httli/internal/config"
-	"github.com/I-invincib1e/httli/internal/history"
+	"github.com/I-invincib1e/httli/internal/conn"
 	"github.com/I-invincib1e/httli/internal/output"
+	"github.com/I-invincib1e/httli/internal/runtime"
 	"github.com/I-invincib1e/httli/internal/styles"
+	"github.com/I-invincib1e/httli/internal/workspace"
 )
 
 var CollectionRunAllCmd = &Command{
@@ -42,22 +46,37 @@ Examples:
 func runCollectionAll(args []string) int {
 	prefix, flagArgs := config.SplitPositionalAndFlags(args)
 
-	// Parse the rest of flags
-	runCfg, err := config.ParseFlags(flagArgs)
+	policy := app.DefaultCLISecurityPolicy(app.DefaultCLIRole())
+	if !policy.AllowLocalFiles {
+		if err := checkLocalFileArgsBlocked(flagArgs); err != nil {
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			return 1
+		}
+	}
+
+	runCfg, err := config.ParseFlagsNoEnv(flagArgs)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		return 1
 	}
 
-	allNames, err := collections.ListAllNames()
+	rtCtx, ws, err := app.NewCLIRuntime(os.Stdout, os.Stderr, os.Stdin, runCfg.Env, policy)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		return 1
+	}
+	outW := rtCtx.Out()
+	errW := rtCtx.Err()
+
+	allNames, err := collections.ListAllNames()
+	if err != nil {
+		fmt.Fprintf(errW, "Error: %v\n", err)
 		return 1
 	}
 
 	if len(allNames) == 0 {
 		if !runCfg.Silent {
-			fmt.Println("No collections found to run.")
+			fmt.Fprintln(outW, "No collections found to run.")
 		}
 		return 0
 	}
@@ -72,14 +91,14 @@ func runCollectionAll(args []string) int {
 
 	if len(targets) == 0 {
 		if !runCfg.Silent {
-			fmt.Printf("No collections found matching prefix '%s'\n", prefix)
+			fmt.Fprintf(outW, "No collections found matching prefix '%s'\n", prefix)
 		}
 		return 0
 	}
 
 	targets, err = collections.ResolveExecutionOrder(targets)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		fmt.Fprintf(errW, "Error: %v\n", err)
 		return 1
 	}
 
@@ -99,27 +118,29 @@ func runCollectionAll(args []string) int {
 	}
 	var results []runResult
 
-	st := styles.New()
+	st := styles.NewForWriter(outW)
 	if !runCfg.Silent && runCfg.Format != "json" {
-		fmt.Printf("Running %d requests...\n\n", len(targets))
+		fmt.Fprintf(outW, "Running %d requests...\n\n", len(targets))
 	}
 
-	// Use a private per-run temporary directory (0700) instead of a shared /tmp file.
+	// Private per-run temporary directory (0700) for HTTLI_LAST_BODY_PATH; state stays isolated in rtCtx.Env (never os.Setenv).
 	runTmpDir, err := os.MkdirTemp("", "httli-run-*")
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error creating temporary directory: %v\n", err)
+		fmt.Fprintf(errW, "Error creating temporary directory: %v\n", err)
 		return 1
 	}
-	var capturedKeys []string
 	defer os.RemoveAll(runTmpDir)
-	defer func() {
-		os.Unsetenv("HTTLI_LAST_STATUS")
-		os.Unsetenv("HTTLI_LAST_BODY_PATH")
-		os.Unsetenv("HTTLI_LAST_JSON")
-		for _, k := range capturedKeys {
-			os.Unsetenv(k)
-		}
-	}()
+
+	pool := client.DefaultTransportPool()
+	sessStore, _ := app.PrepareSessionStore(ws)
+	var backend conn.SessionBackend
+	if sessStore != nil {
+		backend = &app.SessionBackendAdapter{Store: sessStore}
+	}
+	rc := conn.NewRefreshCoordinator(conn.RefreshCoordinatorOptions{
+		Backend:      backend,
+		SecretLookup: rtCtx.Env.Lookup,
+	})
 
 	tmpBodyPath := filepath.Join(runTmpDir, "last_body.json")
 	stoppedOnFailure := false
@@ -127,12 +148,12 @@ func runCollectionAll(args []string) int {
 
 	for i, name := range targets {
 		if !runCfg.Silent && runCfg.Format != "json" {
-			fmt.Printf("[%d/%d] %s...\n", i+1, len(targets), name)
+			fmt.Fprintf(outW, "[%d/%d] %s...\n", i+1, len(targets), name)
 		}
 
 		cfg, err := collections.GetRequest(name)
 		if err != nil {
-			res := runResult{Name: name, Error: err.Error()}
+			res := runResult{Name: name, Error: rtCtx.ScrubString(err.Error())}
 			results = append(results, res)
 			if runCfg.FailFast {
 				stoppedOnFailure = true
@@ -141,12 +162,8 @@ func runCollectionAll(args []string) int {
 			continue
 		}
 
-		// Merge overriding configs
-		cfg.ApplyOverrides(runCfg)
-
-		// Interpolate AFTER env has been updated by previous runs!
-		if err := cfg.InterpolateAll(); err != nil {
-			res := runResult{Name: name, Error: err.Error()}
+		if err := runtime.ApplyConfigOverrides(rtCtx, cfg, runCfg); err != nil {
+			res := runResult{Name: name, Method: cfg.Method, URL: config.SanitizeURL(cfg.URL), Error: rtCtx.ScrubString(err.Error())}
 			results = append(results, res)
 			if runCfg.FailFast {
 				stoppedOnFailure = true
@@ -155,12 +172,30 @@ func runCollectionAll(args []string) int {
 			continue
 		}
 
-		// Remove previous step's temp body only after the next step has interpolated
-		os.Remove(tmpBodyPath)
+		// Capture prior step's HTTLI_LAST_BODY_PATH only up through this step's interpolation, then clear before execution.
+		outcome, execErr := app.ExecuteCLIRequest(context.Background(), rtCtx, cfg, app.CLIExecuteOptions{
+			Workspace:     ws,
+			Pool:          pool,
+			SessionStore:  sessStore,
+			Refresh:       rc,
+			ExplicitEnv:   runCfg.Env,
+			SuppressWrite: true,
+		})
+		_ = os.Remove(tmpBodyPath)
 
-		resp, _, usageStats, err := output.ExecuteRequestCollected(context.Background(), cfg)
-		if err != nil {
-			res := runResult{Name: name, Method: cfg.Method, URL: cfg.URL, Error: err.Error()}
+		var resp *client.Response
+		var usageStats *output.UsageStats
+		if outcome != nil {
+			resp = outcome.Resp
+			usageStats = outcome.Usage
+		}
+
+		if execErr != nil {
+			targetURL := config.SanitizeURL(cfg.URL)
+			if outcome != nil && outcome.ResolvedConn != nil {
+				targetURL = config.SanitizeURL(outcome.ResolvedConn.TargetURL)
+			}
+			res := runResult{Name: name, Method: cfg.Method, URL: targetURL, Error: rtCtx.ScrubString(execErr.Error())}
 			if resp != nil {
 				res.StatusCode = resp.StatusCode
 				res.DurationMs = resp.Duration.Milliseconds()
@@ -172,7 +207,6 @@ func runCollectionAll(args []string) int {
 					}
 					res.Usage = usageStats
 				}
-				history.Record(cfg, resp.StatusCode, res.DurationMs)
 			}
 			results = append(results, res)
 			if runCfg.FailFast {
@@ -183,12 +217,15 @@ func runCollectionAll(args []string) int {
 		}
 
 		duration := resp.Duration.Milliseconds()
-		history.Record(cfg, resp.StatusCode, duration)
+		targetURL := config.SanitizeURL(cfg.URL)
+		if outcome != nil && outcome.ResolvedConn != nil {
+			targetURL = config.SanitizeURL(outcome.ResolvedConn.TargetURL)
+		}
 
 		res := runResult{
 			Name:       name,
 			Method:     cfg.Method,
-			URL:        cfg.URL,
+			URL:        targetURL,
 			StatusCode: resp.StatusCode,
 			DurationMs: duration,
 		}
@@ -212,12 +249,12 @@ func runCollectionAll(args []string) int {
 		if len(cfg.Assert) > 0 {
 			if aErr := output.EvaluateAssertionsWithUsage(resp, usageStats, cfg.Assert); aErr != nil {
 				hasAssertionFailure = true
-				res.Error = "assertion failed: " + aErr.Error()
+				res.Error = "assertion failed: " + rtCtx.ScrubString(aErr.Error())
 				results = append(results, res)
 				if runCfg.FailFast {
 					stoppedOnFailure = true
 					if !runCfg.Silent && runCfg.Format != "json" {
-						fmt.Printf("  -> Stopped due to --fail-fast (%s)\n", res.Error)
+						fmt.Fprintf(outW, "  -> Stopped due to --fail-fast (%s)\n", res.Error)
 					}
 					break
 				}
@@ -225,30 +262,22 @@ func runCollectionAll(args []string) int {
 			}
 		}
 
-		// --- Setup Chaining Env Vars ---
-		os.Setenv("HTTLI_LAST_STATUS", fmt.Sprintf("%d", resp.StatusCode))
-
-		// Always write to private per-run temp file (0600)
-		if err := os.WriteFile(tmpBodyPath, resp.Body, 0600); err == nil {
-			os.Setenv("HTTLI_LAST_BODY_PATH", tmpBodyPath)
+		// --- Setup Scoped Chaining Vars (without os.Setenv) ---
+		rtCtx.Env.SetCapture("HTTLI_LAST_STATUS", fmt.Sprintf("%d", resp.StatusCode), false)
+		if wErr := workspace.AtomicWriteFileUnlocked(tmpBodyPath, resp.Body); wErr == nil {
+			rtCtx.Env.SetCapture("HTTLI_LAST_BODY_PATH", tmpBodyPath, false)
 		}
-
-		// If JSON and small (<32KB), expose directly in HTTLI_LAST_JSON
-		if len(resp.Body) > 0 && len(resp.Body) <= 32768 {
-			if json.Valid(resp.Body) {
-				os.Setenv("HTTLI_LAST_JSON", string(resp.Body))
-			} else {
-				os.Unsetenv("HTTLI_LAST_JSON")
-			}
+		if len(resp.Body) > 0 && len(resp.Body) <= 32768 && json.Valid(resp.Body) {
+			rtCtx.Env.SetCapture("HTTLI_LAST_JSON", string(resp.Body), false)
 		} else {
-			os.Unsetenv("HTTLI_LAST_JSON")
+			rtCtx.Env.SetCapture("HTTLI_LAST_JSON", "", false)
 		}
 
 		if runCfg.FailFast && resp.StatusCode >= 400 {
 			results = append(results, res)
 			stoppedOnFailure = true
 			if !runCfg.Silent && runCfg.Format != "json" {
-				fmt.Printf("  -> Stopped due to --fail-fast (HTTP %d)\n", resp.StatusCode)
+				fmt.Fprintf(outW, "  -> Stopped due to --fail-fast (HTTP %d)\n", resp.StatusCode)
 			}
 			break
 		}
@@ -256,20 +285,19 @@ func runCollectionAll(args []string) int {
 		if len(cfg.Capture) > 0 {
 			captured, cErr := output.ExtractCaptures(resp, cfg.Capture)
 			if cErr != nil {
-				res.Error = "capture failed: " + cErr.Error()
+				res.Error = "capture failed: " + rtCtx.ScrubString(cErr.Error())
 				results = append(results, res)
 				if runCfg.FailFast {
 					stoppedOnFailure = true
 					if !runCfg.Silent && runCfg.Format != "json" {
-						fmt.Printf("  -> Stopped due to --fail-fast (%s)\n", res.Error)
+						fmt.Fprintf(outW, "  -> Stopped due to --fail-fast (%s)\n", res.Error)
 					}
 					break
 				}
 				continue
 			}
 			for k, v := range captured {
-				os.Setenv(k, v)
-				capturedKeys = append(capturedKeys, k)
+				rtCtx.Env.SetCapture(k, v, config.IsSensitiveEnvKey(k))
 			}
 		}
 
@@ -280,18 +308,18 @@ func runCollectionAll(args []string) int {
 	if !runCfg.Silent {
 		if runCfg.Format == "json" {
 			data, _ := json.MarshalIndent(results, "", "  ")
-			fmt.Println(string(data))
+			fmt.Fprintln(outW, string(data))
 		} else {
 			var successful, failed int
 			var totalTime int64
 
-			fmt.Println("\nRun Summary:")
-			fmt.Println("------------------------------------------------")
+			fmt.Fprintln(outW, "\nRun Summary:")
+			fmt.Fprintln(outW, "------------------------------------------------")
 			for _, r := range results {
 				totalTime += r.DurationMs
 				if r.Error != "" {
 					failed++
-					fmt.Printf("%s\t%s\tERROR: %s\n", st.Error.Render("FAIL"), r.Name, r.Error)
+					fmt.Fprintf(outW, "%s\t%s\tERROR: %s\n", st.Error.Render("FAIL"), r.Name, r.Error)
 					continue
 				}
 
@@ -302,23 +330,21 @@ func runCollectionAll(args []string) int {
 				} else {
 					successful++
 				}
-				fmt.Printf("%s\t%s\t%dms\n", statusLabel, r.Name, r.DurationMs)
+				fmt.Fprintf(outW, "%s\t%s\t%dms\n", statusLabel, r.Name, r.DurationMs)
 			}
-			fmt.Println("------------------------------------------------")
-			fmt.Printf("Summary:\n")
-			fmt.Printf("  Total:   %d\n", len(results))
-			fmt.Printf("  Success: %s\n", st.Success.Render(fmt.Sprintf("%d", successful)))
+			fmt.Fprintln(outW, "------------------------------------------------")
+			fmt.Fprintln(outW, "Summary:")
+			fmt.Fprintf(outW, "  Total:   %d\n", len(results))
+			fmt.Fprintf(outW, "  Success: %s\n", st.Success.Render(fmt.Sprintf("%d", successful)))
 			if failed > 0 {
-				fmt.Printf("  Failed:  %s\n", st.Error.Render(fmt.Sprintf("%d", failed)))
+				fmt.Fprintf(outW, "  Failed:  %s\n", st.Error.Render(fmt.Sprintf("%d", failed)))
 			} else {
-				fmt.Printf("  Failed:  %d\n", failed)
+				fmt.Fprintf(outW, "  Failed:  %d\n", failed)
 			}
-			fmt.Printf("  Time:    %dms\n", totalTime)
+			fmt.Fprintf(outW, "  Time:    %dms\n", totalTime)
 		}
 	}
 
-	// Apply final failure state: explicit assertions always fail nonzero, --fail-fast exits nonzero when
-	// stopped on a failure, and --fail exits nonzero if any request failed.
 	if hasAssertionFailure || runCfg.Fail || (runCfg.FailFast && stoppedOnFailure) {
 		hasHTTPErr := false
 		hasReqErr := false

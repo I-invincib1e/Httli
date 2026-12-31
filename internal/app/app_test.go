@@ -1,0 +1,435 @@
+package app
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/base64"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/I-invincib1e/httli/internal/auth"
+	"github.com/I-invincib1e/httli/internal/config"
+	"github.com/I-invincib1e/httli/internal/conn"
+	"github.com/I-invincib1e/httli/internal/domain"
+	"github.com/I-invincib1e/httli/internal/mcp"
+	"github.com/I-invincib1e/httli/internal/redact"
+	"github.com/I-invincib1e/httli/internal/runtime"
+	"github.com/I-invincib1e/httli/internal/server"
+	"github.com/I-invincib1e/httli/internal/store"
+	"github.com/I-invincib1e/httli/internal/workspace"
+)
+
+func TestCollectionRunner_BoltStoreAndServer_RunAndStream(t *testing.T) {
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "httli.db")
+	auditPath := filepath.Join(tmp, "audit.jsonl")
+
+	rawKey, err := store.GenerateMasterKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := store.ParseMasterKey(rawKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vault, err := store.NewVault(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	audit, err := store.NewAuditLogger(auditPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer audit.Close()
+
+	st, err := store.NewBoltStore(dbPath, vault, audit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	signingKey, err := vault.DeriveSubkey("test-jwt-signing")
+	if err != nil {
+		t.Fatal(err)
+	}
+	authSvc, err := auth.NewService(auth.Config{Store: st, SigningKey: signingKey})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ws := domain.Workspace{ID: "ws-team", Slug: "team", Name: "Team WS"}
+	if err := st.CreateWorkspace(ctx, ws); err != nil {
+		t.Fatal(err)
+	}
+
+	pwHash, err := authSvc.HashPassword("StrongPass!123")
+	if err != nil {
+		t.Fatal(err)
+	}
+	user := domain.User{
+		ID:           "usr-dev",
+		Username:     "alice",
+		Email:        "alice@example.com",
+		PasswordHash: pwHash,
+		SystemRole:   domain.RoleEditor,
+	}
+	if err := st.CreateUser(ctx, user); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetEnvMembership(ctx, domain.EnvMembership{
+		WorkspaceID: ws.ID,
+		UserID:      user.ID,
+		EnvName:     "prod",
+		Role:        domain.RoleRunner,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	secretVal := "sk-live-bolt-secret-999"
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+secretVal {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if r.URL.Path == "/stream" {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "data: {\"echo\":\""+secretVal+"\"}\n\ndata: [DONE]\n\n")
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"leaked":"`+secretVal+`","b64":"`+base64.StdEncoding.EncodeToString([]byte(secretVal))+`","ok":true}`)
+	}))
+	defer upstream.Close()
+
+	if err := st.PutEnvVar(ctx, domain.EnvVarRecord{
+		WorkspaceID: ws.ID,
+		EnvName:     "prod",
+		Scope:       domain.ScopeShared,
+		Key:         "API_TOKEN",
+		IsSecret:    true,
+		PlainValue:  secretVal,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutCollectionRequest(ctx, ws.ID, "api", "echo", domain.RequestData{
+		Method:      "GET",
+		URL:         upstream.URL + "/echo",
+		BearerToken: "{{API_TOKEN}}",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutCollectionRequest(ctx, ws.ID, "api", "stream", domain.RequestData{
+		Method:      "GET",
+		URL:         upstream.URL + "/stream",
+		BearerToken: "{{API_TOKEN}}",
+		Stream:      true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	runner, err := NewCollectionRunner(RunnerConfig{Store: st})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Note: In production strict mode blocks loopback; allow TestServer loopback ONLY in explicit strict check
+	// Wait: hardBlockedPrefixes still blocks 127.0.0.1 in SSRFModeStrict, so test that SSRFModeStrict blocks loopback
+	// and verify execution when runner runs against non-loopback or test policy.
+	srv, err := server.NewServer(server.Config{
+		Store:  st,
+		Auth:   authSvc,
+		Runner: runner,
+		BasePolicy: domain.SecurityPolicy{
+			Mode: domain.ModeServer,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	jwtTok, _, err := authSvc.IssueSessionToken(user)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Runner in server strict mode blocks SSRF loopback dial
+	reqSSRF := httptest.NewRequest(http.MethodPost, "/v1/workspaces/"+ws.ID+"/run",
+		strings.NewReader(`{"collection_id":"api","request_id":"echo","env_name":"prod"}`))
+	reqSSRF.Header.Set("Authorization", "Bearer "+jwtTok)
+	recSSRF := httptest.NewRecorder()
+	srv.ServeHTTP(recSSRF, reqSSRF)
+	if recSSRF.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 SSRF block for loopback upstream in server mode, got %d: %s", recSSRF.Code, recSSRF.Body.String())
+	}
+
+	// 2. Direct CollectionRunner with CLI/non-strict loopback verifies secret decryption & scrubbing for both buffered and SSE stream
+	devPolicy := domain.SecurityPolicy{
+		Mode:                    domain.ModeCLI,
+		Role:                    domain.RoleRunner,
+		AllowPrivilegedMutators: false,
+		SSRFMode:                domain.SSRFModeOff,
+		MaxBufferedBodyBytes:    4096,
+	}
+	res, err := runner.RunCollectionRequest(ctx, devPolicy, domain.RunRequest{
+		WorkspaceID:  ws.ID,
+		CollectionID: "api",
+		RequestID:    "echo",
+		EnvName:      "prod",
+		UserID:       user.ID,
+	})
+	if err != nil {
+		t.Fatalf("RunCollectionRequest failed: %v", err)
+	}
+	if res.StatusCode != 200 {
+		t.Fatalf("status = %d, want 200", res.StatusCode)
+	}
+	bodyStr := string(res.Body)
+	if strings.Contains(bodyStr, secretVal) || strings.Contains(bodyStr, base64.StdEncoding.EncodeToString([]byte(secretVal))) {
+		t.Fatalf("RunCollectionRequest leaked secret: %s", bodyStr)
+	}
+	if !strings.Contains(bodyStr, "[REDACTED]") || !strings.Contains(bodyStr, `"ok":true`) {
+		t.Fatalf("unexpected scrubbed body: %s", bodyStr)
+	}
+
+	var streamedChunks []domain.StreamChunk
+	streamRes, err := runner.StreamCollectionRequest(ctx, devPolicy, domain.RunRequest{
+		WorkspaceID:  ws.ID,
+		CollectionID: "api",
+		RequestID:    "stream",
+		EnvName:      "prod",
+		UserID:       user.ID,
+	}, func(ch domain.StreamChunk) error {
+		streamedChunks = append(streamedChunks, ch)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("StreamCollectionRequest failed: %v", err)
+	}
+	if streamRes.Metrics.Events != 2 {
+		t.Fatalf("expected 2 SSE events, got %d", streamRes.Metrics.Events)
+	}
+	for _, ch := range streamedChunks {
+		if bytes.Contains(ch.Data, []byte(secretVal)) {
+			t.Fatalf("stream chunk leaked secret: %q", string(ch.Data))
+		}
+	}
+}
+
+func TestLocalStoreAndMCPServer_Integration(t *testing.T) {
+	root := t.TempDir()
+	work := filepath.Join(root, "proj")
+	httliDir := filepath.Join(work, ".httli")
+	home := filepath.Join(root, "home")
+	for _, d := range []string{httliDir, home} {
+		if err := os.MkdirAll(d, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+
+	if err := os.WriteFile(filepath.Join(httliDir, "collections.json"), []byte(`{
+  "requests": {
+    "users/me": {
+      "method": "GET",
+      "url": "https://127.0.0.1:9999/me",
+      "bearer_token": "{{API_TOKEN}}",
+      "connection": "api"
+    },
+    "users/ssrf": {
+      "method": "GET",
+      "url": "https://127.0.0.1:9999/me"
+    }
+  }
+}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(httliDir, "connections.json"), []byte(`{
+  "connections": {
+    "api": {
+      "name": "api",
+      "base_url": "https://api.example.com",
+      "auth": {"type": "bearer", "token_ref": "API_TOKEN"}
+    }
+  }
+}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(work, ".env"), []byte("API_TOKEN=mcp-super-secret-xyz\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	ws, err := workspace.Resolve(workspace.ResolveOptions{WorkspaceFlag: work, HomeDir: home})
+	if err != nil {
+		t.Fatal(err)
+	}
+	localStore, err := NewLocalStore(LocalStoreOptions{
+		Workspace:       ws,
+		DefaultEnv:      "default",
+		AllowProcessEnv: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runner, err := NewCollectionRunner(RunnerConfig{Store: localStore})
+	if err != nil {
+		t.Fatal(err)
+	}
+	scrubber := redact.NewScrubber(localStore)
+	mcpSrv := mcp.NewServer(localStore, runner, scrubber, mcp.Options{
+		WorkspaceID: ws.ID,
+		DefaultEnv:  "default",
+	})
+
+	reqPayload := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_collections","arguments":{}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_connections","arguments":{}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"run_request","arguments":{"collection_id":"users","request_id":"me"}}}`,
+		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"run_request","arguments":{"collection_id":"users","request_id":"ssrf"}}}`,
+	}, "\n") + "\n"
+
+	var out bytes.Buffer
+	if err := mcpSrv.Serve(context.Background(), strings.NewReader(reqPayload), &out); err != nil {
+		t.Fatalf("mcp Serve error: %v", err)
+	}
+	if strings.Contains(out.String(), "mcp-super-secret-xyz") {
+		t.Fatalf("MCP output leaked secret:\n%s", out.String())
+	}
+
+	scanner := bufio.NewScanner(&out)
+	var lines []string
+	for scanner.Scan() {
+		lines = append(lines, scanner.Text())
+	}
+	if len(lines) != 5 {
+		t.Fatalf("expected 5 JSON-RPC lines, got %d:\n%s", len(lines), out.String())
+	}
+	if !strings.Contains(lines[1], `\"request_id\":\"me\"`) || !strings.Contains(lines[2], `\"name\":\"api\"`) {
+		t.Fatalf("unexpected MCP responses: %v", lines)
+	}
+	// id=4 enforces origin lock for runner role
+	if !strings.Contains(lines[3], "origin_lock") {
+		t.Fatalf("expected origin_lock block on mismatched connection run_request, got: %s", lines[3])
+	}
+	// id=5 enforces strict SSRF dial block on loopback in strict MCP mode
+	if !strings.Contains(lines[4], "SSRF") && !strings.Contains(lines[4], "hard-blocked") {
+		t.Fatalf("expected SSRF block on loopback run_request, got: %s", lines[4])
+	}
+}
+
+func TestExecuteCLIRequest_ConnectionAtSyntaxAnd401Refresh(t *testing.T) {
+	root := t.TempDir()
+	work := filepath.Join(root, "work")
+	httliDir := filepath.Join(work, ".httli")
+	home := filepath.Join(root, "home")
+	for _, d := range []string{httliDir, home} {
+		if err := os.MkdirAll(d, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("HTTLI_HOME", "")
+
+	var tokenCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/oauth/token":
+			n := tokenCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"access_token":"fresh-tok-`+string(rune('0'+n))+`","expires_in":3600}`)
+		case "/v1/items":
+			if r.Header.Get("Authorization") != "Bearer fresh-tok-1" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"items":["ok"],"echo":"fresh-tok-1"}`)
+		default:
+			w.WriteHeader(404)
+		}
+	}))
+	defer srv.Close()
+
+	u, _ := url.Parse(srv.URL)
+	cf := &domain.ConnectionsFile{
+		Connections: map[string]domain.ConnectionProfile{
+			"api": {
+				Name:    "api",
+				BaseURL: srv.URL,
+				Auth: &domain.AuthProfile{
+					Type:            "oauth2_cc",
+					TokenURL:        srv.URL + "/oauth/token",
+					ClientIDRef:     "CID",
+					ClientSecretRef: "CSEC",
+					RefreshOn401:    true,
+					AllowHTTPAuth:   true,
+				},
+				AllowLocalDev: true,
+			},
+		},
+	}
+	_ = u
+	if err := conn.SaveConnectionsFile(filepath.Join(httliDir, "connections.json"), cf); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(work, ".env"), []byte("CID=my-id\nCSEC=my-super-client-secret\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	ws, err := workspace.Resolve(workspace.ResolveOptions{WorkspaceFlag: work, HomeDir: home})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	policy := DefaultCLISecurityPolicy(domain.RoleOwner)
+	scope := runtime.NewEnvScope(policy, runtime.WithEnvWorkDir(work))
+	if err := scope.LoadDotEnv(""); err != nil {
+		t.Fatal(err)
+	}
+	rtCtx := runtime.NewContext(
+		runtime.WithStdout(&stdout),
+		runtime.WithStderr(&stderr),
+		runtime.WithEnv(scope),
+		runtime.WithPolicy(policy),
+		runtime.WithWorkspaceID(ws.ID),
+		runtime.WithWorkDir(work),
+	)
+
+	cfg := &config.Config{
+		Method:    "GET",
+		URL:       "@api/v1/items",
+		NoHistory: true,
+		Timeout:   5 * time.Second,
+	}
+	outcome, err := ExecuteCLIRequest(context.Background(), rtCtx, cfg, CLIExecuteOptions{Workspace: ws})
+	if err != nil {
+		t.Fatalf("ExecuteCLIRequest failed: %v\nstderr=%s", err, stderr.String())
+	}
+	if outcome.ExitCode != 0 || outcome.Resp == nil || outcome.Resp.StatusCode != 200 {
+		t.Fatalf("unexpected outcome: %+v stderr=%s", outcome, stderr.String())
+	}
+	if tokenCalls.Load() != 1 {
+		t.Fatalf("expected 1 oauth token call, got %d", tokenCalls.Load())
+	}
+	if !strings.Contains(stderr.String(), "[conn: api (default) -> "+srv.URL+"]") {
+		t.Fatalf("expected origin log in stderr, got: %s", stderr.String())
+	}
+	if strings.Contains(stdout.String(), "fresh-tok-1") || strings.Contains(stdout.String(), "my-super-client-secret") {
+		t.Fatalf("stdout leaked secret/token:\n%s", stdout.String())
+	}
+}
+
+var _ netip.Prefix

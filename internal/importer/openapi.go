@@ -29,12 +29,12 @@ type OpenAPIOptions struct {
 }
 
 type openAPIDocument struct {
-	OpenAPI    string                       `yaml:"openapi" json:"openapi"`
-	Info       openAPIInfo                  `yaml:"info" json:"info"`
-	Servers    []openAPIServer              `yaml:"servers" json:"servers"`
-	Paths      map[string]openAPIPathItem   `yaml:"paths" json:"paths"`
-	Components openAPIComponents            `yaml:"components" json:"components"`
-	Security   []map[string][]string        `yaml:"security" json:"security"`
+	OpenAPI    string                     `yaml:"openapi" json:"openapi"`
+	Info       openAPIInfo                `yaml:"info" json:"info"`
+	Servers    []openAPIServer            `yaml:"servers" json:"servers"`
+	Paths      map[string]openAPIPathItem `yaml:"paths" json:"paths"`
+	Components openAPIComponents          `yaml:"components" json:"components"`
+	Security   []map[string][]string      `yaml:"security" json:"security"`
 }
 
 type openAPIInfo struct {
@@ -56,16 +56,16 @@ type openAPIServerVariable struct {
 }
 
 type openAPIPathItem struct {
-	Ref        string              `yaml:"$ref" json:"$ref"`
-	Parameters []openAPIParameter  `yaml:"parameters" json:"parameters"`
-	Get        *openAPIOperation   `yaml:"get" json:"get"`
-	Post       *openAPIOperation   `yaml:"post" json:"post"`
-	Put        *openAPIOperation   `yaml:"put" json:"put"`
-	Patch      *openAPIOperation   `yaml:"patch" json:"patch"`
-	Delete     *openAPIOperation   `yaml:"delete" json:"delete"`
-	Head       *openAPIOperation   `yaml:"head" json:"head"`
-	Options    *openAPIOperation   `yaml:"options" json:"options"`
-	Trace      *openAPIOperation   `yaml:"trace" json:"trace"`
+	Ref        string             `yaml:"$ref" json:"$ref"`
+	Parameters []openAPIParameter `yaml:"parameters" json:"parameters"`
+	Get        *openAPIOperation  `yaml:"get" json:"get"`
+	Post       *openAPIOperation  `yaml:"post" json:"post"`
+	Put        *openAPIOperation  `yaml:"put" json:"put"`
+	Patch      *openAPIOperation  `yaml:"patch" json:"patch"`
+	Delete     *openAPIOperation  `yaml:"delete" json:"delete"`
+	Head       *openAPIOperation  `yaml:"head" json:"head"`
+	Options    *openAPIOperation  `yaml:"options" json:"options"`
+	Trace      *openAPIOperation  `yaml:"trace" json:"trace"`
 }
 
 func (p *openAPIPathItem) operation(method string) *openAPIOperation {
@@ -92,16 +92,16 @@ func (p *openAPIPathItem) operation(method string) *openAPIOperation {
 }
 
 type openAPIOperation struct {
-	Tags        []string                    `yaml:"tags" json:"tags"`
-	Summary     string                      `yaml:"summary" json:"summary"`
-	Description string                      `yaml:"description" json:"description"`
-	OperationID string                      `yaml:"operationId" json:"operationId"`
-	Parameters  []openAPIParameter          `yaml:"parameters" json:"parameters"`
-	RequestBody *openAPIRequestBody         `yaml:"requestBody" json:"requestBody"`
-	Responses   map[string]openAPIResponse  `yaml:"responses" json:"responses"`
-	Deprecated  bool                        `yaml:"deprecated" json:"deprecated"`
-	Security    []map[string][]string       `yaml:"security" json:"security"`
-	HasSecurity bool                        `yaml:"-" json:"-"`
+	Tags        []string                   `yaml:"tags" json:"tags"`
+	Summary     string                     `yaml:"summary" json:"summary"`
+	Description string                     `yaml:"description" json:"description"`
+	OperationID string                     `yaml:"operationId" json:"operationId"`
+	Parameters  []openAPIParameter         `yaml:"parameters" json:"parameters"`
+	RequestBody *openAPIRequestBody        `yaml:"requestBody" json:"requestBody"`
+	Responses   map[string]openAPIResponse `yaml:"responses" json:"responses"`
+	Deprecated  bool                       `yaml:"deprecated" json:"deprecated"`
+	Security    []map[string][]string      `yaml:"security" json:"security"`
+	HasSecurity bool                       `yaml:"-" json:"-"`
 }
 
 type openAPIParameter struct {
@@ -190,14 +190,14 @@ type openAPIComponents struct {
 }
 
 type openAPISecurityScheme struct {
-	Ref          string               `yaml:"$ref" json:"$ref"`
-	Type         string               `yaml:"type" json:"type"`
-	Description  string               `yaml:"description" json:"description"`
-	Name         string               `yaml:"name" json:"name"`
-	In           string               `yaml:"in" json:"in"`
-	Scheme       string               `yaml:"scheme" json:"scheme"`
-	BearerFormat string               `yaml:"bearerFormat" json:"bearerFormat"`
-	Flows        *openAPIOAuthFlows   `yaml:"flows" json:"flows"`
+	Ref          string             `yaml:"$ref" json:"$ref"`
+	Type         string             `yaml:"type" json:"type"`
+	Description  string             `yaml:"description" json:"description"`
+	Name         string             `yaml:"name" json:"name"`
+	In           string             `yaml:"in" json:"in"`
+	Scheme       string             `yaml:"scheme" json:"scheme"`
+	BearerFormat string             `yaml:"bearerFormat" json:"bearerFormat"`
+	Flows        *openAPIOAuthFlows `yaml:"flows" json:"flows"`
 }
 
 type openAPIOAuthFlows struct {
@@ -421,6 +421,7 @@ func buildOpenAPIConnections(
 			cp.Match.ExactOrigins = []string{origin}
 			cp.Match.Hosts = []string{host}
 			cp.AllowedHosts = host
+			cp.AllowLocalDev = isLoopbackHTTPURL(u)
 			if cleanPath := strings.TrimRight(u.Path, "/"); cleanPath != "" {
 				cp.Match.PathPrefixes = []string{cleanPath}
 			}

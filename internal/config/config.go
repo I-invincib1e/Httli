@@ -40,6 +40,7 @@ type Config struct {
 	Usage            string
 	ReadOnly         bool
 	AllowedHosts     string
+	Conn             string // Explicit --conn <name> profile or saved RequestData.Connection
 
 	// Output control flags
 	Format   string // "json" for structured output, "" for pretty
@@ -176,6 +177,9 @@ func (c *Config) ApplyOverrides(runCfg *Config) {
 		if runCfg.HasFlag("allow-hosts") {
 			c.AllowedHosts = runCfg.AllowedHosts
 		}
+		if runCfg.HasFlag("conn") {
+			c.Conn = runCfg.Conn
+		}
 		if runCfg.HasFlag("shape") {
 			c.Shape = runCfg.Shape
 		}
@@ -269,6 +273,9 @@ func (c *Config) ApplyOverrides(runCfg *Config) {
 	if runCfg.AllowedHosts != "" {
 		c.AllowedHosts = runCfg.AllowedHosts
 	}
+	if runCfg.Conn != "" {
+		c.Conn = runCfg.Conn
+	}
 	if runCfg.MaxBytes > 0 {
 		c.MaxBytes = runCfg.MaxBytes
 	}
@@ -337,7 +344,7 @@ func ParseFlagsNoEnv(args []string) (*Config, error) {
 
 func parseFlagsWithOptions(args []string, loadEnv bool) (*Config, error) {
 	var method, url, body, bodyFile, bearerToken, basicAuth, outputFile, env, cacert string
-	var format, extract, allowHosts, usage string
+	var format, extract, allowHosts, usage, connName string
 	var headerFlags, assertFlags, captureFlags stringSliceFlag
 	var timeout, idleTimeout time.Duration
 	var retry, retryDelay, maxBytes, order int
@@ -396,6 +403,7 @@ func parseFlagsWithOptions(args []string, loadEnv bool) (*Config, error) {
 	fs.StringVar(&usage, "usage", "", "Extract token usage preset (openai, anthropic, ollama, gemini) or .in,.out JSON paths")
 	fs.BoolVar(&readOnly, "read-only", false, "Only permit GET, HEAD, and OPTIONS requests")
 	fs.StringVar(&allowHosts, "allow-hosts", "", "Comma-separated allowed host patterns (overrides HTTLI_ALLOWED_HOSTS)")
+	fs.StringVar(&connName, "conn", "", "Apply a named connection profile from .httli/connections.json")
 
 	// Output control flags
 	fs.StringVar(&format, "format", "", "Output format: 'json' for structured output")
@@ -526,6 +534,7 @@ func parseFlagsWithOptions(args []string, loadEnv bool) (*Config, error) {
 		Usage:            usage,
 		ReadOnly:         readOnly,
 		AllowedHosts:     allowHosts,
+		Conn:             connName,
 		Format:           format,
 		Fail:             fail,
 		FailFast:         failFast,
@@ -561,6 +570,7 @@ func IsValueFlag(flag string) bool {
 		"--idle-timeout",
 		"--usage",
 		"--allow-hosts",
+		"--conn",
 		"--format",
 		"-x", "--extract",
 		"--max-bytes",
@@ -603,7 +613,7 @@ func SplitPositionalAndFlags(args []string) (string, []string) {
 
 // Validate checks if the configuration is valid
 func (c *Config) Validate() error {
-	if c.URL == "" {
+	if strings.TrimSpace(c.URL) == "" && strings.TrimSpace(c.Conn) == "" {
 		return fmt.Errorf("URL is required")
 	}
 	if c.Format != "" && c.Format != "json" {
@@ -712,6 +722,7 @@ func PrintRequestFlags(w io.Writer) {
 	fmt.Fprintf(w, "  -b, --bearer <TOKEN>      Bearer token\n")
 	fmt.Fprintf(w, "  -a, --auth <user:pass>    Basic authentication\n")
 	fmt.Fprintf(w, "  -e, --env <NAME>          Environment name (loads .env.<name>)\n")
+	fmt.Fprintf(w, "      --conn <NAME>         Apply named connection profile from .httli/connections.json\n")
 	fmt.Fprintf(w, "  -t, --timeout <DUR>       Total request timeout (default: 30s)\n")
 	fmt.Fprintf(w, "  -L, --follow              Follow HTTP redirects\n")
 	fmt.Fprintf(w, "  -k, --insecure            Skip TLS certificate verification\n")
@@ -752,18 +763,32 @@ func PrintRequestFlags(w io.Writer) {
 }
 
 func PrintUsage() {
-	fmt.Fprintf(os.Stderr, "Httli - A single Go binary HTTP client and developer workflow CLI\n\n")
-	fmt.Fprintf(os.Stderr, "Usage:\n")
-	fmt.Fprintf(os.Stderr, "  httli [flags]                         Quick request mode\n")
-	fmt.Fprintf(os.Stderr, "  httli request send [flags]            Send a request\n")
-	fmt.Fprintf(os.Stderr, "  httli collection [command] [flags]    Manage saved requests\n")
-	fmt.Fprintf(os.Stderr, "  httli import-curl <name> [\"curl...\"]  Save curl command with {{VAR}} placeholders\n")
-	fmt.Fprintf(os.Stderr, "  httli diff <targetA> [targetB]        Compare endpoints or environments\n")
-	fmt.Fprintf(os.Stderr, "  httli history                         View request history\n")
-	fmt.Fprintf(os.Stderr, "  httli rerun <index> [flags]           Re-execute from history\n")
-	fmt.Fprintf(os.Stderr, "  httli env list                        Show loaded environment\n")
-	fmt.Fprintf(os.Stderr, "  httli completion <shell>              Generate shell completions\n")
-	fmt.Fprintf(os.Stderr, "  httli version                         Print version\n\n")
-	PrintRequestFlags(os.Stderr)
-	fmt.Fprintf(os.Stderr, "\nRun 'httli --help' or 'httli <command> --help' for details.\n")
+	PrintUsageTo(os.Stderr)
+}
+
+// PrintUsageTo writes CLI usage help to w.
+func PrintUsageTo(w io.Writer) {
+	if w == nil {
+		w = os.Stderr
+	}
+	fmt.Fprintf(w, "Httli - A single Go binary HTTP client and developer workflow CLI\n\n")
+	fmt.Fprintf(w, "Usage:\n")
+	fmt.Fprintf(w, "  httli [flags]                         Quick request mode (supports @conn/path)\n")
+	fmt.Fprintf(w, "  httli request send [flags]            Send a request\n")
+	fmt.Fprintf(w, "  httli collection [command] [flags]    Manage saved requests\n")
+	fmt.Fprintf(w, "  httli conn [command]                  Manage connection profiles\n")
+	fmt.Fprintf(w, "  httli import [postman|openapi|curl]   Import collections & connections\n")
+	fmt.Fprintf(w, "  httli import-curl <name> [\"curl...\"]  Save curl command with {{VAR}} placeholders\n")
+	fmt.Fprintf(w, "  httli diff <targetA> [targetB]        Compare endpoints or environments\n")
+	fmt.Fprintf(w, "  httli history                         View request history\n")
+	fmt.Fprintf(w, "  httli rerun <index> [flags]           Re-execute from history\n")
+	fmt.Fprintf(w, "  httli env list                        Show loaded environment\n")
+	fmt.Fprintf(w, "  httli mcp [flags]                     Start runner-locked stdio MCP server\n")
+	fmt.Fprintf(w, "  httli serve [flags]                   Start self-hosted multi-user API server\n")
+	fmt.Fprintf(w, "  httli server [command]                Manage server database, users, and workspaces\n")
+	fmt.Fprintf(w, "  httli login [flags]                   Authenticate with an Httli server\n")
+	fmt.Fprintf(w, "  httli completion <shell>              Generate shell completions\n")
+	fmt.Fprintf(w, "  httli version                         Print version\n\n")
+	PrintRequestFlags(w)
+	fmt.Fprintf(w, "\nRun 'httli --help' or 'httli <command> --help' for details.\n")
 }

@@ -180,7 +180,7 @@ func ApplyPrivilegedMutators(cfg *config.Config, policy domain.SecurityPolicy, e
 	if (policy.ReadOnly || cand.ReadOnly) && !config.IsReadOnlyMethod(cand.Method) {
 		return &domain.PolicyError{
 			Code: "READ_ONLY_DENIED",
-			Err:  fmt.Errorf("blocked by read-only policy: method %s is not permitted (allowed: GET, HEAD, OPTIONS)", cand.Method),
+			Err:  fmt.Errorf("blocked by --read-only policy: method %s is not permitted (allowed: GET, HEAD, OPTIONS)", cand.Method),
 		}
 	}
 
@@ -583,6 +583,7 @@ func ConfigFromRequestData(req domain.RequestData) (*config.Config, error) {
 		Assert:          append([]string(nil), req.Assert...),
 		Capture:         append([]string(nil), req.Capture...),
 		Order:           copyIntPtr(req.Order),
+		Conn:            req.Connection,
 		Timeout:         30 * time.Second,
 	}
 	if cfg.Method == "" {

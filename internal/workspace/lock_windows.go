@@ -40,7 +40,7 @@ func unlockFileOS(f *os.File) error {
 }
 
 func renameAtomicOS(tmpPath, dstPath string) error {
-	const maxAttempts = 5
+	const maxAttempts = 16
 	var lastErr error
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		err := os.Rename(tmpPath, dstPath)
@@ -48,10 +48,14 @@ func renameAtomicOS(tmpPath, dstPath string) error {
 			return nil
 		}
 		lastErr = err
-		if !errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
+		if !errors.Is(err, windows.ERROR_SHARING_VIOLATION) && !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
 			return err
 		}
-		time.Sleep(time.Duration(attempt+1) * 5 * time.Millisecond)
+		backoff := time.Duration(attempt+1) * 5 * time.Millisecond
+		if backoff > 25*time.Millisecond {
+			backoff = 25 * time.Millisecond
+		}
+		time.Sleep(backoff)
 	}
 	return lastErr
 }

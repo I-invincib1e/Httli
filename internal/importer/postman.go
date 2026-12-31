@@ -55,12 +55,12 @@ type postmanItem struct {
 }
 
 type postmanRequest struct {
-	Method      string          `json:"method"`
-	Header      postmanHeaders  `json:"header,omitempty"`
-	Body        *postmanBody    `json:"body,omitempty"`
-	URL         *postmanURL     `json:"url,omitempty"`
-	Auth        *postmanAuth    `json:"auth,omitempty"`
-	Description postmanText     `json:"description,omitempty"`
+	Method      string         `json:"method"`
+	Header      postmanHeaders `json:"header,omitempty"`
+	Body        *postmanBody   `json:"body,omitempty"`
+	URL         *postmanURL    `json:"url,omitempty"`
+	Auth        *postmanAuth   `json:"auth,omitempty"`
+	Description postmanText    `json:"description,omitempty"`
 }
 
 func (r *postmanRequest) UnmarshalJSON(data []byte) error {
@@ -256,12 +256,12 @@ func (s *postmanStringList) UnmarshalJSON(data []byte) error {
 }
 
 type postmanAuth struct {
-	Type   string             `json:"type"`
-	Bearer postmanAuthAttrs   `json:"bearer,omitempty"`
-	Basic  postmanAuthAttrs   `json:"basic,omitempty"`
-	APIKey postmanAuthAttrs   `json:"apikey,omitempty"`
-	OAuth2 postmanAuthAttrs   `json:"oauth2,omitempty"`
-	Digest postmanAuthAttrs   `json:"digest,omitempty"`
+	Type   string           `json:"type"`
+	Bearer postmanAuthAttrs `json:"bearer,omitempty"`
+	Basic  postmanAuthAttrs `json:"basic,omitempty"`
+	APIKey postmanAuthAttrs `json:"apikey,omitempty"`
+	OAuth2 postmanAuthAttrs `json:"oauth2,omitempty"`
+	Digest postmanAuthAttrs `json:"digest,omitempty"`
 }
 
 type postmanAuthAttrs []postmanAuthAttr
@@ -946,14 +946,16 @@ func inferPostmanConnections(res *ImportResult, collectionName, preferredName st
 				connName = fmt.Sprintf("%s-%d", slugify(u.Hostname()), i)
 			}
 			originSet[origin] = connName
+			host := strings.ToLower(u.Hostname())
 			cp := domain.ConnectionProfile{
 				Name:    connName,
 				BaseURL: origin,
 				Match: domain.MatchRule{
 					ExactOrigins: []string{origin},
-					Hosts:        []string{strings.ToLower(u.Hostname())},
+					Hosts:        []string{host},
 				},
-				AllowedHosts: strings.ToLower(u.Hostname()),
+				AllowedHosts:  host,
+				AllowLocalDev: isLoopbackHTTPURL(u),
 			}
 			SanitizeConnectionProfile(&cp)
 			res.Connections.Connections[connName] = cp
@@ -963,6 +965,14 @@ func inferPostmanConnections(res *ImportResult, collectionName, preferredName st
 			res.Collection.Requests[name] = rd
 		}
 	}
+}
+
+func isLoopbackHTTPURL(u *url.URL) bool {
+	if u == nil || !strings.EqualFold(u.Scheme, "http") {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	return host == "localhost" || host == "127.0.0.1" || host == "::1" || strings.HasSuffix(host, ".localhost")
 }
 
 func hasHeaderCI(headers map[string]string, name string) bool {

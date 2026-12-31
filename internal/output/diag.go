@@ -122,7 +122,7 @@ func DisplayDiagnosticsReport(w io.Writer, cfg *config.Config, resp *client.Resp
 	fmt.Fprintln(w)
 	fmt.Fprintf(w, "  %-17s %s\n", st.Key.Render("Endpoint:"), st.Value.Render(endpoint))
 	fmt.Fprintf(w, "  %-17s %s\n", st.Key.Render("Protocol:"), st.Value.Render(proto))
-	fmt.Fprintf(w, "  %-17s %s\n", st.Key.Render("HTTP:"), renderStatus(resp.StatusCode, resp.Status))
+	fmt.Fprintf(w, "  %-17s %s\n", st.Key.Render("HTTP:"), renderStatusForWriter(w, resp.StatusCode, resp.Status))
 	fmt.Fprintln(w)
 
 	fmt.Fprintln(w, st.Key.Render("TIMING"))

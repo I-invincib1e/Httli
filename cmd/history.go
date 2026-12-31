@@ -6,8 +6,10 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/I-invincib1e/httli/internal/app"
 	"github.com/I-invincib1e/httli/internal/config"
 	"github.com/I-invincib1e/httli/internal/history"
+	"github.com/I-invincib1e/httli/internal/runtime"
 )
 
 var HistoryCmd = &Command{
@@ -17,48 +19,52 @@ var HistoryCmd = &Command{
 
 The last 50 requests are saved automatically as metadata only (timestamp, method, sanitized URL, status, duration).
 Pass --no-history on any request to skip recording it.`,
-	Run: func(args []string) {
-		cfg, err := config.ParseFlags(args)
+	RunE: func(args []string) error {
+		cfg, err := config.ParseFlagsNoEnv(args)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-			os.Exit(1)
+			return err
 		}
-		history.ListWithFormat(cfg.Format)
-		os.Exit(0)
+		rtCtx, _, err := app.NewCLIRuntime(os.Stdout, os.Stderr, os.Stdin, cfg.Env, app.DefaultCLISecurityPolicy(app.DefaultCLIRole()))
+		if err != nil {
+			return err
+		}
+		history.ListTo(rtCtx.Out(), rtCtx.Err(), cfg.Format)
+		return nil
 	},
 }
 
 var HistoryShowCmd = &Command{
 	Use:   "show",
 	Short: "Show details of a history entry",
-	Run: func(args []string) {
+	RunE: func(args []string) error {
 		if len(args) < 1 {
 			fmt.Fprintf(os.Stderr, "Usage: httli history show <index>\n")
-			os.Exit(1)
+			return runtime.NewExitError(1, nil)
 		}
 		idx, err := strconv.Atoi(args[0])
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error: invalid index %q\n", args[0])
-			os.Exit(1)
+			return fmt.Errorf("invalid index %q", args[0])
 		}
-		if _, err := history.Show(idx); err != nil {
-			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-			os.Exit(1)
+		rtCtx, _, err := app.NewCLIRuntime(os.Stdout, os.Stderr, os.Stdin, "", app.DefaultCLISecurityPolicy(app.DefaultCLIRole()))
+		if err != nil {
+			return err
 		}
-		os.Exit(0)
+		if _, err := history.ShowTo(rtCtx.Out(), idx); err != nil {
+			return err
+		}
+		return nil
 	},
 }
 
 var HistoryClearCmd = &Command{
 	Use:   "clear",
 	Short: "Clear all request history",
-	Run: func(args []string) {
+	RunE: func(args []string) error {
 		if err := history.Clear(); err != nil {
-			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-			os.Exit(1)
+			return err
 		}
 		fmt.Println("History cleared.")
-		os.Exit(0)
+		return nil
 	},
 }
 
@@ -66,28 +72,37 @@ var RerunCmd = &Command{
 	Use:   "rerun",
 	Short: "Re-execute a request from history",
 	Long:  "Re-execute a previous request by its history index number.",
-	Run: func(args []string) {
+	RunE: func(args []string) error {
 		idxArg, flagArgs := config.SplitPositionalAndFlags(args)
 		if idxArg == "" {
 			fmt.Fprintf(os.Stderr, "Usage: httli rerun <index> [flags]\n")
-			os.Exit(1)
+			return runtime.NewExitError(1, nil)
 		}
 		idx, err := strconv.Atoi(idxArg)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error: invalid index %q\n", idxArg)
-			os.Exit(1)
+			return fmt.Errorf("invalid index %q", idxArg)
 		}
 
-		runCfg, err := config.ParseFlags(flagArgs)
+		policy := app.DefaultCLISecurityPolicy(app.DefaultCLIRole())
+		if !policy.AllowLocalFiles {
+			if err := checkLocalFileArgsBlocked(flagArgs); err != nil {
+				return err
+			}
+		}
+
+		runCfg, err := config.ParseFlagsNoEnv(flagArgs)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-			os.Exit(1)
+			return err
 		}
 
 		entry, err := history.Get(idx)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-			os.Exit(1)
+			return err
+		}
+
+		rtCtx, ws, err := app.NewCLIRuntime(os.Stdout, os.Stderr, os.Stdin, runCfg.Env, policy)
+		if err != nil {
+			return err
 		}
 
 		// Restore request metadata from history (headers/body/auth are not stored for security)
@@ -98,9 +113,13 @@ var RerunCmd = &Command{
 			Timeout: 30 * time.Second,
 		}
 
-		// Apply any runtime overrides from flags
-		cfg.ApplyOverrides(runCfg)
-		os.Exit(executeAndRender(cfg))
+		if err := runtime.ApplyConfigOverrides(rtCtx, cfg, runCfg); err != nil {
+			return err
+		}
+		if code := executeAndRenderWithContext(rtCtx, ws, cfg, &app.CLIExecuteOptions{Workspace: ws, ExplicitEnv: runCfg.Env}); code != 0 {
+			return runtime.NewExitError(code, nil)
+		}
+		return nil
 	},
 }
 

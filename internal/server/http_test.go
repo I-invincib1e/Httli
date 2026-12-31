@@ -25,6 +25,7 @@ import (
 
 	"github.com/I-invincib1e/httli/internal/auth"
 	"github.com/I-invincib1e/httli/internal/domain"
+	"github.com/I-invincib1e/httli/internal/redact"
 	"github.com/I-invincib1e/httli/internal/store"
 )
 
@@ -681,4 +682,104 @@ func TestServerConcurrentRequests(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
+}
+
+func TestServerAuthResponsesNotHeuristicallyRedacted(t *testing.T) {
+	ctx := context.Background()
+	b64Key, err := store.GenerateMasterKey()
+	if err != nil {
+		t.Fatalf("GenerateMasterKey: %v", err)
+	}
+	masterKey, err := store.ParseMasterKey(b64Key)
+	if err != nil {
+		t.Fatalf("ParseMasterKey: %v", err)
+	}
+	vault, err := store.NewVault(masterKey)
+	if err != nil {
+		t.Fatalf("NewVault: %v", err)
+	}
+	dir := t.TempDir()
+	realScrubber := redact.NewScrubber(nil)
+	al, err := store.NewAuditLogger(filepath.Join(dir, "audit.jsonl"))
+	if err != nil {
+		t.Fatalf("NewAuditLogger: %v", err)
+	}
+	al.SetScrubber(realScrubber)
+	st, err := store.NewBoltStore(filepath.Join(dir, "httli.db"), vault, al)
+	if err != nil {
+		t.Fatalf("NewBoltStore: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = st.Close()
+		_ = al.Close()
+	})
+	signingKey, err := vault.DeriveSubkey("httli-session-jwt-signing-v1")
+	if err != nil {
+		t.Fatalf("DeriveSubkey: %v", err)
+	}
+	authSvc, err := auth.NewService(auth.Config{
+		Store:      st,
+		SigningKey: signingKey,
+		Argon2: &auth.Argon2Params{
+			Memory: 8 * 1024, Iterations: 1, Parallelism: 1, SaltLength: 16, KeyLength: 32,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	if err := st.CreateWorkspace(ctx, domain.Workspace{ID: "ws_real", Slug: "real", Name: "Real"}); err != nil {
+		t.Fatalf("CreateWorkspace: %v", err)
+	}
+	pwHash, err := authSvc.HashPassword("StrongPassword!1")
+	if err != nil {
+		t.Fatalf("HashPassword: %v", err)
+	}
+	if err := st.CreateUser(ctx, domain.User{
+		ID: "usr_real", Username: "alice", PasswordHash: pwHash, SystemRole: domain.RoleAdmin,
+	}); err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	if err := st.SetEnvMembership(ctx, domain.EnvMembership{
+		WorkspaceID: "ws_real", UserID: "usr_real", EnvName: "*", Role: domain.RoleAdmin,
+	}); err != nil {
+		t.Fatalf("SetEnvMembership: %v", err)
+	}
+	srv, err := NewServer(Config{
+		Store: st, Auth: authSvc, Runner: &mockRunner{}, Scrubber: realScrubber,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	loginRec := doReq(t, srv, http.MethodPost, "/v1/auth/login", "", map[string]string{
+		"username": "alice", "password": "StrongPassword!1",
+	})
+	if loginRec.Code != http.StatusOK {
+		t.Fatalf("login failed: %d %s", loginRec.Code, loginRec.Body.String())
+	}
+	var loginOut auth.LoginResult
+	if err := json.Unmarshal(loginRec.Body.Bytes(), &loginOut); err != nil {
+		t.Fatalf("decode login: %v", err)
+	}
+	if loginOut.AccessToken == "" || strings.Contains(loginOut.AccessToken, "[REDACTED]") {
+		t.Fatalf("expected raw access_token, got %q", loginOut.AccessToken)
+	}
+
+	patRec := doReq(t, srv, http.MethodPost, "/v1/tokens", loginOut.AccessToken, map[string]interface{}{
+		"workspace_id": "ws_real",
+		"name":         "ci",
+		"env_roles":    map[string]string{"dev": "runner"},
+	})
+	if patRec.Code != http.StatusCreated {
+		t.Fatalf("create PAT failed: %d %s", patRec.Code, patRec.Body.String())
+	}
+	var patOut struct {
+		Token string `json:"token"`
+	}
+	if err := json.Unmarshal(patRec.Body.Bytes(), &patOut); err != nil {
+		t.Fatalf("decode PAT: %v", err)
+	}
+	if !strings.HasPrefix(patOut.Token, "httli_pat_") || strings.Contains(patOut.Token, "[REDACTED]") {
+		t.Fatalf("expected raw PAT token, got %q", patOut.Token)
+	}
 }

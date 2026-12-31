@@ -1,0 +1,279 @@
+package cmd
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/I-invincib1e/httli/internal/app"
+	"github.com/I-invincib1e/httli/internal/config"
+	"github.com/I-invincib1e/httli/internal/domain"
+	"github.com/I-invincib1e/httli/internal/runtime"
+	"github.com/I-invincib1e/httli/internal/storage"
+	"github.com/I-invincib1e/httli/internal/workspace"
+)
+
+const remoteCredentialsFile = "remote.json"
+
+type remoteCredentials struct {
+	ServerURL string `json:"server_url"`
+	Token     string `json:"token"`
+	Workspace string `json:"workspace,omitempty"`
+}
+
+type remoteRunFlags struct {
+	Remote    bool
+	ServerURL string
+	Token     string
+	Workspace string
+}
+
+func extractRemoteFlags(args []string) (remoteRunFlags, []string, error) {
+	var out remoteRunFlags
+	rem := make([]string, 0, len(args))
+	stopFlags := false
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if stopFlags {
+			rem = append(rem, a)
+			continue
+		}
+		if a == "--" {
+			stopFlags = true
+			rem = append(rem, a)
+			continue
+		}
+		switch {
+		case a == "--remote":
+			out.Remote = true
+		case strings.HasPrefix(a, "--remote="):
+			v := strings.TrimPrefix(a, "--remote=")
+			out.Remote = v == "" || strings.EqualFold(v, "true") || v == "1"
+		case a == "--server":
+			if i+1 >= len(args) {
+				return out, nil, fmt.Errorf("--server requires a URL")
+			}
+			i++
+			out.ServerURL = strings.TrimSpace(args[i])
+		case strings.HasPrefix(a, "--server="):
+			out.ServerURL = strings.TrimSpace(strings.TrimPrefix(a, "--server="))
+		case a == "--token":
+			if i+1 >= len(args) {
+				return out, nil, fmt.Errorf("--token requires a bearer token or PAT")
+			}
+			i++
+			out.Token = strings.TrimSpace(args[i])
+		case strings.HasPrefix(a, "--token="):
+			out.Token = strings.TrimSpace(strings.TrimPrefix(a, "--token="))
+		case a == "--remote-workspace":
+			if i+1 >= len(args) {
+				return out, nil, fmt.Errorf("--remote-workspace requires a workspace ID or slug")
+			}
+			i++
+			out.Workspace = strings.TrimSpace(args[i])
+		case strings.HasPrefix(a, "--remote-workspace="):
+			out.Workspace = strings.TrimSpace(strings.TrimPrefix(a, "--remote-workspace="))
+		default:
+			rem = append(rem, a)
+		}
+	}
+	return out, rem, nil
+}
+
+var LoginCmd = &Command{
+	Use:   "login",
+	Short: "Authenticate with a self-hosted Httli server",
+	RunE: func(args []string) error {
+		fs := flag.NewFlagSet("httli login", flag.ContinueOnError)
+		serverURL := fs.String("server", "", "Self-hosted Httli server base URL (required)")
+		username := fs.String("username", "", "Username for password login")
+		password := fs.String("password", "", "Password for password login")
+		token := fs.String("token", "", "Personal Access Token (httli_pat_...) to store directly")
+		wsSlug := fs.String("workspace", "", "Default remote workspace ID or slug")
+		if err := fs.Parse(args); err != nil {
+			return err
+		}
+
+		base := strings.TrimRight(strings.TrimSpace(*serverURL), "/")
+		if base == "" {
+			return fmt.Errorf("--server is required")
+		}
+
+		tok := strings.TrimSpace(*token)
+		if tok == "" {
+			if strings.TrimSpace(*username) == "" || *password == "" {
+				return fmt.Errorf("provide --token or both --username and --password")
+			}
+			payload, _ := json.Marshal(map[string]string{
+				"username": strings.TrimSpace(*username),
+				"password": *password,
+			})
+			hc := &http.Client{Timeout: 15 * time.Second}
+			resp, err := hc.Post(base+"/v1/auth/login", "application/json", bytes.NewReader(payload))
+			if err != nil {
+				return fmt.Errorf("login request failed: %w", err)
+			}
+			defer resp.Body.Close()
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+			if resp.StatusCode >= 400 {
+				return fmt.Errorf("login failed (HTTP %d): %s", resp.StatusCode, strings.TrimSpace(string(body)))
+			}
+			var res struct {
+				AccessToken string `json:"access_token"`
+				Token       string `json:"token"`
+			}
+			if err := json.Unmarshal(body, &res); err != nil {
+				return fmt.Errorf("unexpected login response from server")
+			}
+			tok = strings.TrimSpace(res.AccessToken)
+			if tok == "" {
+				tok = strings.TrimSpace(res.Token)
+			}
+			if tok == "" {
+				return fmt.Errorf("unexpected login response from server")
+			}
+		}
+
+		ws, err := storage.ResolveWorkspace()
+		if err != nil {
+			return err
+		}
+		if err := ws.EnsureDirs(); err != nil {
+			return err
+		}
+		creds := remoteCredentials{
+			ServerURL: base,
+			Token:     tok,
+			Workspace: strings.TrimSpace(*wsSlug),
+		}
+		if err := workspace.AtomicWriteJSON(ws.PrivatePath(remoteCredentialsFile), creds); err != nil {
+			return err
+		}
+		fmt.Printf("Logged in to %s (credentials saved with 0600 permissions)\n", base)
+		return nil
+	},
+}
+
+func runRemoteCollectionRequest(fullName string, runCfg *config.Config, remote remoteRunFlags) error {
+	ws, err := storage.ResolveWorkspace()
+	if err != nil {
+		return err
+	}
+	var creds remoteCredentials
+	if data, rErr := workspace.ReadFileLocked(ws.PrivatePath(remoteCredentialsFile)); rErr == nil {
+		_ = json.Unmarshal(data, &creds)
+	}
+	if remote.ServerURL != "" {
+		creds.ServerURL = strings.TrimRight(remote.ServerURL, "/")
+	}
+	if remote.Token != "" {
+		creds.Token = remote.Token
+	}
+	if remote.Workspace != "" {
+		creds.Workspace = remote.Workspace
+	}
+	if creds.ServerURL == "" || creds.Token == "" {
+		return fmt.Errorf("remote server credentials not configured; run 'httli login --server <url>' or pass --server and --token")
+	}
+	if creds.Workspace == "" {
+		creds.Workspace = "default"
+	}
+
+	envName := strings.TrimSpace(runCfg.Env)
+	if envName == "" {
+		return fmt.Errorf("-e/--env is required with --remote")
+	}
+
+	safe, mut := runtime.SplitConfigOverrides(runCfg)
+	// -e/--env selects target env_name for /run, not a mutator override.
+	mut.Env = nil
+	if runtime.HasPrivilegedMutators(&mut) {
+		return &domain.PolicyError{
+			Code: "REMOTE_MUTATOR_DENIED",
+			Err:  fmt.Errorf("privileged mutators cannot be sent in --remote collection runs"),
+		}
+	}
+
+	colID, reqID := app.SplitCollectionRequestName(fullName)
+	reqBody := map[string]interface{}{
+		"collection_id": colID,
+		"request_id":    reqID,
+		"env_name":      envName,
+		"stream":        runCfg.Stream,
+		"overrides":     safe,
+	}
+	rawBody, err := json.Marshal(reqBody)
+	if err != nil {
+		return err
+	}
+
+	endpoint := fmt.Sprintf("%s/v1/workspaces/%s/run", strings.TrimRight(creds.ServerURL, "/"), creds.Workspace)
+	httpReq, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(rawBody))
+	if err != nil {
+		return err
+	}
+	httpReq.Header.Set("Authorization", "Bearer "+creds.Token)
+	httpReq.Header.Set("Content-Type", "application/json")
+	if runCfg.Stream {
+		httpReq.Header.Set("Accept", "text/event-stream")
+	}
+
+	hc := &http.Client{Timeout: runCfg.Timeout}
+	if hc.Timeout <= 0 {
+		hc.Timeout = 30 * time.Second
+	}
+	resp, err := hc.Do(httpReq)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode >= 400 {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		return fmt.Errorf("remote server returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(errBody)))
+	}
+
+	if strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
+		scanner := bufio.NewScanner(resp.Body)
+		scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+		for scanner.Scan() {
+			line := scanner.Text()
+			if strings.HasPrefix(line, "data:") {
+				fmt.Println(strings.TrimSpace(strings.TrimPrefix(line, "data:")))
+			}
+		}
+		return scanner.Err()
+	}
+
+	rawResp, err := io.ReadAll(io.LimitReader(resp.Body, 16*1024*1024))
+	if err != nil {
+		return err
+	}
+	var parsed domain.RunResult
+	if json.Unmarshal(rawResp, &parsed) == nil {
+		if runCfg.Format == "json" {
+			pretty, _ := json.MarshalIndent(parsed, "", "  ")
+			fmt.Println(string(pretty))
+		} else if runCfg.StatusOnly {
+			fmt.Println(parsed.StatusCode)
+		} else if len(parsed.Body) > 0 {
+			fmt.Println(string(parsed.Body))
+		}
+		if runCfg.Fail && parsed.StatusCode >= 400 {
+			return runtime.NewExitError(22, nil)
+		}
+		return nil
+	}
+	fmt.Println(string(rawResp))
+	return nil
+}
+
+func init() {
+	RootCmd.AddCommand(LoginCmd)
+}

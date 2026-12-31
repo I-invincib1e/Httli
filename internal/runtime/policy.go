@@ -92,7 +92,7 @@ func ValidateRuntimePolicy(ctx *Context, cfg *config.Config) error {
 	if (policy.ReadOnly || cfg.ReadOnly) && !config.IsReadOnlyMethod(cfg.Method) {
 		return &domain.PolicyError{
 			Code: "READ_ONLY_DENIED",
-			Err:  fmt.Errorf("blocked by read-only policy: method %s is not permitted (allowed: GET, HEAD, OPTIONS)", cfg.Method),
+			Err:  fmt.Errorf("blocked by --read-only policy: method %s is not permitted (allowed: GET, HEAD, OPTIONS)", cfg.Method),
 		}
 	}
 

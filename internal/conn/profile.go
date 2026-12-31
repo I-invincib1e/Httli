@@ -48,7 +48,7 @@ type ConnectionResolver struct {
 
 // DefaultConnectionsPath returns the active .httli/connections.json path.
 func DefaultConnectionsPath() string {
-	return storage.ResolvePath("connections.json")
+	return storage.ConnectionsPath()
 }
 
 // LoadDefaultConnections loads .httli/connections.json if present, or returns an empty ConnectionsFile.

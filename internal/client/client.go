@@ -14,6 +14,7 @@ import (
 	"mime"
 	"net/http"
 	"net/http/httptrace"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -31,6 +32,7 @@ type Response struct {
 	Status         string
 	Headers        http.Header
 	Body           []byte
+	Truncated      bool
 	Duration       time.Duration
 	ConnectTime    time.Duration
 	HasConnectTime bool
@@ -46,6 +48,44 @@ type Response struct {
 	BytesRead      int64
 	Interrupted    bool
 	StreamDiag     *StreamDiagnostics
+}
+
+// ExecutionOptions configures transport pooling, SSRF dial guard, secret scrubbing, redirects, and timeouts.
+type ExecutionOptions struct {
+	Policy                domain.SecurityPolicy
+	HasPolicy             bool
+	Pool                  *TransportPool
+	Transport             http.RoundTripper
+	TLS                   *domain.TLSProfile
+	ProxyURL              string
+	Resolve               map[string]string
+	StreamCallbacks       *StreamCallbacks
+	Scrubber              domain.SecretScrubber
+	SecretValues          []string
+	CookieJar             http.CookieJar
+	MaxBodyBytes          int64
+	AllowedHosts          string
+	Stderr                io.Writer
+	OnCrossOriginRedirect func(from, to *url.URL)
+}
+
+var defaultPool = NewTransportPool()
+
+// DefaultTransportPool returns the process-wide shared TransportPool used when callers omit Pool.
+func DefaultTransportPool() *TransportPool {
+	return defaultPool
+}
+
+func defaultCLIPolicy() domain.SecurityPolicy {
+	return domain.SecurityPolicy{
+		Mode:                    domain.ModeCLI,
+		Role:                    domain.RoleOwner,
+		AllowPrivilegedMutators: true,
+		AllowLocalFiles:         true,
+		AllowProcessEnv:         true,
+		AllowInsecureTLS:        true,
+		SSRFMode:                domain.SSRFModeOff,
+	}
 }
 
 // buildHeaders clones cfg.Headers and adds authentication headers without mutating cfg.Headers.
@@ -94,40 +134,105 @@ func ExecuteRequest(cfg *config.Config) (*Response, error) {
 // ExecuteRequestWithStream executes an HTTP request and streams incrementally when cb != nil
 // and either cfg.Stream is enabled or the server responds with text/event-stream (status < 400).
 func ExecuteRequestWithStream(ctx context.Context, cfg *config.Config, cb *StreamCallbacks) (*Response, error) {
-	return executeRequestWithTransport(ctx, cfg, cb, http.DefaultTransport)
+	return ExecuteRequestWithOptions(ctx, cfg, ExecutionOptions{StreamCallbacks: cb})
+}
+
+// ExecuteRequestWithOptions executes an HTTP request backed by TransportPool + netguard,
+// hardened redirects, secret scrubbing, and bounded body reads.
+func ExecuteRequestWithOptions(ctx context.Context, cfg *config.Config, opts ExecutionOptions) (*Response, error) {
+	if cfg == nil {
+		return nil, fmt.Errorf("request config is required")
+	}
+	if !opts.HasPolicy {
+		opts.Policy = defaultCLIPolicy()
+		opts.HasPolicy = true
+	}
+	if opts.Pool == nil {
+		opts.Pool = defaultPool
+	}
+	return executeRequestWithOptions(ctx, cfg, opts)
 }
 
 func executeRequestWithTransport(ctx context.Context, cfg *config.Config, cb *StreamCallbacks, baseTransport http.RoundTripper) (*Response, error) {
+	return ExecuteRequestWithOptions(ctx, cfg, ExecutionOptions{
+		StreamCallbacks: cb,
+		Transport:       baseTransport,
+	})
+}
+
+func executeRequestWithOptions(ctx context.Context, cfg *config.Config, opts ExecutionOptions) (*Response, error) {
 	targetURL := normalizeRuntimeURL(cfg.URL)
-	if err := config.CheckRequestPolicy(cfg, targetURL); err != nil {
-		return nil, err
+	policy := opts.Policy
+	allowedHosts := effectiveExecutionAllowedHosts(cfg, opts)
+	if err := checkExecutionPolicy(cfg, policy, allowedHosts, targetURL); err != nil {
+		return nil, scrubClientErr(err, opts.Scrubber)
 	}
 
 	reqHeaders, err := buildHeaders(cfg)
 	if err != nil {
-		return nil, err
+		return nil, scrubClientErr(err, opts.Scrubber)
 	}
 
-	transport := baseTransport
-	if transport == nil {
-		transport = http.DefaultTransport
+	errW := opts.Stderr
+	if errW == nil {
+		errW = os.Stderr
 	}
-	if dt, ok := transport.(*http.Transport); ok {
-		tr := dt.Clone()
-		if cfg.Timeout > 0 {
-			tr.ResponseHeaderTimeout = cfg.Timeout
+	if opts.Scrubber != nil {
+		errW = opts.Scrubber.WrapWriter(errW)
+	}
+
+	transport := opts.Transport
+	if transport != nil {
+		if dt, ok := transport.(*http.Transport); ok {
+			if cfg.Timeout > 0 || cfg.Insecure || strings.TrimSpace(cfg.CACert) != "" {
+				tr := dt.Clone()
+				if cfg.Timeout > 0 {
+					tr.ResponseHeaderTimeout = cfg.Timeout
+				}
+				if err := applyTLSConfig(tr, cfg); err != nil {
+					return nil, scrubClientErr(err, opts.Scrubber)
+				}
+				transport = tr
+			}
+		} else if cfg.Insecure || strings.TrimSpace(cfg.CACert) != "" {
+			return nil, fmt.Errorf("custom TLS settings (-k/--insecure, --cacert) require an *http.Transport")
 		}
-		if err := applyTLSConfig(tr, cfg); err != nil {
-			return nil, err
+	} else {
+		tlsProfile := mergeTLSProfile(opts.TLS, cfg)
+		tr, trErr := opts.Pool.Get(TransportOptions{
+			Policy:   policy,
+			TLS:      tlsProfile,
+			ProxyURL: opts.ProxyURL,
+			Resolve:  opts.Resolve,
+		})
+		if trErr != nil {
+			trErr = formatCACertErr(trErr, cfg.CACert)
+			return nil, scrubClientErr(trErr, opts.Scrubber)
 		}
 		transport = tr
-	} else if cfg.Insecure || strings.TrimSpace(cfg.CACert) != "" {
-		return nil, fmt.Errorf("custom TLS settings (-k/--insecure, --cacert) require an *http.Transport")
 	}
-	allowedHosts := config.EffectiveAllowedHosts(cfg)
+
+	secretVals := collectClientSecrets(cfg, opts.SecretValues)
+	redirectFn := NewCheckRedirect(RedirectPolicy{
+		FollowRedirects:       cfg.FollowRedirects,
+		MaxRedirects:          10,
+		AllowedHosts:          allowedHosts,
+		Role:                  policy.Role,
+		Policy:                &policy,
+		Scrubber:              opts.Scrubber,
+		SecretValues:          secretVals,
+		OnCrossOriginRedirect: opts.OnCrossOriginRedirect,
+	})
 	httpClient := &http.Client{
 		Transport:     transport,
-		CheckRedirect: buildCheckRedirect(cfg, allowedHosts),
+		CheckRedirect: redirectFn,
+		Jar:           opts.CookieJar,
+	}
+
+	cb := opts.StreamCallbacks
+	maxBody := opts.MaxBodyBytes
+	if maxBody <= 0 && policy.MaxBufferedBodyBytes > 0 {
+		maxBody = policy.MaxBufferedBodyBytes
 	}
 
 	// Validate JSON according to effective Content-Type while allowing non-JSON text payloads
@@ -229,8 +334,8 @@ func executeRequestWithTransport(ctx context.Context, cfg *config.Config, cb *St
 
 		if err != nil {
 			cancelAttempt()
-			// Network or policy error — sanitize URL credentials before logging or returning
-			lastErr = config.SanitizeError(err)
+			// Network or policy error — sanitize URL credentials and secrets before logging or returning
+			lastErr = scrubClientErr(err, opts.Scrubber)
 			var policyErr *config.PolicyError
 			var domPolicyErr *domain.PolicyError
 			if errors.As(err, &policyErr) || errors.As(err, &domPolicyErr) {
@@ -242,10 +347,10 @@ func executeRequestWithTransport(ctx context.Context, cfg *config.Config, cb *St
 			if i < retries {
 				delay := calcDelay(baseDelay, i, cfg.RetryBackoff)
 				if cfg.Verbose {
-					fmt.Fprintf(os.Stderr, "  ↻ Retry %d/%d in %s (network error: %v)\n", i+1, retries, delay, lastErr)
+					fmt.Fprintf(errW, "  ↻ Retry %d/%d in %s (network error: %v)\n", i+1, retries, delay, lastErr)
 				}
 				if sleepErr := sleepWithContext(ctx, delay); sleepErr != nil {
-					return nil, config.SanitizeError(sleepErr)
+					return nil, scrubClientErr(sleepErr, opts.Scrubber)
 				}
 			}
 			continue
@@ -277,25 +382,47 @@ func executeRequestWithTransport(ctx context.Context, cfg *config.Config, cb *St
 			}
 		}
 
-		// Buffered read: enforce attemptCtx request timeout over the full body transfer.
+		// Buffered read: enforce attemptCtx request timeout and optional MaxBodyBytes cap.
 		stopBodyWatcher := closeBodyOnContextDone(attemptCtx, resp.Body)
-		bodyBytes, errRead := io.ReadAll(resp.Body)
+		var respBodyReader io.Reader = resp.Body
+		isGzip := strings.EqualFold(strings.TrimSpace(resp.Header.Get("Content-Encoding")), "gzip")
+		if maxBody > 0 && !isGzip {
+			respBodyReader = io.LimitReader(resp.Body, maxBody+1)
+		} else if maxBody > 0 && isGzip {
+			// Guard wire read against unbounded compressed bombs while decoding below.
+			wireLimit := maxBody*8 + 64*1024
+			if wireLimit < maxBody+1 {
+				wireLimit = maxBody + 1
+			}
+			respBodyReader = io.LimitReader(resp.Body, wireLimit)
+		}
+		bodyBytes, errRead := io.ReadAll(respBodyReader)
 		stopBodyWatcher()
 		resp.Body.Close() // immediate close, not deferred in loop
 		cancelAttempt()
 		duration := time.Since(start)
 
 		if errRead != nil {
-			return nil, fmt.Errorf("error reading response body: %w", config.SanitizeError(errRead))
+			return nil, fmt.Errorf("error reading response body: %w", scrubClientErr(errRead, opts.Scrubber))
 		}
 
-		if len(bodyBytes) > 0 && !resp.Uncompressed && strings.EqualFold(strings.TrimSpace(resp.Header.Get("Content-Encoding")), "gzip") {
+		if len(bodyBytes) > 0 && !resp.Uncompressed && isGzip {
 			if gzReader, gzErr := gzip.NewReader(bytes.NewReader(bodyBytes)); gzErr == nil {
-				if decoded, readErr := io.ReadAll(gzReader); readErr == nil {
+				var gzSrc io.Reader = gzReader
+				if maxBody > 0 {
+					gzSrc = io.LimitReader(gzReader, maxBody+1)
+				}
+				if decoded, readErr := io.ReadAll(gzSrc); readErr == nil {
 					bodyBytes = decoded
 				}
 				_ = gzReader.Close()
 			}
+		}
+
+		truncated := false
+		if maxBody > 0 && int64(len(bodyBytes)) > maxBody {
+			bodyBytes = bodyBytes[:maxBody]
+			truncated = true
 		}
 
 		if ttfb > duration {
@@ -307,6 +434,7 @@ func executeRequestWithTransport(ctx context.Context, cfg *config.Config, cb *St
 			Status:         resp.Status,
 			Headers:        resp.Header,
 			Body:           bodyBytes,
+			Truncated:      truncated,
 			Duration:       duration,
 			ConnectTime:    connDur,
 			HasConnectTime: hasConn,
@@ -334,10 +462,10 @@ func executeRequestWithTransport(ctx context.Context, cfg *config.Config, cb *St
 				}
 			}
 			if cfg.Verbose {
-				fmt.Fprintf(os.Stderr, "  ↻ Retry %d/%d in %s (%s)\n", i+1, retries, delay, source)
+				fmt.Fprintf(errW, "  ↻ Retry %d/%d in %s (%s)\n", i+1, retries, delay, source)
 			}
 			if sleepErr := sleepWithContext(ctx, delay); sleepErr != nil {
-				return nil, config.SanitizeError(sleepErr)
+				return nil, scrubClientErr(sleepErr, opts.Scrubber)
 			}
 		}
 	}
@@ -490,4 +618,139 @@ func applyTLSConfig(tr *http.Transport, cfg *config.Config) error {
 	}
 	tr.TLSClientConfig = tlsCfg
 	return nil
+}
+
+func scrubClientErr(err error, scrubber domain.SecretScrubber) error {
+	if err == nil {
+		return nil
+	}
+	san := config.SanitizeError(err)
+	if scrubber != nil {
+		return scrubber.ScrubError(san)
+	}
+	return san
+}
+
+func mergeTLSProfile(base *domain.TLSProfile, cfg *config.Config) *domain.TLSProfile {
+	var out domain.TLSProfile
+	hasAny := false
+	if base != nil {
+		out = *base
+		if len(base.CACertPEM) > 0 {
+			out.CACertPEM = append([]byte(nil), base.CACertPEM...)
+		}
+		hasAny = true
+	}
+	if cfg != nil {
+		if strings.TrimSpace(cfg.CACert) != "" {
+			out.CACert = strings.TrimSpace(cfg.CACert)
+			hasAny = true
+		}
+		if cfg.Insecure {
+			out.Insecure = true
+			hasAny = true
+		}
+	}
+	if !hasAny {
+		return nil
+	}
+	return &out
+}
+
+func formatCACertErr(err error, caPath string) error {
+	if err == nil || strings.TrimSpace(caPath) == "" {
+		return err
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "failed to read CA cert") {
+		return fmt.Errorf("failed to read --cacert %w", err)
+	}
+	if strings.Contains(msg, "contains no valid PEM certificates") {
+		return fmt.Errorf("--cacert file %q contains no valid PEM certificates", caPath)
+	}
+	return err
+}
+
+func effectiveExecutionAllowedHostsList(cfg *config.Config, opts ExecutionOptions) []string {
+	var lists []string
+	if v := strings.TrimSpace(opts.Policy.AllowedHosts); v != "" {
+		lists = append(lists, v)
+	}
+	if v := strings.TrimSpace(opts.AllowedHosts); v != "" {
+		lists = append(lists, v)
+	}
+	if cfg != nil && strings.TrimSpace(cfg.AllowedHosts) != "" {
+		lists = append(lists, strings.TrimSpace(cfg.AllowedHosts))
+	}
+	if len(lists) == 0 && opts.Policy.AllowLocalFiles && opts.Policy.AllowProcessEnv {
+		if envList := config.EffectiveAllowedHosts(cfg); envList != "" {
+			lists = append(lists, envList)
+		}
+	}
+	return lists
+}
+
+func effectiveExecutionAllowedHosts(cfg *config.Config, opts ExecutionOptions) string {
+	lists := effectiveExecutionAllowedHostsList(cfg, opts)
+	if len(lists) == 0 {
+		return ""
+	}
+	return lists[0]
+}
+
+func checkExecutionPolicy(cfg *config.Config, policy domain.SecurityPolicy, allowedHosts, targetURL string) error {
+	if (policy.ReadOnly || (cfg != nil && cfg.ReadOnly)) && !config.IsReadOnlyMethod(cfg.Method) {
+		return &domain.PolicyError{
+			Code: "read_only_blocked",
+			Err:  fmt.Errorf("blocked by --read-only: method %s is not permitted (allowed: GET, HEAD, OPTIONS)", cfg.Method),
+		}
+	}
+	for _, list := range []string{policy.AllowedHosts, allowedHosts} {
+		if strings.TrimSpace(list) != "" {
+			if err := checkTargetAllowedByList(targetURL, list); err != nil {
+				return err
+			}
+		}
+	}
+	if cfg != nil && strings.TrimSpace(cfg.AllowedHosts) != "" {
+		if err := checkTargetAllowedByList(targetURL, cfg.AllowedHosts); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func checkTargetAllowedByList(targetURL, allowlist string) error {
+	normalized := strings.TrimSpace(targetURL)
+	if normalized != "" && !strings.Contains(normalized, "://") {
+		normalized = "http://" + normalized
+	}
+	u, err := url.Parse(normalized)
+	if err != nil || u.Host == "" {
+		return &domain.PolicyError{
+			Code: "host_not_allowed",
+			Err:  fmt.Errorf("blocked by host allowlist: unable to determine target host from URL"),
+		}
+	}
+	if err := config.CheckHostAllowed(u.Host, allowlist); err != nil {
+		return &domain.PolicyError{
+			Code: "host_not_allowed",
+			Err:  err,
+		}
+	}
+	return nil
+}
+
+func collectClientSecrets(cfg *config.Config, extra []string) []string {
+	out := make([]string, 0, len(extra)+2)
+	out = append(out, extra...)
+	if cfg != nil {
+		if cfg.BearerToken != "" {
+			out = append(out, cfg.BearerToken)
+		}
+		if cfg.BasicAuth != "" {
+			out = append(out, cfg.BasicAuth)
+		}
+	}
+	return out
 }

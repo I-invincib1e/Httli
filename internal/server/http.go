@@ -368,7 +368,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		RemoteIP:    s.clientIP(r),
 		Outcome:     "success",
 	})
-	s.writeJSON(w, http.StatusOK, res)
+	s.writeJSONRaw(w, http.StatusOK, res)
 }
 
 func (s *Server) handleOIDCLogin(w http.ResponseWriter, r *http.Request) {
@@ -432,7 +432,7 @@ func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 		RemoteIP:    s.clientIP(r),
 		Outcome:     "success",
 	})
-	s.writeJSON(w, http.StatusOK, res)
+	s.writeJSONRaw(w, http.StatusOK, res)
 }
 
 type createTokenHTTPRequest struct {
@@ -509,7 +509,7 @@ func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 		Outcome:      "success",
 		Summary:      map[string]string{"prefix": rec.Prefix, "name": rec.Name},
 	})
-	s.writeJSON(w, http.StatusCreated, map[string]interface{}{
+	s.writeJSONRaw(w, http.StatusCreated, map[string]interface{}{
 		"token":  rawToken,
 		"record": rec,
 	})

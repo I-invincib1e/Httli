@@ -13,11 +13,18 @@ import (
 
 func setupLocalHistoryDir(t *testing.T) string {
 	t.Helper()
-	tmpDir := t.TempDir()
+	root := t.TempDir()
+	tmpDir := filepath.Join(root, "work")
+	homeDir := filepath.Join(root, "home")
 	httliDir := filepath.Join(tmpDir, ".httli")
-	if err := os.MkdirAll(httliDir, 0700); err != nil {
-		t.Fatal(err)
+	for _, d := range []string{httliDir, homeDir} {
+		if err := os.MkdirAll(d, 0700); err != nil {
+			t.Fatal(err)
+		}
 	}
+	t.Setenv("HOME", homeDir)
+	t.Setenv("USERPROFILE", homeDir)
+	t.Setenv("HTTLI_HOME", "")
 	origWD, err := os.Getwd()
 	if err != nil {
 		t.Fatal(err)
@@ -28,7 +35,7 @@ func setupLocalHistoryDir(t *testing.T) string {
 	t.Cleanup(func() {
 		_ = os.Chdir(origWD)
 	})
-	return filepath.Join(httliDir, "history.json")
+	return historyPath()
 }
 
 func TestRecord_MetadataOnlyAndSanitized(t *testing.T) {

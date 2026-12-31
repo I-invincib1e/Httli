@@ -6,9 +6,11 @@ import (
 	"os"
 	"strings"
 
+	"github.com/I-invincib1e/httli/internal/app"
 	"github.com/I-invincib1e/httli/internal/collections"
 	"github.com/I-invincib1e/httli/internal/config"
 	"github.com/I-invincib1e/httli/internal/output"
+	"github.com/I-invincib1e/httli/internal/runtime"
 	"github.com/I-invincib1e/httli/internal/styles"
 )
 
@@ -29,7 +31,7 @@ var CollectionSaveCmd = &Command{
 			fmt.Fprintf(os.Stderr, "Error: missing name\nUsage: httli collection save <name> [options]\n")
 			os.Exit(1)
 		}
-		cfg, err := config.ParseFlags(flagArgs)
+		cfg, err := config.ParseFlagsNoEnv(flagArgs)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 			os.Exit(1)
@@ -54,7 +56,7 @@ var CollectionUpdateCmd = &Command{
 			fmt.Fprintf(os.Stderr, "Error: missing name\nUsage: httli collection update <name> [options]\n")
 			os.Exit(1)
 		}
-		cfg, err := config.ParseFlags(flagArgs)
+		cfg, err := config.ParseFlagsNoEnv(flagArgs)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 			os.Exit(1)
@@ -102,7 +104,7 @@ var CollectionShowCmd = &Command{
 			os.Exit(1)
 		}
 		st := styles.New()
-		output.DisplayRequest(cfg, st)
+		output.DisplayRequestTo(output.DefaultSinks(), cfg, st)
 		os.Exit(0)
 	},
 }
@@ -111,7 +113,7 @@ var CollectionListCmd = &Command{
 	Use:   "list",
 	Short: "List all saved requests",
 	Run: func(args []string) {
-		collections.ListCollections()
+		collections.ListCollectionsTo(os.Stdout)
 		os.Exit(0)
 	},
 }
@@ -120,27 +122,52 @@ var CollectionRunCmd = &Command{
 	Use:              "run",
 	Short:            "Execute a saved collection request",
 	ShowRequestFlags: true,
-	Run: func(args []string) {
-		name, flagArgs := config.SplitPositionalAndFlags(args)
+	RunE: func(args []string) error {
+		remoteOpts, remArgs, rErr := extractRemoteFlags(args)
+		if rErr != nil {
+			return rErr
+		}
+		name, flagArgs := config.SplitPositionalAndFlags(remArgs)
 		if name == "" {
 			fmt.Fprintf(os.Stderr, "Error: missing name\nUsage: httli collection run <name> [flags]\n")
-			os.Exit(1)
+			return runtime.NewExitError(1, nil)
 		}
 
-		runCfg, err := config.ParseFlags(flagArgs)
+		policy := app.DefaultCLISecurityPolicy(app.DefaultCLIRole())
+		if !policy.AllowLocalFiles {
+			if err := checkLocalFileArgsBlocked(flagArgs); err != nil {
+				return err
+			}
+		}
+
+		runCfg, err := config.ParseFlagsNoEnv(flagArgs)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-			os.Exit(1)
+			return err
+		}
+
+		if remoteOpts.Remote {
+			return runRemoteCollectionRequest(name, runCfg, remoteOpts)
 		}
 
 		cfg, err := collections.GetRequest(name)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-			os.Exit(1)
+			return err
 		}
 
-		cfg.ApplyOverrides(runCfg)
-		os.Exit(executeAndRender(cfg))
+		rtCtx, ws, err := app.NewCLIRuntime(os.Stdout, os.Stderr, os.Stdin, runCfg.Env, policy)
+		if err != nil {
+			return err
+		}
+		if err := runtime.ApplyConfigOverrides(rtCtx, cfg, runCfg); err != nil {
+			return err
+		}
+		if code := executeAndRenderWithContext(rtCtx, ws, cfg, &app.CLIExecuteOptions{
+			Workspace:   ws,
+			ExplicitEnv: runCfg.Env,
+		}); code != 0 {
+			return runtime.NewExitError(code, nil)
+		}
+		return nil
 	},
 }
 

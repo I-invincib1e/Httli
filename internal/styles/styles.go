@@ -1,6 +1,7 @@
 package styles
 
 import (
+	"io"
 	"os"
 
 	"github.com/charmbracelet/lipgloss"
@@ -33,15 +34,38 @@ func colorStyle(color string, bold bool, padding ...int) lipgloss.Style {
 	return s
 }
 
-// IsTTY returns true if stdout is a terminal (not piped/redirected)
+// IsTTY returns true if stdout is a terminal (not piped/redirected).
 func IsTTY() bool {
-	return isatty.IsTerminal(os.Stdout.Fd()) || isatty.IsCygwinTerminal(os.Stdout.Fd())
+	return IsWriterTTY(os.Stdout)
 }
 
-// New creates and returns a new Styles instance with all styles initialized.
-// When stdout is not a TTY (piped or redirected), returns plain styles with no ANSI codes.
+// IsWriterTTY reports whether w (or an unwrapped writer beneath it) targets a terminal.
+func IsWriterTTY(w io.Writer) bool {
+	for depth := 0; w != nil && depth < 16; depth++ {
+		if ttyer, ok := w.(interface{ IsTTY() bool }); ok {
+			return ttyer.IsTTY()
+		}
+		if fder, ok := w.(interface{ Fd() uintptr }); ok {
+			fd := fder.Fd()
+			return isatty.IsTerminal(fd) || isatty.IsCygwinTerminal(fd)
+		}
+		unwrapper, ok := w.(interface{ Unwrap() io.Writer })
+		if !ok {
+			break
+		}
+		w = unwrapper.Unwrap()
+	}
+	return false
+}
+
+// New creates and returns a new Styles instance tuned for os.Stdout.
 func New() *Styles {
-	if !IsTTY() {
+	return NewForWriter(os.Stdout)
+}
+
+// NewForWriter creates a Styles instance whose ANSI colors are enabled only when w targets a TTY.
+func NewForWriter(w io.Writer) *Styles {
+	if !IsWriterTTY(w) {
 		// Return zero-value styles — lipgloss renders as plain text
 		return &Styles{
 			Header:  lipgloss.NewStyle(),
@@ -71,10 +95,14 @@ func New() *Styles {
 	}
 }
 
-// StatusColor returns the appropriate color code for a given HTTP status code.
-// Returns empty string when not a TTY so no ANSI codes are emitted.
+// StatusColor returns the appropriate color code for a given HTTP status code on os.Stdout.
 func StatusColor(statusCode int) string {
-	if !IsTTY() {
+	return StatusColorForWriter(statusCode, os.Stdout)
+}
+
+// StatusColorForWriter returns the appropriate color code when w targets a TTY, or "" otherwise.
+func StatusColorForWriter(statusCode int, w io.Writer) string {
+	if !IsWriterTTY(w) {
 		return ""
 	}
 	if statusCode >= 200 && statusCode < 300 {

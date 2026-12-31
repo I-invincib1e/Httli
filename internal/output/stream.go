@@ -14,6 +14,7 @@ import (
 	"github.com/I-invincib1e/httli/internal/client"
 	"github.com/I-invincib1e/httli/internal/config"
 	"github.com/I-invincib1e/httli/internal/styles"
+	"github.com/I-invincib1e/httli/internal/workspace"
 )
 
 // StreamJSONEvent is one emitted record when streaming with --format json.
@@ -153,6 +154,33 @@ func (st *streamTracker) finalize(resp *client.Response) *UsageStats {
 	return st.usage.Finalize(resp)
 }
 
+// StreamUsageTracker tracks per-event usage counters and token extraction across custom stream callbacks.
+type StreamUsageTracker struct {
+	inner *streamTracker
+}
+
+// NewStreamUsageTracker creates a tracker for cfg's --extract / --usage settings.
+func NewStreamUsageTracker(cfg *config.Config) *StreamUsageTracker {
+	return &StreamUsageTracker{inner: newStreamTracker(cfg)}
+}
+
+// Observe inspects one streamed event and reports whether an extracted token was emitted.
+func (t *StreamUsageTracker) Observe(ev client.StreamEvent) bool {
+	if t == nil || t.inner == nil {
+		return false
+	}
+	_, _, hasVal, _ := t.inner.observeEvent(ev)
+	return hasVal
+}
+
+// Finalize computes final usage totals using resp timing metrics.
+func (t *StreamUsageTracker) Finalize(resp *client.Response) *UsageStats {
+	if t == nil || t.inner == nil {
+		return nil
+	}
+	return t.inner.finalize(resp)
+}
+
 // StreamCollector captures streamed events, extracted tokens, usage, and bounded wire bytes
 // headlessly for batch runners (run-all) and response diffing (diff).
 type StreamCollector struct {
@@ -254,8 +282,14 @@ func (sc *StreamCollector) Finalize(resp *client.Response) *UsageStats {
 // ExecuteRequestCollected runs cfg with streaming support enabled headlessly and returns
 // the response, collected stream metadata, extracted token usage, and any execution error.
 func ExecuteRequestCollected(ctx context.Context, cfg *config.Config) (*client.Response, *StreamCollector, *UsageStats, error) {
+	return ExecuteRequestCollectedWithOptions(ctx, cfg, client.ExecutionOptions{})
+}
+
+// ExecuteRequestCollectedWithOptions runs cfg with injected execution options and streaming collector enabled.
+func ExecuteRequestCollectedWithOptions(ctx context.Context, cfg *config.Config, opts client.ExecutionOptions) (*client.Response, *StreamCollector, *UsageStats, error) {
 	sc, cb := NewStreamCollector(cfg)
-	resp, err := client.ExecuteRequestWithStream(ctx, cfg, cb)
+	opts.StreamCallbacks = cb
+	resp, err := client.ExecuteRequestWithOptions(ctx, cfg, opts)
 	if err != nil {
 		if aborted, ok := err.(*client.StreamAbortedError); ok && aborted.Resp != nil {
 			usage := sc.Finalize(aborted.Resp)
@@ -270,6 +304,7 @@ func ExecuteRequestCollected(ctx context.Context, cfg *config.Config) (*client.R
 type StreamRenderer struct {
 	cfg                  *config.Config
 	st                   *styles.Styles
+	sinks                Sinks
 	mode                 client.StreamMode
 	respHeaders          http.Header
 	outFile              *os.File
@@ -279,9 +314,14 @@ type StreamRenderer struct {
 	binaryNoticed        bool
 }
 
-// NewStreamRenderer creates a StreamRenderer for cfg and returns client.StreamCallbacks.
+// NewStreamRenderer creates a StreamRenderer writing to OS stdout/stderr and returns client.StreamCallbacks.
 func NewStreamRenderer(cfg *config.Config, st *styles.Styles) (*StreamRenderer, *client.StreamCallbacks) {
-	sr := &StreamRenderer{cfg: cfg, st: st, tracker: newStreamTracker(cfg)}
+	return NewStreamRendererTo(cfg, st, DefaultSinks())
+}
+
+// NewStreamRendererTo creates a StreamRenderer writing to sinks and returns client.StreamCallbacks.
+func NewStreamRendererTo(cfg *config.Config, st *styles.Styles, sinks Sinks) (*StreamRenderer, *client.StreamCallbacks) {
+	sr := &StreamRenderer{cfg: cfg, st: st, sinks: sinks, tracker: newStreamTracker(cfg)}
 	cb := &client.StreamCallbacks{
 		OnHeaders: sr.onHeaders,
 		OnEvent:   sr.onEvent,
@@ -316,7 +356,7 @@ func (sr *StreamRenderer) handleHeaders(statusCode int, status string, headers h
 
 	var sinks []io.Writer
 	if sr.cfg.OutputFile != "" {
-		f, err := os.Create(sr.cfg.OutputFile)
+		f, err := os.OpenFile(sr.cfg.OutputFile, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, workspace.FilePerm)
 		if err != nil {
 			return nil, fmt.Errorf("error saving file: %w", err)
 		}
@@ -324,17 +364,19 @@ func (sr *StreamRenderer) handleHeaders(statusCode int, status string, headers h
 		sinks = append(sinks, f)
 	}
 
+	outW := sr.sinks.out()
+
 	if sr.cfg.Silent {
 		return multiSink(sinks), nil
 	}
 
 	if sr.cfg.Raw && sr.cfg.Extract == "" {
-		sinks = append(sinks, os.Stdout)
+		sinks = append(sinks, outW)
 		return multiSink(sinks), nil
 	}
 
 	if sr.cfg.StatusOnly {
-		fmt.Printf("%s\n", renderStatus(statusCode, fmt.Sprintf("%d", statusCode)))
+		fmt.Fprintf(outW, "%s\n", renderStatusForWriter(outW, statusCode, fmt.Sprintf("%d", statusCode)))
 		return multiSink(sinks), nil
 	}
 
@@ -343,22 +385,22 @@ func (sr *StreamRenderer) handleHeaders(statusCode int, status string, headers h
 	}
 
 	// Pretty mode header
-	fmt.Println(sr.st.Header.Render("RESPONSE"))
-	fmt.Println()
-	fmt.Printf("%s %s\n", renderStatus(statusCode, "Status:"), renderStatus(statusCode, status))
+	fmt.Fprintln(outW, sr.st.Header.Render("RESPONSE"))
+	fmt.Fprintln(outW)
+	fmt.Fprintf(outW, "%s %s\n", renderStatusForWriter(outW, statusCode, "Status:"), renderStatusForWriter(outW, statusCode, status))
 	if sr.cfg.Verbose {
-		fmt.Printf("%s %s\n", sr.st.Key.Render("TTFB:"), sr.st.Value.Render(ttfbStr))
+		fmt.Fprintf(outW, "%s %s\n", sr.st.Key.Render("TTFB:"), sr.st.Value.Render(ttfbStr))
 	}
 	if sr.cfg.OutputFile != "" {
-		fmt.Printf("%s %s\n", sr.st.Success.Render("Response saved to:"), sr.cfg.OutputFile)
+		fmt.Fprintf(outW, "%s %s\n", sr.st.Success.Render("Response saved to:"), sr.cfg.OutputFile)
 	}
-	fmt.Println()
+	fmt.Fprintln(outW)
 
 	if len(headers) > 0 && sr.cfg.Verbose {
-		printMaskedHeaders(headers, sr.st)
+		printMaskedHeadersTo(outW, headers, sr.st, sr.sinks.Scrubber)
 	}
 
-	fmt.Println(sr.st.Key.Render("Body:"))
+	fmt.Fprintln(outW, sr.st.Key.Render("Body:"))
 	return multiSink(sinks), nil
 }
 
@@ -379,6 +421,9 @@ func (sr *StreamRenderer) onEvent(ev client.StreamEvent) (bool, error) {
 		return hasVal, err
 	}
 
+	outW := sr.sinks.out()
+	errW := sr.sinks.errOut()
+
 	if sr.cfg.Extract != "" {
 		txt, isInline, hasVal, err := sr.tracker.observeEvent(ev)
 		if err != nil {
@@ -388,12 +433,12 @@ func (sr *StreamRenderer) onEvent(ev client.StreamEvent) (bool, error) {
 			return false, nil
 		}
 		if isInline {
-			_, _ = os.Stdout.WriteString(txt)
+			_, _ = io.WriteString(outW, txt)
 			sr.printedInline = true
 			sr.lastEndedWithNewline = txt[len(txt)-1] == '\n'
 			return true, nil
 		}
-		fmt.Println(txt)
+		fmt.Fprintln(outW, txt)
 		return true, nil
 	}
 
@@ -425,7 +470,7 @@ func (sr *StreamRenderer) onEvent(ev client.StreamEvent) (bool, error) {
 		if err != nil {
 			return false, err
 		}
-		fmt.Println(string(line))
+		fmt.Fprintln(outW, string(line))
 		return false, nil
 	}
 
@@ -436,17 +481,17 @@ func (sr *StreamRenderer) onEvent(ev client.StreamEvent) (bool, error) {
 			}
 			if isBinaryResponse(sr.respHeaders, ev.Data) {
 				sr.binaryNoticed = true
-				fmt.Fprintf(os.Stderr, "[binary stream omitted — use -o <file> to save or --raw to write bytes]\n")
+				fmt.Fprintf(errW, "[binary stream omitted — use -o <file> to save or --raw to write bytes]\n")
 				return false, nil
 			}
-			_, _ = os.Stdout.Write(ev.Data)
+			_, _ = outW.Write(ev.Data)
 			return false, nil
 		}
 		trimmed := bytes.TrimSpace(ev.Data)
 		if len(trimmed) == 0 || string(trimmed) == "[DONE]" {
 			return false, nil
 		}
-		fmt.Println(FormatJSON(string(trimmed)))
+		fmt.Fprintln(outW, FormatJSON(string(trimmed)))
 		return false, nil
 	}
 
@@ -455,28 +500,28 @@ func (sr *StreamRenderer) onEvent(ev client.StreamEvent) (bool, error) {
 	case client.StreamModeSSE:
 		trimmed := bytes.TrimSpace(ev.Data)
 		if string(trimmed) == "[DONE]" {
-			fmt.Println(sr.st.Warning.Render("[DONE]"))
+			fmt.Fprintln(outW, sr.st.Warning.Render("[DONE]"))
 			return false, nil
 		}
 		if ev.Event != "" && ev.Event != "message" {
-			fmt.Printf("%s %s\n", sr.st.Key.Render("event:"), sr.st.Method.Render(ev.Event))
+			fmt.Fprintf(outW, "%s %s\n", sr.st.Key.Render("event:"), sr.st.Method.Render(ev.Event))
 		}
 		if len(trimmed) > 0 {
-			fmt.Println(sr.st.Body.Render(FormatJSON(string(ev.Data))))
+			fmt.Fprintln(outW, sr.st.Body.Render(FormatJSON(string(ev.Data))))
 		}
 	case client.StreamModeNDJSON:
-		fmt.Println(sr.st.Body.Render(FormatJSON(string(ev.Data))))
+		fmt.Fprintln(outW, sr.st.Body.Render(FormatJSON(string(ev.Data))))
 	default:
 		if sr.binaryNoticed {
 			return false, nil
 		}
 		if isBinaryResponse(sr.respHeaders, ev.Data) {
 			sr.binaryNoticed = true
-			fmt.Println("  [binary stream omitted — use -o <file> to save or --raw to write bytes]")
+			fmt.Fprintln(outW, "  [binary stream omitted — use -o <file> to save or --raw to write bytes]")
 			return false, nil
 		}
 		if len(ev.Data) > 0 {
-			_, _ = os.Stdout.Write(ev.Data)
+			_, _ = outW.Write(ev.Data)
 			sr.printedInline = true
 			sr.lastEndedWithNewline = ev.Data[len(ev.Data)-1] == '\n'
 		}
@@ -491,7 +536,7 @@ func (sr *StreamRenderer) Close() {
 		sr.outFile = nil
 	}
 	if sr.printedInline && !sr.lastEndedWithNewline {
-		fmt.Println()
+		fmt.Fprintln(sr.sinks.out())
 		sr.lastEndedWithNewline = true
 	}
 }
@@ -506,14 +551,14 @@ func (sr *StreamRenderer) FinishAborted(resp *client.Response, streamErr error) 
 	if sr.cfg.Format == "json" {
 		summary := sr.buildJSONSummary(resp, usageStats)
 		if line, err := marshalCompactJSON(summary); err == nil {
-			fmt.Println(string(line))
+			fmt.Fprintln(sr.sinks.out(), string(line))
 		}
 		return
 	}
 	if sr.cfg.Diag || (resp.StreamDiag != nil && resp.StreamDiag.SawHTML) {
-		targetW := os.Stderr
+		targetW := sr.sinks.errOut()
 		if sr.cfg.Diag && sr.cfg.Extract == "" {
-			targetW = os.Stdout
+			targetW = sr.sinks.out()
 		}
 		DisplayDiagnosticsReport(targetW, sr.cfg, resp, usageStats, streamErr, sr.st)
 	}
@@ -569,6 +614,8 @@ func (sr *StreamRenderer) Finish(resp *client.Response) error {
 	}
 
 	usageStats := sr.UsageStats(resp)
+	outW := sr.sinks.out()
+	errW := sr.sinks.errOut()
 
 	if sr.cfg.Silent || sr.cfg.StatusOnly || (sr.cfg.Raw && sr.cfg.Extract == "") {
 		return nil
@@ -580,27 +627,27 @@ func (sr *StreamRenderer) Finish(resp *client.Response) error {
 		if err != nil {
 			return err
 		}
-		fmt.Println(string(line))
+		fmt.Fprintln(outW, string(line))
 		return nil
 	}
 
 	if sr.cfg.Extract != "" {
 		if sr.printedInline && !sr.lastEndedWithNewline {
-			fmt.Println()
+			fmt.Fprintln(outW)
 		}
 		if sr.cfg.Diag {
-			DisplayDiagnosticsReport(os.Stderr, sr.cfg, resp, usageStats, nil, sr.st)
+			DisplayDiagnosticsReport(errW, sr.cfg, resp, usageStats, nil, sr.st)
 		} else {
-			fmt.Fprintln(os.Stderr, FormatStreamMetrics(resp))
+			fmt.Fprintln(errW, FormatStreamMetrics(resp))
 		}
 		return nil
 	}
 
 	if sr.cfg.Diag {
 		if sr.printedInline && !sr.lastEndedWithNewline {
-			fmt.Println()
+			fmt.Fprintln(outW)
 		}
-		DisplayDiagnosticsReport(os.Stdout, sr.cfg, resp, usageStats, nil, sr.st)
+		DisplayDiagnosticsReport(outW, sr.cfg, resp, usageStats, nil, sr.st)
 		return nil
 	}
 
@@ -609,11 +656,11 @@ func (sr *StreamRenderer) Finish(resp *client.Response) error {
 	}
 
 	if sr.printedInline && !sr.lastEndedWithNewline {
-		fmt.Println()
+		fmt.Fprintln(outW)
 	}
-	fmt.Println()
-	fmt.Println(sr.st.Key.Render(FormatStreamMetrics(resp)))
-	fmt.Println()
+	fmt.Fprintln(outW)
+	fmt.Fprintln(outW, sr.st.Key.Render(FormatStreamMetrics(resp)))
+	fmt.Fprintln(outW)
 	return nil
 }
 

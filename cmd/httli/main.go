@@ -7,5 +7,5 @@ import (
 )
 
 func main() {
-	cmd.Execute(os.Args[1:])
+	os.Exit(cmd.ExecuteWithCode(os.Args[1:]))
 }

@@ -15,11 +15,23 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/I-invincib1e/httli/internal/workspace"
 )
 
 var testBinPath string
 
 func TestMain(m *testing.M) {
+	// Let ports run the same black-box suite against a prebuilt executable.
+	// Resolve it before tests switch to their isolated working directories.
+	if binary := os.Getenv("HTTLI_TEST_BINARY"); binary != "" {
+		path, err := filepath.Abs(binary)
+		if err != nil {
+			panic(err)
+		}
+		testBinPath = path
+		os.Exit(m.Run())
+	}
 	tmpDir, err := os.MkdirTemp("", "httli-cli-test-*")
 	if err != nil {
 		panic(err)
@@ -319,7 +331,17 @@ func TestCLI_History_MetadataOnlyAndNoHistory(t *testing.T) {
 		t.Fatalf("request failed (exit %d): %s", res.ExitCode, res.Stderr)
 	}
 
-	histPath := filepath.Join(workDir, ".httli", "history.json")
+	ws, err := workspace.Resolve(workspace.ResolveOptions{
+		CWD:     workDir,
+		HomeDir: filepath.Join(filepath.Dir(workDir), "home"),
+	})
+	if err != nil {
+		t.Fatalf("resolve workspace: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(workDir, ".httli", "history.json")); !os.IsNotExist(err) {
+		t.Fatalf("history.json should be stored in private user dir, not shared .httli")
+	}
+	histPath := ws.HistoryPath()
 	histBytes, err := os.ReadFile(histPath)
 	if err != nil {
 		t.Fatalf("expected history.json: %v", err)

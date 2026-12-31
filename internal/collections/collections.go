@@ -1,15 +1,20 @@
 package collections
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/I-invincib1e/httli/internal/config"
+	"github.com/I-invincib1e/httli/internal/domain"
 	"github.com/I-invincib1e/httli/internal/storage"
+	"github.com/I-invincib1e/httli/internal/workspace"
 )
 
 type Storage struct {
@@ -41,47 +46,79 @@ type RequestData struct {
 	Capture         []string          `json:"capture,omitempty"`
 	Order           *int              `json:"order,omitempty"`
 	Description     string            `json:"description,omitempty"`
+	Connection      string            `json:"connection,omitempty"`
 	CreatedAt       string            `json:"created_at,omitempty"`
 	UpdatedAt       string            `json:"updated_at,omitempty"`
 }
 
-// storagePath returns the resolved path (project-local or global)
+// storagePath returns the resolved collections.json path.
 func storagePath() string {
-	return storage.ResolvePath("collections.json")
+	return storage.CollectionsPath()
 }
 
-// InitStorage ensures the storage directory and file exist
+// InitStorage ensures the storage directory and file exist with 0700/0600 permissions.
 func InitStorage() error {
 	path := storagePath()
 	if err := storage.EnsureDir(path); err != nil {
 		return err
 	}
-	if _, err := os.Stat(path); os.IsNotExist(err) {
+	return workspace.UpdateFileLocked(path, func(existing []byte) ([]byte, error) {
+		if len(bytes.TrimSpace(existing)) > 0 {
+			return existing, nil
+		}
 		initial := Storage{Requests: make(map[string]RequestData)}
-		return saveStorage(initial)
-	}
-	return nil
+		data, err := json.MarshalIndent(initial, "", "  ")
+		if err != nil {
+			return nil, err
+		}
+		return append(data, '\n'), nil
+	})
 }
 
-func loadStorage() (Storage, error) {
+func decodeStorageBytes(data []byte) (Storage, error) {
 	var s Storage
-	data, err := os.ReadFile(storagePath())
-	if err != nil {
-		return s, err
+	if len(bytes.TrimSpace(data)) == 0 {
+		s.Requests = make(map[string]RequestData)
+		return s, nil
 	}
-	err = json.Unmarshal(data, &s)
+	err := json.Unmarshal(data, &s)
 	if s.Requests == nil {
 		s.Requests = make(map[string]RequestData)
 	}
 	return s, err
 }
 
-func saveStorage(s Storage) error {
+func loadStorage() (Storage, error) {
+	data, err := workspace.ReadFileLocked(storagePath())
+	if err != nil {
+		return Storage{}, err
+	}
+	return decodeStorageBytes(data)
+}
+
+func encodeStorage(s Storage) ([]byte, error) {
 	data, err := json.MarshalIndent(s, "", "  ")
 	if err != nil {
+		return nil, err
+	}
+	return append(data, '\n'), nil
+}
+
+func updateStorage(fn func(s *Storage) error) error {
+	path := storagePath()
+	if err := storage.EnsureDir(path); err != nil {
 		return err
 	}
-	return os.WriteFile(storagePath(), data, 0644)
+	return workspace.UpdateFileLocked(path, func(existing []byte) ([]byte, error) {
+		s, err := decodeStorageBytes(existing)
+		if err != nil {
+			return nil, err
+		}
+		if err := fn(&s); err != nil {
+			return nil, err
+		}
+		return encodeStorage(s)
+	})
 }
 
 func normalizeName(name string) (string, error) {
@@ -120,6 +157,7 @@ func configToRequestData(cfg *config.Config) RequestData {
 		Assert:          append([]string(nil), cfg.Assert...),
 		Capture:         append([]string(nil), cfg.Capture...),
 		Order:           copyIntPtr(cfg.Order),
+		Connection:      cfg.Conn,
 	}
 	if cfg.Timeout > 0 {
 		rd.TimeoutStr = cfg.Timeout.String()
@@ -151,6 +189,7 @@ func requestDataToConfig(req RequestData) *config.Config {
 		Assert:          append([]string(nil), req.Assert...),
 		Capture:         append([]string(nil), req.Capture...),
 		Order:           copyIntPtr(req.Order),
+		Conn:            req.Connection,
 		Timeout:         30 * time.Second, // safe default
 	}
 	// Parse stored timeout string (e.g. "10s", "1m")
@@ -273,22 +312,16 @@ func SaveRequest(rawName string, cfg *config.Config) error {
 	if err := ValidateNoLiteralSecrets(rd); err != nil {
 		return err
 	}
-	if err := InitStorage(); err != nil {
-		return err
-	}
-	s, err := loadStorage()
-	if err != nil {
-		return err
-	}
-
-	if exists(s, name) {
-		return fmt.Errorf("request '%s' already exists, use 'update' instead", name)
-	}
-
-	rd.CreatedAt = time.Now().Format(time.RFC3339)
-	rd.UpdatedAt = rd.CreatedAt
-	s.Requests[name] = rd
-	return saveStorage(s)
+	return updateStorage(func(s *Storage) error {
+		if exists(*s, name) {
+			return fmt.Errorf("request '%s' already exists, use 'update' instead", name)
+		}
+		now := time.Now().Format(time.RFC3339)
+		rd.CreatedAt = now
+		rd.UpdatedAt = now
+		s.Requests[name] = rd
+		return nil
+	})
 }
 
 // UpdateRequest updates an existing request in the collection.
@@ -299,37 +332,31 @@ func UpdateRequest(rawName string, cfg *config.Config) error {
 	if err != nil {
 		return err
 	}
-	if err := InitStorage(); err != nil {
-		return err
-	}
-	s, err := loadStorage()
-	if err != nil {
-		return err
-	}
+	return updateStorage(func(s *Storage) error {
+		existing, ok := s.Requests[name]
+		if !ok {
+			return fmt.Errorf("request '%s' not found, use 'save' instead", name)
+		}
 
-	existing, ok := s.Requests[name]
-	if !ok {
-		return fmt.Errorf("request '%s' not found, use 'save' instead", name)
-	}
+		var rd RequestData
+		if len(cfg.SetFlags) > 0 {
+			merged := requestDataToConfig(existing)
+			merged.ApplyOverrides(cfg)
+			rd = configToRequestData(merged)
+		} else {
+			rd = configToRequestData(cfg)
+		}
 
-	var rd RequestData
-	if len(cfg.SetFlags) > 0 {
-		merged := requestDataToConfig(existing)
-		merged.ApplyOverrides(cfg)
-		rd = configToRequestData(merged)
-	} else {
-		rd = configToRequestData(cfg)
-	}
+		if err := ValidateNoLiteralSecrets(rd); err != nil {
+			return err
+		}
 
-	if err := ValidateNoLiteralSecrets(rd); err != nil {
-		return err
-	}
-
-	rd.CreatedAt = existing.CreatedAt     // preserve original creation time
-	rd.Description = existing.Description // preserve description
-	rd.UpdatedAt = time.Now().Format(time.RFC3339)
-	s.Requests[name] = rd
-	return saveStorage(s)
+		rd.CreatedAt = existing.CreatedAt     // preserve original creation time
+		rd.Description = existing.Description // preserve description
+		rd.UpdatedAt = time.Now().Format(time.RFC3339)
+		s.Requests[name] = rd
+		return nil
+	})
 }
 
 // DescribeRequest sets or updates the description for a saved request.
@@ -338,22 +365,16 @@ func DescribeRequest(rawName, description string) error {
 	if err != nil {
 		return err
 	}
-	if err := InitStorage(); err != nil {
-		return err
-	}
-	s, err := loadStorage()
-	if err != nil {
-		return err
-	}
-
-	req, ok := s.Requests[name]
-	if !ok {
-		return fmt.Errorf("request '%s' not found", name)
-	}
-	req.Description = description
-	req.UpdatedAt = time.Now().Format(time.RFC3339)
-	s.Requests[name] = req
-	return saveStorage(s)
+	return updateStorage(func(s *Storage) error {
+		req, ok := s.Requests[name]
+		if !ok {
+			return fmt.Errorf("request '%s' not found", name)
+		}
+		req.Description = description
+		req.UpdatedAt = time.Now().Format(time.RFC3339)
+		s.Requests[name] = req
+		return nil
+	})
 }
 
 // DeleteRequest removes a request from the collection.
@@ -362,20 +383,13 @@ func DeleteRequest(rawName string) error {
 	if err != nil {
 		return err
 	}
-	if err := InitStorage(); err != nil {
-		return err
-	}
-	s, err := loadStorage()
-	if err != nil {
-		return err
-	}
-
-	if !exists(s, name) {
-		return fmt.Errorf("request '%s' not found", name)
-	}
-
-	delete(s.Requests, name)
-	return saveStorage(s)
+	return updateStorage(func(s *Storage) error {
+		if !exists(*s, name) {
+			return fmt.Errorf("request '%s' not found", name)
+		}
+		delete(s.Requests, name)
+		return nil
+	})
 }
 
 // GetRequest retrieves a saved request and builds a Config from it.
@@ -398,11 +412,19 @@ func GetRequest(rawName string) (*config.Config, error) {
 	return requestDataToConfig(req), nil
 }
 
-// ListCollections lists available saved requests, grouped by namespace.
+// ListCollections lists available saved requests, grouped by namespace, to stdout.
 func ListCollections() {
+	ListCollectionsTo(os.Stdout)
+}
+
+// ListCollectionsTo writes saved collections grouped by namespace to w.
+func ListCollectionsTo(w io.Writer) {
+	if w == nil {
+		w = os.Stdout
+	}
 	s, err := loadStorage()
 	if err != nil || len(s.Requests) == 0 {
-		fmt.Println("No collections found. Use 'httli collection save <name> [options]' to create one.")
+		fmt.Fprintln(w, "No collections found. Use 'httli collection save <name> [options]' to create one.")
 		return
 	}
 
@@ -424,7 +446,7 @@ func ListCollections() {
 		}
 	}
 
-	fmt.Println("Saved Requests:")
+	fmt.Fprintln(w, "Saved Requests:")
 
 	for _, name := range ungrouped {
 		req := s.Requests[name]
@@ -436,7 +458,7 @@ func ListCollections() {
 		if req.Description != "" {
 			desc = "  # " + req.Description
 		}
-		fmt.Printf("  - %s [%s %s]%s%s\n", name, req.Method, req.URL, orderTag, desc)
+		fmt.Fprintf(w, "  - %s [%s %s]%s%s\n", name, req.Method, req.URL, orderTag, desc)
 	}
 
 	var prefixes []string
@@ -446,7 +468,7 @@ func ListCollections() {
 	sort.Strings(prefixes)
 
 	for _, prefix := range prefixes {
-		fmt.Printf("\n  %s/\n", prefix)
+		fmt.Fprintf(w, "\n  %s/\n", prefix)
 		for _, name := range groups[prefix] {
 			req := s.Requests[name]
 			shortName := name[len(prefix)+1:]
@@ -458,12 +480,12 @@ func ListCollections() {
 			if req.Description != "" {
 				desc = "  # " + req.Description
 			}
-			fmt.Printf("    - %s [%s %s]%s%s\n", shortName, req.Method, req.URL, orderTag, desc)
+			fmt.Fprintf(w, "    - %s [%s %s]%s%s\n", shortName, req.Method, req.URL, orderTag, desc)
 		}
 	}
 
 	if storage.IsProjectLocal() {
-		fmt.Printf("\n  (project-local: %s)\n", storagePath())
+		fmt.Fprintf(w, "\n  (project-local: %s)\n", storagePath())
 	}
 }
 
@@ -620,7 +642,7 @@ func ExportCollections(path string) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, data, 0644)
+	return workspace.WriteOutputFile(path, append(data, '\n'))
 }
 
 // ImportCollections reads a JSON file and merges into current storage.
@@ -630,6 +652,14 @@ func ExportCollections(path string) error {
 //	"overwrite" — replace existing entries
 //	"skip"      — skip all entries that conflict
 func ImportCollections(path string, mode string) error {
+	return ImportCollectionsTo(os.Stdout, path, mode)
+}
+
+// ImportCollectionsTo reads a JSON file, merges into current storage under a file lock, and reports to w.
+func ImportCollectionsTo(w io.Writer, path string, mode string) error {
+	if w == nil {
+		w = os.Stdout
+	}
 	if err := InitStorage(); err != nil {
 		return err
 	}
@@ -655,34 +685,60 @@ func ImportCollections(path string, mode string) error {
 		}
 	}
 
-	s, err := loadStorage()
-	if err != nil {
-		return err
-	}
-
-	added, skipped, overwritten := 0, 0, 0
-	for name, req := range incoming.Requests {
-		if exists(s, name) {
-			switch mode {
-			case "overwrite":
+	var added, skipped, overwritten int
+	if err := updateStorage(func(s *Storage) error {
+		added, skipped, overwritten = 0, 0, 0
+		for name, req := range incoming.Requests {
+			if exists(*s, name) {
+				switch mode {
+				case "overwrite":
+					s.Requests[name] = req
+					overwritten++
+				case "skip":
+					skipped++
+				default:
+					skipped++
+				}
+			} else {
 				s.Requests[name] = req
-				overwritten++
-			case "skip":
-				// Explicitly skip — do nothing
-				skipped++
-			default: // "merge" — add new, skip conflicts
-				skipped++
+				added++
 			}
-		} else {
-			s.Requests[name] = req
-			added++
 		}
-	}
-
-	if err := saveStorage(s); err != nil {
+		return nil
+	}); err != nil {
 		return err
 	}
 
-	fmt.Printf("Import complete: %d added, %d skipped, %d overwritten\n", added, skipped, overwritten)
+	fmt.Fprintf(w, "Import complete: %d added, %d skipped, %d overwritten\n", added, skipped, overwritten)
 	return nil
+}
+
+// LoadAll returns a snapshot copy of all saved requests under shared lock.
+func LoadAll() (Storage, error) {
+	s, err := loadStorage()
+	if err != nil && errors.Is(err, os.ErrNotExist) {
+		return Storage{Requests: make(map[string]RequestData)}, nil
+	}
+	return s, err
+}
+
+// DecodeDomainStorage parses raw collections.json bytes into domain.CollectionStorage.
+func DecodeDomainStorage(data []byte) (domain.CollectionStorage, error) {
+	var col domain.CollectionStorage
+	if len(bytes.TrimSpace(data)) == 0 {
+		col.Requests = make(map[string]domain.RequestData)
+		return col, nil
+	}
+	if err := json.Unmarshal(data, &col); err != nil {
+		return domain.CollectionStorage{}, err
+	}
+	if col.Requests == nil {
+		col.Requests = make(map[string]domain.RequestData)
+	}
+	return col, nil
+}
+
+// SanitizeTemplateURLForSummary masks literal userinfo or sensitive query parameters in URL templates.
+func SanitizeTemplateURLForSummary(rawURL string) string {
+	return config.MaskURLForDisplay(rawURL)
 }
