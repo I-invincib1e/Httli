@@ -19,6 +19,12 @@
 [AI Agents & MCP](#4-agent-safe-cli--runner-locked-mcp) •
 [Full Reference](docs/REFERENCE.md)
 
+<br />
+
+![Httli Product Demo](assets/demo.gif)
+
+*[Watch full 1080p launch demo with audio (MP4)](assets/demo.mp4)*
+
 </div>
 
 ---
@@ -70,7 +76,7 @@ httli -m POST -u https://localhost:20128/v1/chat/completions --cacert ./router-c
 
 ![Httli Stream Diagnostics](screenshot.png)
 
-*See also: [terminal recording (GIF)](assets/demo.gif) / [MP4](assets/demo.mp4).*
+*See also: [full product demo (GIF)](assets/demo.gif) / [1080p MP4 with audio](assets/demo.mp4).*
 
 - **Protocol-honest metrics:** `TTFB` (response headers), `TTFE` (first framed event, ignoring `: keep-alive` comments), `TTFT` (first non-empty `-x` extracted token), longest stall gap, and `tokens/sec` across `openai`, `anthropic`, `ollama`, `gemini`, or custom JSON paths.
 - **Exact-value secret scrubbing:** Active secrets (plaintext, URL-encoded, and Base64 variants) are redacted from output, headers, errors, SSE frames, and `history.json`.
@@ -115,6 +121,8 @@ httli serve \
   --bootstrap-workspace acme \
   --bootstrap-admin admin:change-me-now
 ```
+
+![Httli Embedded Workbench UI](assets/workbench.png)
 
 - **Embedded Workbench UI (`/`):** Zero-CDN static UI compiled directly into the Go binary (`//go:embed`) with strict CSP (`script-src 'self'`) so QA, PMs, and devs can browse collections, inspect masked vars, run SSE/buffered requests, execute `Run All` suites, and view audit logs (`--no-ui` disables UI routes for API-only deployments).
 - **Per-Environment RBAC (`owner` / `admin` / `editor` / `runner` / `viewer`) + Vault:** Per-workspace DEKs wrapped by `HTTLI_MASTER_KEY` (`XChaCha20-Poly1305`), Argon2id passwords, OIDC PKCE (`S256`), scoped PATs (`httli_pat_...`), HTTP management APIs, and `httli server rotate-kek`.
