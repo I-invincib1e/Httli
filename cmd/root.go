@@ -205,8 +205,7 @@ func ExecuteWithCode(args []string) int {
 	arg := cleanArgs[0]
 
 	if arg == "--version" || arg == "-V" {
-		VersionCmd.Run(cleanArgs[1:])
-		return 0
+		return VersionCmd.ExecuteWithCode(cleanArgs[1:])
 	}
 
 	// Support positional URL directly or @conn/path syntax (never expand bare /path arguments).

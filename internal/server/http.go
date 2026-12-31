@@ -1091,21 +1091,91 @@ type runHTTPRequest struct {
 }
 
 // hasPrivilegedMutators reports whether the caller included any request-altering override
-// (either nested under Mutators or as top-level fields). Runner roles are blocked (403)
-// when any mutator is supplied; domain.Runner always executes immutable saved collection requests
-// carrying only SafeOverrides.
+// (either nested under Mutators or as top-level fields).
 func (r runHTTPRequest) hasPrivilegedMutators() bool {
-	if r.Method != nil || r.URL != nil || len(r.Headers) > 0 || r.Body != nil ||
-		r.AllowedHosts != nil || r.Env != nil || r.Insecure != nil ||
-		r.CACert != nil || r.FollowRedirects != nil || len(r.Capture) > 0 {
-		return true
+	return r.normalizedMutators() != nil
+}
+
+func (r runHTTPRequest) normalizedMutators() *domain.PrivilegedMutators {
+	var out domain.PrivilegedMutators
+	hasAny := false
+
+	merge := func(src *domain.PrivilegedMutators) {
+		if src == nil {
+			return
+		}
+		if src.Method != nil {
+			v := *src.Method
+			out.Method = &v
+			hasAny = true
+		}
+		if src.URL != nil {
+			v := *src.URL
+			out.URL = &v
+			hasAny = true
+		}
+		if len(src.Headers) > 0 {
+			if out.Headers == nil {
+				out.Headers = make(map[string]string, len(src.Headers))
+			}
+			for k, v := range src.Headers {
+				out.Headers[k] = v
+			}
+			hasAny = true
+		}
+		if src.Body != nil {
+			v := *src.Body
+			out.Body = &v
+			hasAny = true
+		}
+		if src.AllowedHosts != nil {
+			v := *src.AllowedHosts
+			out.AllowedHosts = &v
+			hasAny = true
+		}
+		if src.Env != nil {
+			v := *src.Env
+			out.Env = &v
+			hasAny = true
+		}
+		if src.Insecure != nil {
+			v := *src.Insecure
+			out.Insecure = &v
+			hasAny = true
+		}
+		if src.CACert != nil {
+			v := *src.CACert
+			out.CACert = &v
+			hasAny = true
+		}
+		if src.FollowRedirects != nil {
+			v := *src.FollowRedirects
+			out.FollowRedirects = &v
+			hasAny = true
+		}
+		if len(src.Capture) > 0 {
+			out.Capture = append([]string(nil), src.Capture...)
+			hasAny = true
+		}
 	}
-	if m := r.Mutators; m != nil {
-		return m.Method != nil || m.URL != nil || len(m.Headers) > 0 || m.Body != nil ||
-			m.AllowedHosts != nil || m.Env != nil || m.Insecure != nil ||
-			m.CACert != nil || m.FollowRedirects != nil || len(m.Capture) > 0
+
+	merge(r.Mutators)
+	merge(&domain.PrivilegedMutators{
+		Method:          r.Method,
+		URL:             r.URL,
+		Headers:         r.Headers,
+		Body:            r.Body,
+		AllowedHosts:    r.AllowedHosts,
+		Env:             r.Env,
+		Insecure:        r.Insecure,
+		CACert:          r.CACert,
+		FollowRedirects: r.FollowRedirects,
+		Capture:         r.Capture,
+	})
+	if !hasAny {
+		return nil
 	}
-	return false
+	return &out
 }
 
 func (r runHTTPRequest) requestsForbiddenServerFlag() bool {
@@ -1208,6 +1278,26 @@ func (s *Server) handleRun(w http.ResponseWriter, r *http.Request, wsIDOrSlug st
 		return
 	}
 
+	mutators := req.normalizedMutators()
+	if mutators != nil && mutators.Env != nil && strings.TrimSpace(*mutators.Env) != "" &&
+		!strings.EqualFold(strings.TrimSpace(*mutators.Env), req.EnvName) {
+		s.emitAudit(r.Context(), domain.AuditEvent{
+			WorkspaceID:  ws.ID,
+			EnvName:      req.EnvName,
+			ActorUserID:  actor.UserID,
+			ActorTokenID: actor.TokenID,
+			Action:       "run.execute",
+			TargetType:   "request",
+			TargetID:     req.CollectionID + "/" + req.RequestID,
+			StatusCode:   http.StatusForbidden,
+			RemoteIP:     s.clientIP(r),
+			Outcome:      "denied",
+			Summary:      map[string]string{"reason": "cross_env_mutator_forbidden"},
+		})
+		s.writeError(w, http.StatusForbidden, "forbidden", "mutator env override must match authorized env_name")
+		return
+	}
+
 	if s.runner == nil {
 		s.writeError(w, http.StatusServiceUnavailable, "runner_unavailable", "runner is not configured")
 		return
@@ -1222,6 +1312,7 @@ func (s *Server) handleRun(w http.ResponseWriter, r *http.Request, wsIDOrSlug st
 		UserID:       actor.UserID,
 		Stream:       wantStream,
 		Overrides:    req.Overrides,
+		Mutators:     mutators,
 	}
 
 	if !wantStream {

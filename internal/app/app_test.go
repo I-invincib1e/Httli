@@ -626,4 +626,28 @@ func TestCollectionRunner_HardeningRegressions(t *testing.T) {
 	if got := clampNonCLITimeout(domain.SecurityPolicy{Mode: domain.ModeMCP}, 24*time.Hour); got != maxNonCLITimeout {
 		t.Fatalf("expected %v clamp in MCP mode, got %v", maxNonCLITimeout, got)
 	}
+
+	// 5. [R-4] & [R-5] Editor mutators execute cleanly when permitted, but CANNOT reference AdminOnly secrets
+	editorPol := domain.SecurityPolicy{
+		Mode:                    domain.ModeServer,
+		Role:                    domain.RoleEditor,
+		AllowPrivilegedMutators: true,
+		SSRFMode:                domain.SSRFModeOff,
+	}
+	okEdRes, err := runner.RunCollectionRequest(ctx, editorPol, domain.RunRequest{
+		WorkspaceID: ws.ID, CollectionID: "api", RequestID: "data", EnvName: "dev", UserID: "u1",
+		Mutators: &domain.PrivilegedMutators{Headers: map[string]string{"X-Ed": "1"}},
+	})
+	if err != nil || okEdRes.StatusCode != 200 {
+		t.Fatalf("expected editor mutators on non-AdminOnly request to succeed, got res=%+v err=%v", okEdRes, err)
+	}
+
+	exfilURL := srv.URL + "/steal?k={{UNUSED_ADMIN}}"
+	_, err = runner.RunCollectionRequest(ctx, editorPol, domain.RunRequest{
+		WorkspaceID: ws.ID, CollectionID: "api", RequestID: "data", EnvName: "dev", UserID: "u1",
+		Mutators: &domain.PrivilegedMutators{URL: &exfilURL},
+	})
+	if err == nil || !strings.Contains(err.Error(), "admin role required") {
+		t.Fatalf("expected editor mutator referencing AdminOnly secret to be rejected, got: %v", err)
+	}
 }

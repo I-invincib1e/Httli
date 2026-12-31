@@ -26,24 +26,25 @@ var CollectionSaveCmd = &Command{
 	Use:              "save",
 	Short:            "Save a new request (fails if exists)",
 	ShowRequestFlags: true,
-	Run: func(args []string) {
+	RunE: func(args []string) error {
+		if err := requireWorkspaceEditorRole("save collection requests"); err != nil {
+			return err
+		}
 		name, flagArgs := config.SplitPositionalAndFlags(args)
 		if name == "" {
 			fmt.Fprintf(os.Stderr, "Error: missing name\nUsage: httli collection save <name> [options]\n")
-			os.Exit(1)
+			return runtime.NewExitError(1, nil)
 		}
 		cfg, err := config.ParseFlagsNoEnv(flagArgs)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-			os.Exit(1)
+			return err
 		}
 
 		if err := collections.SaveRequest(name, cfg); err != nil {
-			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-			os.Exit(1)
+			return err
 		}
 		fmt.Printf("Successfully saved request '%s'\n", name)
-		os.Exit(0)
+		return nil
 	},
 }
 
@@ -51,71 +52,73 @@ var CollectionUpdateCmd = &Command{
 	Use:              "update",
 	Short:            "Update an existing request",
 	ShowRequestFlags: true,
-	Run: func(args []string) {
+	RunE: func(args []string) error {
+		if err := requireWorkspaceEditorRole("update collection requests"); err != nil {
+			return err
+		}
 		name, flagArgs := config.SplitPositionalAndFlags(args)
 		if name == "" {
 			fmt.Fprintf(os.Stderr, "Error: missing name\nUsage: httli collection update <name> [options]\n")
-			os.Exit(1)
+			return runtime.NewExitError(1, nil)
 		}
 		cfg, err := config.ParseFlagsNoEnv(flagArgs)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-			os.Exit(1)
+			return err
 		}
 
 		if err := collections.UpdateRequest(name, cfg); err != nil {
-			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-			os.Exit(1)
+			return err
 		}
 		fmt.Printf("Successfully updated request '%s'\n", name)
-		os.Exit(0)
+		return nil
 	},
 }
 
 var CollectionDeleteCmd = &Command{
 	Use:   "delete",
 	Short: "Delete a saved request",
-	Run: func(args []string) {
+	RunE: func(args []string) error {
+		if err := requireWorkspaceEditorRole("delete collection requests"); err != nil {
+			return err
+		}
 		if len(args) < 1 {
 			fmt.Fprintf(os.Stderr, "Error: missing name\nUsage: httli collection delete <name>\n")
-			os.Exit(1)
+			return runtime.NewExitError(1, nil)
 		}
 		name := args[0]
 		if err := collections.DeleteRequest(name); err != nil {
-			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-			os.Exit(1)
+			return err
 		}
 		fmt.Printf("Successfully deleted request '%s'\n", name)
-		os.Exit(0)
+		return nil
 	},
 }
 
 var CollectionShowCmd = &Command{
 	Use:   "show",
 	Short: "Display visually formatted saved request",
-	Run: func(args []string) {
+	RunE: func(args []string) error {
 		if len(args) < 1 {
 			fmt.Fprintf(os.Stderr, "Error: missing name\nUsage: httli collection show <name>\n")
-			os.Exit(1)
+			return runtime.NewExitError(1, nil)
 		}
 		name := args[0]
 		cfg, err := collections.GetRequest(name)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-			os.Exit(1)
+			return err
 		}
 		st := styles.New()
 		output.DisplayRequestTo(output.DefaultSinks(), cfg, st)
-		os.Exit(0)
+		return nil
 	},
 }
 
 var CollectionListCmd = &Command{
 	Use:   "list",
 	Short: "List all saved requests",
-	Run: func(args []string) {
+	RunE: func(args []string) error {
 		collections.ListCollectionsTo(os.Stdout)
-		os.Exit(0)
+		return nil
 	},
 }
 
@@ -181,17 +184,16 @@ var CollectionRunCmd = &Command{
 var CollectionExportCmd = &Command{
 	Use:   "export",
 	Short: "Export collections to a JSON file",
-	Run: func(args []string) {
+	RunE: func(args []string) error {
 		if len(args) < 1 {
 			fmt.Fprintf(os.Stderr, "Usage: httli collection export <file.json>\n")
-			os.Exit(1)
+			return runtime.NewExitError(1, nil)
 		}
 		if err := collections.ExportCollections(args[0]); err != nil {
-			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-			os.Exit(1)
+			return err
 		}
 		fmt.Printf("Collections exported to %s\n", args[0])
-		os.Exit(0)
+		return nil
 	},
 }
 
@@ -204,10 +206,13 @@ Conflict modes:
   --merge      (default) Add new, skip existing
   --overwrite  Replace existing entries
   --skip       Skip all conflicts`,
-	Run: func(args []string) {
+	RunE: func(args []string) error {
+		if err := requireWorkspaceEditorRole("import collections"); err != nil {
+			return err
+		}
 		if len(args) < 1 {
 			fmt.Fprintf(os.Stderr, "Usage: httli collection import <file.json> [--overwrite|--skip]\n")
-			os.Exit(1)
+			return runtime.NewExitError(1, nil)
 		}
 		mode := "merge"
 		for _, a := range args[1:] {
@@ -218,11 +223,7 @@ Conflict modes:
 				mode = "skip"
 			}
 		}
-		if err := collections.ImportCollections(args[0], mode); err != nil {
-			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-			os.Exit(1)
-		}
-		os.Exit(0)
+		return collections.ImportCollections(args[0], mode)
 	},
 }
 
@@ -255,20 +256,23 @@ var CollectionImportCurlCmd = &Command{
 Examples:
   httli import-curl auth/login "curl -X POST https://api.example.com/login -H 'Authorization: Bearer secret' -d '{\"password\":\"pw\"}'"
   pbpaste | httli import-curl users/me`,
-	Run: runImportCurlCommand,
+	RunE: runImportCurlCommand,
 }
 
 var ImportCurlCmd = &Command{
 	Use:   "import-curl",
 	Short: "Import a curl command into collections with auto-sanitized secrets",
 	Long:  CollectionImportCurlCmd.Long,
-	Run:   runImportCurlCommand,
+	RunE:  runImportCurlCommand,
 }
 
-func runImportCurlCommand(args []string) {
+func runImportCurlCommand(args []string) error {
+	if err := requireWorkspaceEditorRole("import curl commands"); err != nil {
+		return err
+	}
 	if len(args) < 1 {
 		fmt.Fprintf(os.Stderr, "Usage: httli import-curl <name> [\"curl ...\"] (or pipe curl via stdin)\n")
-		os.Exit(1)
+		return runtime.NewExitError(1, nil)
 	}
 	name := args[0]
 	rawCmd := ""
@@ -277,16 +281,14 @@ func runImportCurlCommand(args []string) {
 	} else {
 		stdinBytes, err := io.ReadAll(os.Stdin)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error reading stdin: %v\n", err)
-			os.Exit(1)
+			return fmt.Errorf("reading stdin: %w", err)
 		}
 		rawCmd = string(stdinBytes)
 	}
 
 	placeholders, err := collections.ImportCurlCommand(name, rawCmd)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-		os.Exit(1)
+		return err
 	}
 
 	fmt.Printf("Successfully imported '%s'\n", name)
@@ -298,7 +300,7 @@ func runImportCurlCommand(args []string) {
 		fmt.Printf("Sanitized credentials into placeholders: %s\n", strings.Join(wrapped, ", "))
 		fmt.Printf("Add values to .env before running: %s\n", strings.Join(placeholders, ", "))
 	}
-	os.Exit(0)
+	return nil
 }
 
 var CollectionSkillCmd = &Command{
@@ -306,18 +308,17 @@ var CollectionSkillCmd = &Command{
 	Short: "Generate a compact markdown cheat-sheet for AI coding agents",
 	Long: `Print a token-efficient markdown reference of saved collections, placeholders, and safe flags
 so AI coding agents can invoke your APIs cleanly without MCP schema overhead.`,
-	Run: func(args []string) {
+	RunE: func(args []string) error {
 		prefix := ""
 		if len(args) > 0 {
 			prefix = args[0]
 		}
 		md, err := collections.BuildSkillMarkdown(prefix)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-			os.Exit(1)
+			return err
 		}
 		fmt.Print(md)
-		os.Exit(0)
+		return nil
 	},
 }
 
@@ -325,18 +326,20 @@ var CollectionDescribeCmd = &Command{
 	Use:   "describe",
 	Short: "Set a description for a saved request",
 	Long:  "Annotate a saved request with a human-readable description shown in 'collection list'.",
-	Run: func(args []string) {
+	RunE: func(args []string) error {
+		if err := requireWorkspaceEditorRole("describe collection requests"); err != nil {
+			return err
+		}
 		if len(args) < 2 {
 			fmt.Fprintf(os.Stderr, "Usage: httli collection describe <name> <description>\n")
-			os.Exit(1)
+			return runtime.NewExitError(1, nil)
 		}
 		name := args[0]
 		description := strings.Join(args[1:], " ")
 		if err := collections.DescribeRequest(name, description); err != nil {
-			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-			os.Exit(1)
+			return err
 		}
 		fmt.Printf("Description set for '%s'\n", name)
-		os.Exit(0)
+		return nil
 	},
 }

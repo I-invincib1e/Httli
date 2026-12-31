@@ -926,3 +926,39 @@ func TestServerFromEnvExternalAuditPathClose(t *testing.T) {
 		t.Fatalf("expected persisted audit log at %s, err=%v", auditPath, err)
 	}
 }
+
+func TestServerRunMutatorsForwardingAndCrossEnvDenied(t *testing.T) {
+	ctx := context.Background()
+	h := newTestHarness(t, nil)
+	_ = h.store.CreateWorkspace(ctx, domain.Workspace{ID: "ws_mut", Slug: "mut", Name: "Mut"})
+	_ = h.store.CreateUser(ctx, domain.User{ID: "usr_ed", Username: "ed", SystemRole: domain.RoleViewer})
+	_ = h.store.SetEnvMembership(ctx, domain.EnvMembership{WorkspaceID: "ws_mut", UserID: "usr_ed", EnvName: "dev", Role: domain.RoleEditor})
+	edJWT, _, err := h.auth.IssueSessionToken(domain.User{ID: "usr_ed", Username: "ed"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	okRec := doReq(t, h.srv, http.MethodPost, "/v1/workspaces/ws_mut/run", edJWT, map[string]interface{}{
+		"collection_id": "api",
+		"request_id":    "echo",
+		"env_name":      "dev",
+		"headers":       map[string]string{"X-Editor-Mut": "yes"},
+	})
+	if okRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK for editor mutators in dev, got %d %s", okRec.Code, okRec.Body.String())
+	}
+	_, runReq := h.runner.snapshot()
+	if runReq.Mutators == nil || runReq.Mutators.Headers["X-Editor-Mut"] != "yes" {
+		t.Fatalf("expected mutators forwarded in RunRequest, got %+v", runReq.Mutators)
+	}
+
+	crossEnvRec := doReq(t, h.srv, http.MethodPost, "/v1/workspaces/ws_mut/run", edJWT, map[string]interface{}{
+		"collection_id": "api",
+		"request_id":    "echo",
+		"env_name":      "dev",
+		"env":           "prod",
+	})
+	if crossEnvRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on cross-env mutator override, got %d %s", crossEnvRec.Code, crossEnvRec.Body.String())
+	}
+}

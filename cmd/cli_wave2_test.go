@@ -677,4 +677,16 @@ func TestCLI_Wave2_ReviewRegressions(t *testing.T) {
 	if len(postMethods) != 2 || postMethods[0] != "POST" || postMethods[1] != "POST" {
 		t.Fatalf("expected POST preserved on zero-flag collection runs, got: %v", postMethods)
 	}
+
+	// 6. [R-6] runner & viewer roles cannot mutate workspace collections or connections
+	for _, role := range []string{"runner", "viewer"} {
+		saveDenied := runCLI(t, workDir, tmpRoot, map[string]string{"HTTLI_ROLE": role}, "col", "save", "api/blocked", "-u", diffSrv.URL+"/a")
+		if saveDenied.ExitCode == 0 {
+			t.Fatalf("expected HTTLI_ROLE=%s to deny col save", role)
+		}
+		connDenied := runCLI(t, workDir, tmpRoot, map[string]string{"HTTLI_ROLE": role}, "conn", "add", "blocked", "--base-url", "https://api.example.com")
+		if connDenied.ExitCode == 0 {
+			t.Fatalf("expected HTTLI_ROLE=%s to deny conn add", role)
+		}
+	}
 }

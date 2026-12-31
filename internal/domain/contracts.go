@@ -82,17 +82,17 @@ type Actor struct {
 
 // SecurityPolicy governs runtime execution boundaries across CLI, MCP, and server modes.
 type SecurityPolicy struct {
-	Mode                   string         `json:"mode"`
-	Role                   string         `json:"role"`
-	AllowPrivilegedMutators bool          `json:"allow_privileged_mutators"`
-	AllowLocalFiles        bool           `json:"allow_local_files"`
-	AllowProcessEnv        bool           `json:"allow_process_env"`
-	AllowInsecureTLS       bool           `json:"allow_insecure_tls"`
-	SSRFMode               string         `json:"ssrf_mode"`
-	AllowedCIDRs           []netip.Prefix `json:"allowed_cidrs,omitempty"`
-	AllowedHosts           string         `json:"allowed_hosts,omitempty"`
-	ReadOnly               bool           `json:"read_only"`
-	MaxBufferedBodyBytes   int64          `json:"max_buffered_body_bytes,omitempty"`
+	Mode                    string         `json:"mode"`
+	Role                    string         `json:"role"`
+	AllowPrivilegedMutators bool           `json:"allow_privileged_mutators"`
+	AllowLocalFiles         bool           `json:"allow_local_files"`
+	AllowProcessEnv         bool           `json:"allow_process_env"`
+	AllowInsecureTLS        bool           `json:"allow_insecure_tls"`
+	SSRFMode                string         `json:"ssrf_mode"`
+	AllowedCIDRs            []netip.Prefix `json:"allowed_cidrs,omitempty"`
+	AllowedHosts            string         `json:"allowed_hosts,omitempty"`
+	ReadOnly                bool           `json:"read_only"`
+	MaxBufferedBodyBytes    int64          `json:"max_buffered_body_bytes,omitempty"`
 }
 
 // SecretScrubber redacts known credential patterns AND exact resolved secret substrings
@@ -377,13 +377,14 @@ type AuditEvent struct {
 
 // RunRequest describes a request to execute a saved collection item under an approved policy.
 type RunRequest struct {
-	WorkspaceID  string         `json:"workspace_id"`
-	CollectionID string         `json:"collection_id"`
-	RequestID    string         `json:"request_id"`
-	EnvName      string         `json:"env_name"`
-	UserID       string         `json:"user_id"`
-	Stream       bool           `json:"stream,omitempty"`
-	Overrides    *SafeOverrides `json:"overrides,omitempty"`
+	WorkspaceID  string              `json:"workspace_id"`
+	CollectionID string              `json:"collection_id"`
+	RequestID    string              `json:"request_id"`
+	EnvName      string              `json:"env_name"`
+	UserID       string              `json:"user_id"`
+	Stream       bool                `json:"stream,omitempty"`
+	Overrides    *SafeOverrides      `json:"overrides,omitempty"`
+	Mutators     *PrivilegedMutators `json:"mutators,omitempty"`
 }
 
 // ExecutionMetrics carries protocol-honest timing and stream diagnostics.

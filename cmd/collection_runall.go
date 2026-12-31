@@ -39,8 +39,11 @@ Examples:
   httli col run-all              # runs everything in resolved order
   httli col run-all auth         # runs auth/*
   httli col run-all --fail-fast  # stop on first error and exit nonzero`,
-	Run: func(args []string) {
-		os.Exit(runCollectionAll(args))
+	RunE: func(args []string) error {
+		if code := runCollectionAll(args); code != 0 {
+			return runtime.NewExitError(code, nil)
+		}
+		return nil
 	},
 }
 

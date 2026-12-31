@@ -67,6 +67,17 @@ var RequestSendCmd = &Command{
 	},
 }
 
+func requireWorkspaceEditorRole(action string) error {
+	role := app.DefaultCLIRole()
+	if strings.EqualFold(role, domain.RoleRunner) || strings.EqualFold(role, domain.RoleViewer) {
+		return &domain.PolicyError{
+			Code: "WORKSPACE_MUTATION_DENIED",
+			Err:  fmt.Errorf("role %s is not permitted to %s", role, action),
+		}
+	}
+	return nil
+}
+
 func checkLocalFileArgsBlocked(args []string) error {
 	for i := 0; i < len(args); i++ {
 		a := args[i]

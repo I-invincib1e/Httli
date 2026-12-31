@@ -251,9 +251,11 @@ func runRemoteCollectionRequest(fullName string, runCfg *config.Config, remote r
 
 	var clientTimeout time.Duration
 	if !runCfg.Stream {
-		clientTimeout = runCfg.Timeout
-		if clientTimeout <= 0 {
-			clientTimeout = 30 * time.Second
+		if runCfg.HasFlag("timeout") && runCfg.Timeout > 0 {
+			clientTimeout = runCfg.Timeout
+		} else {
+			// Match server maxNonCLITimeout (2m) + framing slack so valid saved requests >30s don't abort client-side.
+			clientTimeout = 125 * time.Second
 		}
 	}
 	hc := &http.Client{

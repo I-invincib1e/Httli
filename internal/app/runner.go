@@ -159,15 +159,37 @@ func (r *CollectionRunner) execute(
 		}
 	}
 
+	hasMutators := runtime.HasPrivilegedMutators(req.Mutators)
+	if hasMutators {
+		if policy.Role == domain.RoleRunner || policy.Role == domain.RoleViewer {
+			return nil, &domain.PolicyError{
+				Code: "PRIVILEGED_MUTATOR_DENIED",
+				Err:  fmt.Errorf("privileged mutators are not allowed for role %q", policy.Role),
+			}
+		}
+		if !policy.AllowPrivilegedMutators {
+			return nil, &domain.PolicyError{
+				Code: "PRIVILEGED_MUTATOR_DENIED",
+				Err:  fmt.Errorf("privileged mutators are disabled by security policy"),
+			}
+		}
+	}
+
 	resolver, err := r.loadConnectionResolver(ctx, wsID)
 	if err != nil {
 		return nil, err
 	}
 
-	referencedKeys := collectRunnerReferencedKeys(ctx, r.store, wsID, rd, resolver)
-	envScope, err := r.loadEnvScope(ctx, wsID, envName, req.UserID, policy, referencedKeys)
+	referencedKeys := collectRunnerReferencedKeys(ctx, r.store, wsID, rd, req.Mutators, resolver)
+	rejectAdminOnly := hasMutators && !isAdminOrOwnerRole(policy.Role)
+	envScope, err := r.loadEnvScope(ctx, wsID, envName, req.UserID, policy, referencedKeys, rejectAdminOnly)
 	if err != nil {
 		return nil, err
+	}
+	if hasMutators {
+		if err := runtime.ApplyPrivilegedMutators(cfg, policy, envScope, req.Mutators); err != nil {
+			return nil, err
+		}
 	}
 
 	extraSecrets := collectRequestLiteralSecrets(cfg)
@@ -321,7 +343,8 @@ func (r *CollectionRunner) execute(
 	rtCtx.Scrubber = scrubber
 
 	// Re-verify resolved target origin against ConnectionResolver if URL came from templates.
-	if resolvedConn != nil && strings.Contains(rd.URL, "{{") {
+	hasDynamicURL := strings.Contains(rd.URL, "{{") || (req.Mutators != nil && req.Mutators.URL != nil && strings.Contains(*req.Mutators.URL, "{{"))
+	if resolvedConn != nil && hasDynamicURL {
 		if _, rErr := resolver.Resolve(ctx, conn.ResolveInput{
 			Target:       cfg.URL,
 			ExplicitConn: "",
@@ -659,7 +682,12 @@ func (r *CollectionRunner) refreshConnectionSession(
 	})
 }
 
-func collectRunnerReferencedKeys(ctx context.Context, store RequestStore, wsID string, rd *domain.RequestData, resolver *conn.ConnectionResolver) map[string]struct{} {
+func isAdminOrOwnerRole(role string) bool {
+	r := strings.ToLower(strings.TrimSpace(role))
+	return r == domain.RoleAdmin || r == domain.RoleOwner
+}
+
+func collectRunnerReferencedKeys(ctx context.Context, store RequestStore, wsID string, rd *domain.RequestData, mutators *domain.PrivilegedMutators, resolver *conn.ConnectionResolver) map[string]struct{} {
 	keys := make(map[string]struct{})
 	addReq := func(r *domain.RequestData) {
 		if r == nil {
@@ -674,6 +702,17 @@ func collectRunnerReferencedKeys(ctx context.Context, store RequestStore, wsID s
 		}
 	}
 	addReq(rd)
+	if mutators != nil {
+		if mutators.URL != nil {
+			extractPlaceholders(*mutators.URL, keys)
+		}
+		if mutators.Body != nil {
+			extractPlaceholders(*mutators.Body, keys)
+		}
+		for _, v := range mutators.Headers {
+			extractPlaceholders(v, keys)
+		}
+	}
 	if resolver != nil {
 		for _, sum := range resolver.Summaries() {
 			if prof, ok := resolver.Get(sum.Name); ok {
@@ -699,12 +738,12 @@ func collectRunnerReferencedKeys(ctx context.Context, store RequestStore, wsID s
 	return keys
 }
 
-func (r *CollectionRunner) loadEnvScope(ctx context.Context, wsID, envName, userID string, policy domain.SecurityPolicy, referencedKeys map[string]struct{}) (*runtime.EnvScope, error) {
+func (r *CollectionRunner) loadEnvScope(ctx context.Context, wsID, envName, userID string, policy domain.SecurityPolicy, referencedKeys map[string]struct{}, rejectAdminOnly bool) (*runtime.EnvScope, error) {
 	scope := runtime.NewEnvScope(policy)
 
 	// Load optional workspace defaults ("*") if present cleanly.
 	if defVars, err := r.store.ListEnvVars(ctx, wsID, "*"); err == nil && len(defVars) > 0 {
-		resolvedDef, dErr := r.resolveEnvVarPlaintexts(ctx, wsID, userID, defVars, referencedKeys)
+		resolvedDef, dErr := r.resolveEnvVarPlaintexts(ctx, wsID, userID, defVars, referencedKeys, rejectAdminOnly)
 		if dErr != nil {
 			return nil, dErr
 		}
@@ -718,7 +757,7 @@ func (r *CollectionRunner) loadEnvScope(ctx context.Context, wsID, envName, user
 		}
 		return nil, err
 	}
-	resolved, err := r.resolveEnvVarPlaintexts(ctx, wsID, userID, vars, referencedKeys)
+	resolved, err := r.resolveEnvVarPlaintexts(ctx, wsID, userID, vars, referencedKeys, rejectAdminOnly)
 	if err != nil {
 		return nil, err
 	}
@@ -726,21 +765,29 @@ func (r *CollectionRunner) loadEnvScope(ctx context.Context, wsID, envName, user
 	return scope, nil
 }
 
-func (r *CollectionRunner) resolveEnvVarPlaintexts(ctx context.Context, wsID, userID string, vars []domain.EnvVarRecord, referencedKeys map[string]struct{}) ([]domain.EnvVarRecord, error) {
+func (r *CollectionRunner) resolveEnvVarPlaintexts(ctx context.Context, wsID, userID string, vars []domain.EnvVarRecord, referencedKeys map[string]struct{}, rejectAdminOnly bool) ([]domain.EnvVarRecord, error) {
 	out := make([]domain.EnvVarRecord, 0, len(vars))
 	for _, v := range vars {
 		if v.Scope == domain.ScopeUserOverride && v.OwnerUserID != "" && v.OwnerUserID != userID {
 			continue
 		}
-		if v.IsSecret && v.PlainValue == "" {
-			if referencedKeys != nil {
-				if _, needed := referencedKeys[v.Key]; !needed {
-					continue
-				}
-			}
-			if v.AdminOnly && v.Scope != domain.ScopeShared {
+		if referencedKeys != nil {
+			if _, needed := referencedKeys[v.Key]; !needed {
 				continue
 			}
+		}
+		if v.AdminOnly {
+			if v.Scope != domain.ScopeShared {
+				continue
+			}
+			if rejectAdminOnly {
+				return nil, &domain.PolicyError{
+					Code: "ADMIN_ONLY_SECRET_DENIED",
+					Err:  fmt.Errorf("admin role required to execute request with mutators and admin_only secret %q", v.Key),
+				}
+			}
+		}
+		if v.IsSecret && v.PlainValue == "" {
 			dec, err := r.store.GetEnvVar(ctx, wsID, v.EnvName, v.Scope, v.OwnerUserID, v.Key)
 			if err != nil {
 				return nil, err

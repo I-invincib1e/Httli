@@ -37,8 +37,11 @@ Flags:
   -e, --env <NAME>     Environment name when comparing two distinct targets
   -t, --timeout <DUR>  Request timeout (default: 30s)
   --read-only          Restrict comparison to GET, HEAD, and OPTIONS`,
-	Run: func(args []string) {
-		os.Exit(runDiffCommand(args))
+	RunE: func(args []string) error {
+		if code := runDiffCommand(args); code != 0 {
+			return runtime.NewExitError(code, nil)
+		}
+		return nil
 	},
 }
 

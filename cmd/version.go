@@ -2,7 +2,6 @@ package cmd
 
 import (
 	"fmt"
-	"os"
 	"runtime/debug"
 	"strings"
 )
@@ -41,7 +40,7 @@ func formatVersion(raw string) string {
 var VersionCmd = &Command{
 	Use:   "version",
 	Short: "Print the version of httli",
-	Run: func(args []string) {
+	RunE: func(args []string) error {
 		raw := Version
 		if raw == "" || raw == "dev" {
 			if info, ok := debug.ReadBuildInfo(); ok {
@@ -49,7 +48,7 @@ var VersionCmd = &Command{
 			}
 		}
 		fmt.Println(formatVersion(raw))
-		os.Exit(0)
+		return nil
 	},
 }
 

@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"os"
 	"strings"
+
+	"github.com/I-invincib1e/httli/internal/runtime"
 )
 
 var CompletionCmd = &Command{
@@ -28,10 +30,10 @@ Fish:
 
 PowerShell:
   httli completion powershell | Out-String | Invoke-Expression`,
-	Run: func(args []string) {
+	RunE: func(args []string) error {
 		if len(args) < 1 {
 			fmt.Fprintf(os.Stderr, "Usage: httli completion [bash|zsh|fish|powershell]\n")
-			os.Exit(1)
+			return runtime.NewExitError(1, nil)
 		}
 		shell := args[0]
 		topCmds := collectCommandNames(RootCmd)
@@ -82,9 +84,9 @@ compdef _httli httli
 			}())
 		default:
 			fmt.Fprintf(os.Stderr, "Unsupported shell: %s\nSupported: bash, zsh, fish, powershell\n", shell)
-			os.Exit(1)
+			return runtime.NewExitError(1, nil)
 		}
-		os.Exit(0)
+		return nil
 	},
 }
 

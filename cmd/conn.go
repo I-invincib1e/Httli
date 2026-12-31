@@ -93,6 +93,9 @@ Examples:
   httli conn add prod --base-url https://api.example.com --auth-type bearer --token-ref API_TOKEN
   httli conn add local --base-url http://127.0.0.1:8080 --allow-local-dev --env dev`,
 	RunE: func(args []string) error {
+		if err := requireWorkspaceEditorRole("add or update connection profiles"); err != nil {
+			return err
+		}
 		name, flagArgs := config.SplitPositionalAndFlags(args)
 		if name == "" {
 			return fmt.Errorf("usage: httli conn add <name> --base-url <url> [flags]")
@@ -190,6 +193,9 @@ var ConnDeleteCmd = &Command{
 	Use:   "delete",
 	Short: "Delete a connection profile",
 	RunE: func(args []string) error {
+		if err := requireWorkspaceEditorRole("delete connection profiles"); err != nil {
+			return err
+		}
 		if len(args) < 1 {
 			return fmt.Errorf("usage: httli conn delete <name>")
 		}

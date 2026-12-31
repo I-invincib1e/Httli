@@ -26,6 +26,9 @@ var ImportPostmanCmd = &Command{
 	Use:   "postman",
 	Short: "Import a Postman Collection v2.1 JSON file",
 	RunE: func(args []string) error {
+		if err := requireWorkspaceEditorRole("import Postman collections"); err != nil {
+			return err
+		}
 		pos, flagArgs := config.SplitPositionalAndFlags(args)
 		if pos == "" {
 			return fmt.Errorf("usage: httli import postman <collection.json> [--env <env.json>] [--namespace <ns>] [--conn <name>] [--merge|--overwrite|--replace]")
@@ -80,6 +83,9 @@ var ImportOpenAPICmd = &Command{
 	Use:   "openapi",
 	Short: "Import an OpenAPI 3.0/3.1 YAML or JSON file",
 	RunE: func(args []string) error {
+		if err := requireWorkspaceEditorRole("import OpenAPI specs"); err != nil {
+			return err
+		}
 		pos, flagArgs := config.SplitPositionalAndFlags(args)
 		if pos == "" {
 			return fmt.Errorf("usage: httli import openapi <spec.yaml|json> [--namespace <ns>] [--conn <name>] [--skip-deprecated] [--merge|--overwrite|--replace]")
@@ -118,7 +124,7 @@ var ImportOpenAPICmd = &Command{
 var ImportSubCurlCmd = &Command{
 	Use:   "curl",
 	Short: "Import a curl command with {{VAR}} placeholders",
-	Run:   runImportCurlCommand,
+	RunE:  runImportCurlCommand,
 }
 
 func resolveImportMode(merge, overwrite, replace bool) string {
