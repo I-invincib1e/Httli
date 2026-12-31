@@ -325,7 +325,8 @@ func TestListCollections_FilteringAndScrubbing(t *testing.T) {
 	}
 
 	srv := NewServer(store, &mockRunner{}, &mockScrubber{secrets: []string{secret}}, Options{
-		WorkspaceID: "ws-default",
+		WorkspaceID:         "ws-default",
+		AllowCrossWorkspace: true,
 	})
 
 	resps, rawOut := serveLines(t, srv,
@@ -977,5 +978,86 @@ func TestDefensiveNilDependenciesAndDefaultEnv(t *testing.T) {
 	mustUnmarshalToolPayload(t, respsDef[0], &out)
 	if out.StatusCode != 204 || runner.lastReq.EnvName != "dev" {
 		t.Fatalf("expected DefaultEnv 'dev' and 204, got env=%q status=%d", runner.lastReq.EnvName, out.StatusCode)
+	}
+}
+
+func TestSecurity_WorkspaceLock_RejectsCrossWorkspace(t *testing.T) {
+	store := &mockStore{
+		collections: []domain.CollectionSummary{
+			{ID: "svc", Name: "svc"},
+		},
+		requestSummaries: map[string]*domain.RequestSummary{
+			"svc/ping": {
+				CollectionID: "svc",
+				RequestID:    "ping",
+				Method:       "GET",
+				URLTemplate:  "https://api.example.com/ping",
+			},
+		},
+		connections: []domain.ConnectionSummary{
+			{Name: "primary", Origin: "https://api.example.com"},
+		},
+	}
+	runner := &mockRunner{
+		result: &domain.RunResult{
+			StatusCode: 200,
+			Status:     "200 OK",
+			Body:       []byte(`{"ok":true}`),
+		},
+	}
+
+	// Default AllowCrossWorkspace is false -> pinned to ws-1.
+	srv := NewServer(store, runner, &mockScrubber{}, Options{
+		WorkspaceID: "ws-1",
+	})
+
+	// 1. Omitted or matching workspace_id succeeds across all 4 tools.
+	okResps, _ := serveLines(t, srv,
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_collections","arguments":{}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_collections","arguments":{"workspace_id":"ws-1"}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"inspect_request","arguments":{"collection_id":"svc","request_id":"ping","workspace_id":"ws-1"}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"run_request","arguments":{"collection_id":"svc","request_id":"ping","env_name":"dev","workspace_id":"ws-1"}}}`,
+		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"list_connections","arguments":{"workspace_id":"ws-1"}}}`,
+	)
+	for i, resp := range okResps {
+		callRes := mustUnmarshalToolPayload(t, resp, nil)
+		if callRes.IsError {
+			t.Fatalf("allowed call %d returned isError: %s", i, callRes.Content[0].Text)
+		}
+	}
+	if store.lastInspectWS != "ws-1" || store.lastListConnsWS != "ws-1" || runner.lastReq.WorkspaceID != "ws-1" {
+		t.Fatalf("expected pinned ws-1 across store/runner, got inspect=%q conn=%q run=%q",
+			store.lastInspectWS, store.lastListConnsWS, runner.lastReq.WorkspaceID)
+	}
+
+	// Reset counters to assert rejected calls never touch store or runner.
+	prevListCount := len(store.listColsHistory)
+	prevRunnerCount := runner.callCount()
+	store.lastInspectWS = ""
+	store.lastListConnsWS = ""
+
+	// 2. Mismatched workspace_id ("ws-2") must fail closed across all 4 tools.
+	rejResps, rawRejOut := serveLines(t, srv,
+		`{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"list_collections","arguments":{"workspace_id":"ws-2"}}}`,
+		`{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"inspect_request","arguments":{"collection_id":"svc","request_id":"ping","workspace_id":"ws-2"}}}`,
+		`{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"run_request","arguments":{"collection_id":"svc","request_id":"ping","env_name":"dev","workspace_id":"ws-2"}}}`,
+		`{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"list_connections","arguments":{"workspace_id":"ws-2"}}}`,
+	)
+	if len(rejResps) != 4 {
+		t.Fatalf("expected 4 rejection responses, got %d", len(rejResps))
+	}
+	for i, resp := range rejResps {
+		if resp.Error == nil {
+			t.Fatalf("cross-workspace call %d succeeded unexpectedly: %s", i, string(resp.Result))
+		}
+		if resp.Error.Code != errCodeInvalidParams {
+			t.Fatalf("cross-workspace call %d error code = %d, want %d", i, resp.Error.Code, errCodeInvalidParams)
+		}
+	}
+	if strings.Contains(rawRejOut, "ws-1") || strings.Contains(rawRejOut, "ws-2") {
+		t.Fatalf("rejection response leaked workspace identifier: %s", rawRejOut)
+	}
+	if len(store.listColsHistory) != prevListCount || store.lastInspectWS != "" || store.lastListConnsWS != "" || runner.callCount() != prevRunnerCount {
+		t.Fatalf("rejected cross-workspace calls must not invoke store or runner")
 	}
 }

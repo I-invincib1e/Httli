@@ -31,7 +31,7 @@ Hard security locks enforced unconditionally:
 		fs.SetOutput(os.Stderr)
 		envName := fs.String("env", "", "Default environment name when callers omit env_name")
 		fs.StringVar(envName, "e", "", "Default environment name (short)")
-		wsIDFlag := fs.String("workspace-id", "", "Workspace ID/slug (optional)")
+		wsIDFlag := fs.String("workspace-id", "", "Workspace ID/slug (required with --db; pinned for session)")
 		allowHosts := fs.String("allow-hosts", "", "Comma-separated host allowlist")
 		maxBytes := fs.Int64("max-bytes", mcp.DefaultMaxBufferedBodyBytes, "Maximum buffered upstream body bytes")
 		readOnly := fs.Bool("read-only", false, "Restrict executed requests to GET, HEAD, and OPTIONS")
@@ -45,13 +45,9 @@ Hard security locks enforced unconditionally:
 			return err
 		}
 
-		var allowedCIDRs []netip.Prefix
-		for _, raw := range cidrStrings {
-			p, err := netip.ParsePrefix(strings.TrimSpace(raw))
-			if err != nil {
-				return fmt.Errorf("invalid --allow-cidr %q: %w", raw, err)
-			}
-			allowedCIDRs = append(allowedCIDRs, p)
+		allowedCIDRs, err := parseAllowedCIDRs(cidrStrings)
+		if err != nil {
+			return err
 		}
 
 		var (
@@ -62,6 +58,9 @@ Hard security locks enforced unconditionally:
 		)
 
 		if strings.TrimSpace(*dbPath) != "" {
+			if wsID == "" {
+				return fmt.Errorf("--workspace-id is required when --db is set")
+			}
 			vault, err := store.NewVaultFromEnv()
 			if err != nil {
 				return err
@@ -71,12 +70,15 @@ Hard security locks enforced unconditionally:
 				return err
 			}
 			cleanup = func() { _ = bs.Close() }
-			if wsID == "" {
-				wsID = "default"
+			ws, err := bs.GetWorkspace(context.Background(), wsID)
+			if err != nil || ws == nil {
+				_ = bs.Close()
+				if err == nil {
+					err = fmt.Errorf("workspace not found")
+				}
+				return fmt.Errorf("resolve workspace %q: %w", wsID, err)
 			}
-			if ws, err := bs.GetWorkspace(context.Background(), wsID); err == nil {
-				wsID = ws.ID
-			}
+			wsID = ws.ID
 			wsStore = bs
 			scrubber = redact.NewScrubber(nil)
 		} else {
@@ -93,9 +95,10 @@ Hard security locks enforced unconditionally:
 				return err
 			}
 			wsStore = ls
-			if wsID == "" {
-				wsID = ws.ID
+			if wsID != "" && wsID != ws.ID && wsID != "default" {
+				return fmt.Errorf("workspace %q does not match resolved local workspace %q", wsID, ws.ID)
 			}
+			wsID = ws.ID
 			scrubber = redact.NewScrubber(ls)
 		}
 		if cleanup != nil {
@@ -109,6 +112,7 @@ Hard security locks enforced unconditionally:
 
 		srv := mcp.NewServer(wsStore, runner, scrubber, mcp.Options{
 			WorkspaceID:          wsID,
+			AllowCrossWorkspace:  false,
 			UserID:               "mcp-runner",
 			DefaultEnv:           strings.TrimSpace(*envName),
 			MaxBufferedBodyBytes: *maxBytes,
@@ -122,6 +126,24 @@ Hard security locks enforced unconditionally:
 
 		return srv.Serve(ctx, os.Stdin, os.Stdout)
 	},
+}
+
+func parseAllowedCIDRs(cidrStrings []string) ([]netip.Prefix, error) {
+	if len(cidrStrings) == 0 {
+		return nil, nil
+	}
+	out := make([]netip.Prefix, 0, len(cidrStrings))
+	for _, raw := range cidrStrings {
+		p, err := netip.ParsePrefix(strings.TrimSpace(raw))
+		if err != nil {
+			return nil, fmt.Errorf("invalid --allow-cidr %q: %w", raw, err)
+		}
+		if p.Bits() == 0 {
+			return nil, fmt.Errorf("overly broad --allow-cidr %q (/0) is prohibited", raw)
+		}
+		out = append(out, p)
+	}
+	return out, nil
 }
 
 func init() {

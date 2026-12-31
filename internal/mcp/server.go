@@ -43,6 +43,7 @@ var supportedProtocolVersions = map[string]bool{
 // Security-critical runner-lock fields on domain.SecurityPolicy cannot be relaxed via Options.
 type Options struct {
 	WorkspaceID          string
+	AllowCrossWorkspace  bool
 	UserID               string
 	DefaultEnv           string
 	MaxBufferedBodyBytes int64

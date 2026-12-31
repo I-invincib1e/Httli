@@ -591,6 +591,12 @@ func (s *Server) resolveWorkspaceArg(argsMap map[string]json.RawMessage) (string
 	if wsID == "" {
 		return s.opts.WorkspaceID, nil
 	}
+	if s.opts.WorkspaceID != "" && !s.opts.AllowCrossWorkspace && wsID != s.opts.WorkspaceID {
+		return "", &jsonRPCError{
+			Code:    errCodeInvalidParams,
+			Message: "forbidden workspace_id: server is locked to its configured workspace",
+		}
+	}
 	return wsID, nil
 }
 
