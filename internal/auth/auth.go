@@ -5,6 +5,8 @@ package auth
 import (
 	"context"
 	"crypto"
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/hmac"
@@ -36,17 +38,25 @@ const (
 	// PATPrefix identifies Httli scoped Personal Access Tokens.
 	PATPrefix = "httli_pat_"
 
-	defaultSessionTTL    = 12 * time.Hour
-	defaultSessionIss    = "httli"
-	defaultOIDCStateTTL  = 10 * time.Minute
-	DefaultMaxOIDCStates = 2048
-	defaultDiscoveryTTL  = 5 * time.Minute
-	jwtClockSkew         = 30 * time.Second
-	maxOIDCResponseSize  = 2 * 1024 * 1024
+	defaultSessionTTL             = 12 * time.Hour
+	defaultSessionIss             = "httli"
+	defaultOIDCStateTTL           = 10 * time.Minute
+	DefaultMaxOIDCStates          = 2048
+	DefaultMaxOIDCStatesPerClient = 16
+	defaultMaxConsumedOIDCStates  = 8192
+	DefaultMaxConcurrentAuthOps   = 8
+	DefaultAuthQueueTimeout       = 2 * time.Second
+	defaultDiscoveryTTL           = 5 * time.Minute
+	jwtClockSkew                  = 30 * time.Second
+	maxOIDCResponseSize           = 2 * 1024 * 1024
+	oidcCookieAAD                 = "httli-oidc-state-cookie-v1"
 )
 
 // ErrOIDCStateCapacity indicates the pending OIDC PKCE login state cache reached its capacity bound.
 var ErrOIDCStateCapacity = errors.New("too many pending OIDC login states")
+
+// ErrAuthCapacity indicates Argon2id concurrency capacity was exhausted or timed out.
+var ErrAuthCapacity = errors.New("authentication capacity exceeded")
 
 // Permission enumerates fine-grained authorization capabilities checked against per-env RBAC.
 type Permission string
@@ -252,26 +262,29 @@ func ParsePAT(rawToken string) (prefix, secret string, ok bool) {
 
 // Config configures the authentication & RBAC service.
 type Config struct {
-	Store         domain.WorkspaceStore
-	SigningKey    []byte
-	SessionIssuer string
-	SessionTTL    time.Duration
-	Argon2        *Argon2Params
-	OIDC          *OIDCConfig
-	Now           func() time.Time
+	Store                domain.WorkspaceStore
+	SigningKey           []byte
+	SessionIssuer        string
+	SessionTTL           time.Duration
+	Argon2               *Argon2Params
+	MaxConcurrentAuthOps int
+	AuthQueueTimeout     time.Duration
+	OIDC                 *OIDCConfig
+	Now                  func() time.Time
 }
 
 // OIDCConfig configures OIDC Authorization Code + PKCE (S256) with Discovery and JWKS validation.
 type OIDCConfig struct {
-	Issuer            string
-	ClientID          string
-	ClientSecret      string
-	RedirectURL       string
-	Scopes            []string
-	AutoProvision     bool
-	DefaultSystemRole string
-	MaxOIDCStates     int
-	HTTPClient        *http.Client
+	Issuer                 string
+	ClientID               string
+	ClientSecret           string
+	RedirectURL            string
+	Scopes                 []string
+	AutoProvision          bool
+	DefaultSystemRole      string
+	MaxOIDCStates          int
+	MaxOIDCStatesPerClient int
+	HTTPClient             *http.Client
 }
 
 // SessionClaims represents the payload of an Httli HS256 session JWT.
@@ -320,7 +333,21 @@ type oidcDiscovery struct {
 type pendingOIDCState struct {
 	CodeVerifier string
 	Nonce        string
+	ClientKey    string
+	Seq          uint64
 	ExpiresAt    time.Time
+}
+
+type consumedOIDCState struct {
+	Seq       uint64
+	ExpiresAt time.Time
+}
+
+type oidcCookiePayload struct {
+	State        string `json:"s"`
+	CodeVerifier string `json:"v"`
+	Nonce        string `json:"n"`
+	ExpiresAt    int64  `json:"e"`
 }
 
 type jwkKey struct {
@@ -348,21 +375,27 @@ type parsedJWK struct {
 
 // Service implements authentication, token minting, OIDC PKCE, and per-environment RBAC.
 type Service struct {
-	store         domain.WorkspaceStore
-	signingKey    []byte
-	sessionIssuer string
-	sessionTTL    time.Duration
-	argon2        Argon2Params
-	oidc          *OIDCConfig
-	now           func() time.Time
+	store            domain.WorkspaceStore
+	signingKey       []byte
+	oidcCookieKey    []byte
+	sessionIssuer    string
+	sessionTTL       time.Duration
+	argon2           Argon2Params
+	authSem          chan struct{}
+	authQueueTimeout time.Duration
+	oidc             *OIDCConfig
+	now              func() time.Time
 
-	oidcMu          sync.Mutex
-	oidcStates      map[string]pendingOIDCState
-	maxOIDCStates   int
-	cachedDiscovery *oidcDiscovery
-	discoveryExpiry time.Time
-	cachedJWKS      []parsedJWK
-	jwksURI         string
+	oidcMu                 sync.Mutex
+	oidcStates             map[string]pendingOIDCState
+	consumedStates         map[string]consumedOIDCState
+	oidcSeq                uint64
+	maxOIDCStates          int
+	maxOIDCStatesPerClient int
+	cachedDiscovery        *oidcDiscovery
+	discoveryExpiry        time.Time
+	cachedJWKS             []parsedJWK
+	jwksURI                string
 }
 
 // DeriveSigningKey derives an isolated 32-byte HMAC signing key from a master key.
@@ -426,29 +459,90 @@ func NewService(cfg Config) (*Service, error) {
 		if cp.MaxOIDCStates <= 0 {
 			cp.MaxOIDCStates = DefaultMaxOIDCStates
 		}
+		if cp.MaxOIDCStatesPerClient <= 0 {
+			cp.MaxOIDCStatesPerClient = DefaultMaxOIDCStatesPerClient
+		}
 		oidcCopy = &cp
 	}
 
 	maxStates := DefaultMaxOIDCStates
+	maxPerClient := DefaultMaxOIDCStatesPerClient
 	if oidcCopy != nil {
 		maxStates = oidcCopy.MaxOIDCStates
+		maxPerClient = oidcCopy.MaxOIDCStatesPerClient
+	}
+	maxConcAuth := cfg.MaxConcurrentAuthOps
+	if maxConcAuth <= 0 {
+		maxConcAuth = DefaultMaxConcurrentAuthOps
+	}
+	authTimeout := cfg.AuthQueueTimeout
+	if authTimeout <= 0 {
+		authTimeout = DefaultAuthQueueTimeout
 	}
 
+	cookieMAC := hmac.New(sha256.New, cfg.SigningKey)
+	_, _ = cookieMAC.Write([]byte("httli-oidc-cookie-aead-v1"))
+	oidcCookieKey := cookieMAC.Sum(nil)
+
 	return &Service{
-		store:         cfg.Store,
-		signingKey:    append([]byte(nil), cfg.SigningKey...),
-		sessionIssuer: issuer,
-		sessionTTL:    ttl,
-		argon2:        argonParams,
-		oidc:          oidcCopy,
-		now:           nowFn,
-		oidcStates:    make(map[string]pendingOIDCState),
-		maxOIDCStates: maxStates,
+		store:                  cfg.Store,
+		signingKey:             append([]byte(nil), cfg.SigningKey...),
+		oidcCookieKey:          oidcCookieKey,
+		sessionIssuer:          issuer,
+		sessionTTL:             ttl,
+		argon2:                 argonParams,
+		authSem:                make(chan struct{}, maxConcAuth),
+		authQueueTimeout:       authTimeout,
+		oidc:                   oidcCopy,
+		now:                    nowFn,
+		oidcStates:             make(map[string]pendingOIDCState),
+		consumedStates:         make(map[string]consumedOIDCState),
+		maxOIDCStates:          maxStates,
+		maxOIDCStatesPerClient: maxPerClient,
 	}, nil
+}
+
+func (s *Service) acquireAuthSlot(ctx context.Context) (func(), error) {
+	if s.authSem == nil {
+		return func() {}, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	select {
+	case s.authSem <- struct{}{}:
+		return func() { <-s.authSem }, nil
+	default:
+	}
+
+	timer := time.NewTimer(s.authQueueTimeout)
+	defer timer.Stop()
+
+	select {
+	case s.authSem <- struct{}{}:
+		return func() { <-s.authSem }, nil
+	case <-ctx.Done():
+		return nil, fmt.Errorf("%w: %w", ErrAuthCapacity, ctx.Err())
+	case <-timer.C:
+		return nil, ErrAuthCapacity
+	}
 }
 
 // HashPassword hashes password using this service's Argon2id configuration.
 func (s *Service) HashPassword(password string) (string, error) {
+	return s.HashPasswordContext(context.Background(), password)
+}
+
+// HashPasswordContext hashes password using Argon2id while respecting the service concurrency bound.
+func (s *Service) HashPasswordContext(ctx context.Context, password string) (string, error) {
+	if password == "" {
+		return "", fmt.Errorf("%w: password must not be empty", domain.ErrValidation)
+	}
+	release, err := s.acquireAuthSlot(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer release()
 	return HashPasswordWithParams(password, s.argon2)
 }
 
@@ -473,8 +567,13 @@ func (s *Service) LoginPassword(ctx context.Context, username, password string) 
 	if user.DisabledAt != nil {
 		return nil, domain.ErrForbidden
 	}
-	ok, err := VerifyPassword(password, user.PasswordHash)
-	if err != nil || !ok {
+	release, err := s.acquireAuthSlot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	ok, verErr := VerifyPassword(password, user.PasswordHash)
+	release()
+	if verErr != nil || !ok {
 		return nil, domain.ErrUnauthorized
 	}
 	tok, exp, err := s.IssueSessionToken(*user)
@@ -715,6 +814,104 @@ func (s *Service) AuthorizeEnv(ctx context.Context, id *AuthIdentity, workspaceI
 	return actor, nil
 }
 
+type envMembershipLister interface {
+	ListEnvMemberships(ctx context.Context, workspaceID string) ([]domain.EnvMembership, error)
+}
+
+// RequireGlobalSystemAdmin enforces that id is a non-PAT, enabled user with global SystemRole owner or admin.
+func RequireGlobalSystemAdmin(id *AuthIdentity) error {
+	if id == nil {
+		return domain.ErrUnauthorized
+	}
+	if id.User.DisabledAt != nil || id.IsPAT {
+		return domain.ErrForbidden
+	}
+	if id.User.SystemRole != domain.RoleOwner && id.User.SystemRole != domain.RoleAdmin {
+		return domain.ErrForbidden
+	}
+	return nil
+}
+
+// HasWorkspacePermission grants access when id holds perm on "*" OR on at least one concrete environment
+// in workspaceID (scanning the user's memberships and intersecting with Token.EnvRoles for PATs).
+func (s *Service) HasWorkspacePermission(ctx context.Context, id *AuthIdentity, workspaceID string, perm Permission) (*domain.Actor, error) {
+	if id == nil {
+		return nil, domain.ErrUnauthorized
+	}
+	if id.User.DisabledAt != nil {
+		return nil, domain.ErrForbidden
+	}
+	workspaceID = strings.TrimSpace(workspaceID)
+	if workspaceID == "" {
+		return nil, domain.ErrForbidden
+	}
+	if id.IsPAT && (id.Token == nil || id.Token.WorkspaceID != workspaceID) {
+		return nil, domain.ErrForbidden
+	}
+
+	if actor, err := s.AuthorizeEnv(ctx, id, workspaceID, "*", perm); err == nil {
+		return actor, nil
+	} else if !errors.Is(err, domain.ErrForbidden) {
+		return nil, err
+	}
+
+	lister, ok := s.store.(envMembershipLister)
+	if !ok {
+		return nil, domain.ErrForbidden
+	}
+	memberships, err := lister.ListEnvMemberships(ctx, workspaceID)
+	if err != nil {
+		return nil, err
+	}
+
+	bestRole := ""
+	considerEnv := func(envName string) error {
+		role, rErr := s.ResolveEnvRole(ctx, id, workspaceID, envName)
+		if rErr != nil {
+			if errors.Is(rErr, domain.ErrForbidden) {
+				return nil
+			}
+			return rErr
+		}
+		if Allows(role, perm) && RoleRank(role) > RoleRank(bestRole) {
+			bestRole = role
+		}
+		return nil
+	}
+
+	for _, m := range memberships {
+		if m.UserID != id.User.ID {
+			continue
+		}
+		if err := considerEnv(m.EnvName); err != nil {
+			return nil, err
+		}
+	}
+	if id.IsPAT && id.Token != nil {
+		for envName := range id.Token.EnvRoles {
+			if envName == "*" {
+				continue
+			}
+			if err := considerEnv(envName); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	if bestRole == "" {
+		return nil, domain.ErrForbidden
+	}
+	actor := &domain.Actor{
+		UserID:   id.User.ID,
+		Username: id.User.Username,
+		Role:     bestRole,
+	}
+	if id.IsPAT && id.Token != nil {
+		actor.TokenID = id.Token.ID
+	}
+	return actor, nil
+}
+
 // CreatePAT mints and persists a scoped Personal Access Token, preventing privilege escalation
 // beyond the caller's own role in each requested environment.
 func (s *Service) CreatePAT(ctx context.Context, id *AuthIdentity, req CreatePATRequest) (string, *domain.TokenRecord, error) {
@@ -785,51 +982,105 @@ func (s *Service) CreatePAT(ctx context.Context, id *AuthIdentity, req CreatePAT
 
 // StartOIDCLogin performs OIDC discovery and builds an authorization URL using PKCE S256.
 func (s *Service) StartOIDCLogin(ctx context.Context) (authURL, state string, err error) {
+	authURL, state, _, err = s.StartOIDCLoginForClientWithToken(ctx, "")
+	return authURL, state, err
+}
+
+// StartOIDCLoginForClient starts an OIDC PKCE login scoped with a clientKey (such as client IP)
+// to prevent a single client from exhausting global pending state capacity.
+func (s *Service) StartOIDCLoginForClient(ctx context.Context, clientKey string) (authURL, state string, err error) {
+	authURL, state, _, err = s.StartOIDCLoginForClientWithToken(ctx, clientKey)
+	return authURL, state, err
+}
+
+// StartOIDCLoginForClientWithToken starts an OIDC PKCE login and additionally returns an
+// AEAD-sealed cookie token binding the browser session to state/verifier/nonce.
+func (s *Service) StartOIDCLoginForClientWithToken(ctx context.Context, clientKey string) (authURL, state, sealedCookie string, err error) {
 	if s.oidc == nil {
-		return "", "", fmt.Errorf("%w: OIDC is not configured", domain.ErrValidation)
+		return "", "", "", fmt.Errorf("%w: OIDC is not configured", domain.ErrValidation)
 	}
 	disc, err := s.getDiscovery(ctx)
 	if err != nil {
-		return "", "", err
+		return "", "", "", err
 	}
 
 	verifier, err := randomURLToken(32)
 	if err != nil {
-		return "", "", err
+		return "", "", "", err
 	}
 	challengeSum := sha256.Sum256([]byte(verifier))
 	challenge := base64.RawURLEncoding.EncodeToString(challengeSum[:])
 
 	state, err = randomURLToken(24)
 	if err != nil {
-		return "", "", err
+		return "", "", "", err
 	}
 	nonce, err := randomURLToken(24)
 	if err != nil {
-		return "", "", err
+		return "", "", "", err
 	}
 
 	now := s.now().UTC()
+	exp := now.Add(defaultOIDCStateTTL)
+	clientKey = strings.TrimSpace(clientKey)
+
+	sealedCookie, err = s.sealOIDCCookie(oidcCookiePayload{
+		State:        state,
+		CodeVerifier: verifier,
+		Nonce:        nonce,
+		ExpiresAt:    exp.Unix(),
+	})
+	if err != nil {
+		return "", "", "", err
+	}
+
 	s.oidcMu.Lock()
+	clientCount := 0
+	var oldestKey string
+	var oldestSeq uint64
 	for k, st := range s.oidcStates {
 		if now.After(st.ExpiresAt) {
 			delete(s.oidcStates, k)
+			continue
+		}
+		if clientKey != "" && st.ClientKey == clientKey {
+			clientCount++
+		}
+		if oldestKey == "" || st.Seq < oldestSeq {
+			oldestKey = k
+			oldestSeq = st.Seq
 		}
 	}
-	if len(s.oidcStates) >= s.maxOIDCStates {
+	if clientKey != "" && clientCount >= s.maxOIDCStatesPerClient {
 		s.oidcMu.Unlock()
-		return "", "", fmt.Errorf("%w: %w (max %d)", domain.ErrValidation, ErrOIDCStateCapacity, s.maxOIDCStates)
+		return "", "", "", fmt.Errorf("%w: %w for client (max %d)", domain.ErrValidation, ErrOIDCStateCapacity, s.maxOIDCStatesPerClient)
 	}
+	// Evict the oldest pending entry if global capacity is reached so one attacker burst
+	// cannot lock out all legitimate users for the 10-minute state TTL.
+	for len(s.oidcStates) >= s.maxOIDCStates && oldestKey != "" {
+		delete(s.oidcStates, oldestKey)
+		oldestKey = ""
+		oldestSeq = 0
+		for k, st := range s.oidcStates {
+			if oldestKey == "" || st.Seq < oldestSeq {
+				oldestKey = k
+				oldestSeq = st.Seq
+			}
+		}
+	}
+	s.oidcSeq++
 	s.oidcStates[state] = pendingOIDCState{
 		CodeVerifier: verifier,
 		Nonce:        nonce,
-		ExpiresAt:    now.Add(defaultOIDCStateTTL),
+		ClientKey:    clientKey,
+		Seq:          s.oidcSeq,
+		ExpiresAt:    exp,
 	}
 	s.oidcMu.Unlock()
 
 	u, err := url.Parse(disc.AuthorizationEndpoint)
 	if err != nil {
-		return "", "", fmt.Errorf("invalid authorization_endpoint: %w", err)
+		return "", "", "", fmt.Errorf("invalid authorization_endpoint: %w", err)
 	}
 	q := u.Query()
 	q.Set("response_type", "code")
@@ -841,12 +1092,19 @@ func (s *Service) StartOIDCLogin(ctx context.Context) (authURL, state string, er
 	q.Set("code_challenge", challenge)
 	q.Set("code_challenge_method", "S256")
 	u.RawQuery = q.Encode()
-	return u.String(), state, nil
+	return u.String(), state, sealedCookie, nil
 }
 
 // CompleteOIDCCallback validates state, exchanges code with PKCE code_verifier,
 // verifies the ID token signature against the IdP JWKS, and issues an Httli session JWT.
 func (s *Service) CompleteOIDCCallback(ctx context.Context, code, state string) (*LoginResult, error) {
+	return s.CompleteOIDCCallbackWithToken(ctx, code, state, "")
+}
+
+// CompleteOIDCCallbackWithToken validates state (and an optional AEAD-sealed httli_oidc_state
+// cookie if supplied by the browser), enforces single-use replay protection, exchanges the
+// authorization code, verifies the ID token, and issues an Httli session JWT.
+func (s *Service) CompleteOIDCCallbackWithToken(ctx context.Context, code, state, sealedCookie string) (*LoginResult, error) {
 	if s.oidc == nil {
 		return nil, fmt.Errorf("%w: OIDC is not configured", domain.ErrValidation)
 	}
@@ -857,10 +1115,44 @@ func (s *Service) CompleteOIDCCallback(ctx context.Context, code, state string) 
 	}
 
 	now := s.now().UTC()
+	var cookieState *oidcCookiePayload
+	if strings.TrimSpace(sealedCookie) != "" {
+		cp, err := s.openOIDCCookie(strings.TrimSpace(sealedCookie))
+		if err != nil {
+			return nil, domain.ErrUnauthorized
+		}
+		if subtle.ConstantTimeCompare([]byte(cp.State), []byte(state)) != 1 {
+			return nil, domain.ErrUnauthorized
+		}
+		if now.Unix() > cp.ExpiresAt {
+			return nil, domain.ErrUnauthorized
+		}
+		cookieState = &cp
+	}
+
 	s.oidcMu.Lock()
+	for k, cs := range s.consumedStates {
+		if now.After(cs.ExpiresAt) {
+			delete(s.consumedStates, k)
+		}
+	}
+	if _, replayed := s.consumedStates[state]; replayed {
+		s.oidcMu.Unlock()
+		return nil, domain.ErrUnauthorized
+	}
 	pending, exists := s.oidcStates[state]
 	if exists {
 		delete(s.oidcStates, state) // one-time state consumption
+	} else if cookieState != nil {
+		pending = pendingOIDCState{
+			CodeVerifier: cookieState.CodeVerifier,
+			Nonce:        cookieState.Nonce,
+			ExpiresAt:    time.Unix(cookieState.ExpiresAt, 0).UTC(),
+		}
+		exists = true
+	}
+	if exists && !now.After(pending.ExpiresAt) {
+		s.markConsumedOIDCStateLocked(state, pending.ExpiresAt)
 	}
 	s.oidcMu.Unlock()
 	if !exists || now.After(pending.ExpiresAt) {
@@ -1362,6 +1654,83 @@ func randomHex(numBytes int) (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(b), nil
+}
+
+func (s *Service) sealOIDCCookie(p oidcCookiePayload) (string, error) {
+	block, err := aes.NewCipher(s.oidcCookieKey)
+	if err != nil {
+		return "", err
+	}
+	aead, err := cipher.NewGCM(block)
+	if err != nil {
+		return "", err
+	}
+	plaintext, err := json.Marshal(p)
+	if err != nil {
+		return "", err
+	}
+	nonce := make([]byte, aead.NonceSize())
+	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
+		return "", err
+	}
+	out := make([]byte, 0, len(nonce)+len(plaintext)+aead.Overhead())
+	out = append(out, nonce...)
+	out = aead.Seal(out, nonce, plaintext, []byte(oidcCookieAAD))
+	return base64.RawURLEncoding.EncodeToString(out), nil
+}
+
+func (s *Service) openOIDCCookie(sealed string) (oidcCookiePayload, error) {
+	raw, err := base64.RawURLEncoding.DecodeString(sealed)
+	if err != nil {
+		return oidcCookiePayload{}, err
+	}
+	block, err := aes.NewCipher(s.oidcCookieKey)
+	if err != nil {
+		return oidcCookiePayload{}, err
+	}
+	aead, err := cipher.NewGCM(block)
+	if err != nil {
+		return oidcCookiePayload{}, err
+	}
+	if len(raw) <= aead.NonceSize() {
+		return oidcCookiePayload{}, errors.New("malformed oidc cookie")
+	}
+	nonce := raw[:aead.NonceSize()]
+	ct := raw[aead.NonceSize():]
+	pt, err := aead.Open(nil, nonce, ct, []byte(oidcCookieAAD))
+	if err != nil {
+		return oidcCookiePayload{}, err
+	}
+	var p oidcCookiePayload
+	if err := json.Unmarshal(pt, &p); err != nil {
+		return oidcCookiePayload{}, err
+	}
+	if p.State == "" || p.CodeVerifier == "" || p.Nonce == "" {
+		return oidcCookiePayload{}, errors.New("incomplete oidc cookie")
+	}
+	return p, nil
+}
+
+func (s *Service) markConsumedOIDCStateLocked(state string, expiresAt time.Time) {
+	for len(s.consumedStates) >= defaultMaxConsumedOIDCStates {
+		var oldestKey string
+		var oldestSeq uint64
+		for k, cs := range s.consumedStates {
+			if oldestKey == "" || cs.Seq < oldestSeq {
+				oldestKey = k
+				oldestSeq = cs.Seq
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(s.consumedStates, oldestKey)
+	}
+	s.oidcSeq++
+	s.consumedStates[state] = consumedOIDCState{
+		Seq:       s.oidcSeq,
+		ExpiresAt: expiresAt,
+	}
 }
 
 func sanitizeIDPart(s string) string {

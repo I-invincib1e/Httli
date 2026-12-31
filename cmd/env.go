@@ -10,6 +10,7 @@ import (
 
 	"github.com/I-invincib1e/httli/internal/app"
 	"github.com/I-invincib1e/httli/internal/config"
+	"github.com/I-invincib1e/httli/internal/runtime"
 )
 
 var EnvCmd = &Command{
@@ -36,6 +37,9 @@ var EnvListCmd = &Command{
 		if err != nil {
 			return err
 		}
+		if err := runtime.ValidateEnvName(cfg.Env); err != nil {
+			return err
+		}
 
 		policy := app.DefaultCLISecurityPolicy(app.DefaultCLIRole())
 		rtCtx, ws, err := app.NewCLIRuntime(os.Stdout, os.Stderr, os.Stdin, cfg.Env, policy)
@@ -44,7 +48,7 @@ var EnvListCmd = &Command{
 		}
 
 		outW := rtCtx.Out()
-		envName := cfg.Env
+		envName := strings.TrimSpace(cfg.Env)
 		if envName != "" {
 			fmt.Fprintf(outW, "Active Environment: %s\n\n", envName)
 		} else {
@@ -53,10 +57,14 @@ var EnvListCmd = &Command{
 
 		workDir := app.CLIWorkDirForWorkspace(ws)
 		fmt.Fprintln(outW, "Loaded files (in order):")
-		printIfExistsTo(outW, filepath.Join(workDir, ".env"), ".env")
-		printIfExistsTo(outW, filepath.Join(workDir, ".env.local"), ".env.local")
-		if envName != "" {
-			printIfExistsTo(outW, filepath.Join(workDir, ".env."+envName), ".env."+envName)
+		if rtCtx.Policy.AllowLocalFiles {
+			printIfExistsTo(outW, filepath.Join(workDir, ".env"), ".env")
+			printIfExistsTo(outW, filepath.Join(workDir, ".env.local"), ".env.local")
+			if envName != "" {
+				printIfExistsTo(outW, filepath.Join(workDir, ".env."+envName), ".env."+envName)
+			}
+		} else {
+			fmt.Fprintln(outW, "  (disabled by security policy)")
 		}
 
 		// Show HTTLI chain vars if set
@@ -76,40 +84,42 @@ var EnvListCmd = &Command{
 			}
 		}
 
-		fileVars, sources := mergedEnvInDir(workDir, envName)
+		dotEnv := rtCtx.Env.DotEnvSnapshot()
 		fmt.Fprintln(outW, "\nProject Variables (from .env* files):")
-		if len(fileVars) == 0 {
+		if len(dotEnv) == 0 {
 			fmt.Fprintln(outW, "  (none defined in .env* files; pass --all to inspect shell variables)")
 		} else {
-			fKeys := make([]string, 0, len(fileVars))
-			for k := range fileVars {
+			fKeys := make([]string, 0, len(dotEnv))
+			for k := range dotEnv {
 				fKeys = append(fKeys, k)
 			}
 			sort.Strings(fKeys)
 			for _, k := range fKeys {
-				effective := fileVars[k]
-				note := sources[k]
-				if shellVal, ok := os.LookupEnv(k); ok {
-					effective = shellVal
-					if shellVal != fileVars[k] {
-						note = "overridden by shell env"
-					}
+				entry := dotEnv[k]
+				effective, ok := rtCtx.Env.Lookup(k)
+				if !ok {
+					effective = entry.Value
 				}
-				display := formatEnvValueForList(k, effective)
+				note := entry.Source
+				if effective != entry.Value {
+					note = "overridden by shell env"
+				}
+				display := formatEnvValueForList(k, effective, entry.IsSecret)
 				fmt.Fprintf(outW, "  %s = %s  (%s)\n", k, display, note)
 			}
 		}
 
 		if showAll {
 			fmt.Fprintln(outW, "\nAll Process Environment Variables:")
+			if !rtCtx.Policy.AllowProcessEnv {
+				fmt.Fprintln(outW, "  (disabled by security policy)")
+				return nil
+			}
+			snap := rtCtx.Env.Snapshot()
 			var keys []string
-			for _, pair := range os.Environ() {
-				parts := strings.SplitN(pair, "=", 2)
-				if len(parts) == 2 {
-					k := parts[0]
-					if isEnvFileStyle(k) && !strings.HasPrefix(k, "HTTLI_") {
-						keys = append(keys, k)
-					}
+			for k := range snap {
+				if isEnvFileStyle(k) && !strings.HasPrefix(k, "HTTLI_") {
+					keys = append(keys, k)
 				}
 			}
 			sort.Strings(keys)
@@ -117,7 +127,7 @@ var EnvListCmd = &Command{
 				fmt.Fprintln(outW, "  (none found)")
 			}
 			for _, k := range keys {
-				fmt.Fprintf(outW, "  %s = %s\n", k, formatEnvValueForList(k, os.Getenv(k)))
+				fmt.Fprintf(outW, "  %s = %s\n", k, formatEnvValueForList(k, snap[k], rtCtx.Env.IsSecret(k)))
 			}
 		}
 
@@ -125,38 +135,8 @@ var EnvListCmd = &Command{
 	},
 }
 
-func mergedEnvInDir(dir, envName string) (map[string]string, map[string]string) {
-	merged := make(map[string]string)
-	sources := make(map[string]string)
-	files := []string{".env", ".env.local"}
-	if envName != "" {
-		files = append(files, ".env."+envName)
-	}
-	for _, rel := range files {
-		data, err := os.ReadFile(filepath.Join(dir, rel))
-		if err != nil {
-			continue
-		}
-		for _, line := range strings.Split(string(data), "\n") {
-			line = strings.TrimSpace(strings.TrimRight(line, "\r"))
-			if line == "" || strings.HasPrefix(line, "#") {
-				continue
-			}
-			if k, v, ok := strings.Cut(line, "="); ok {
-				key := strings.TrimSpace(k)
-				val := strings.Trim(strings.TrimSpace(v), `"'`)
-				if key != "" {
-					merged[key] = val
-					sources[key] = rel
-				}
-			}
-		}
-	}
-	return merged, sources
-}
-
-func formatEnvValueForList(key, val string) string {
-	if config.IsSensitiveEnvKey(key) && val != "" {
+func formatEnvValueForList(key, val string, isSecret bool) string {
+	if (isSecret || config.IsSensitiveEnvKey(key)) && val != "" {
 		return "***"
 	}
 	if len(val) > 60 {

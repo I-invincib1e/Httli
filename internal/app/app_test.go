@@ -25,6 +25,7 @@ import (
 	"github.com/I-invincib1e/httli/internal/redact"
 	"github.com/I-invincib1e/httli/internal/runtime"
 	"github.com/I-invincib1e/httli/internal/server"
+	"github.com/I-invincib1e/httli/internal/storage"
 	"github.com/I-invincib1e/httli/internal/store"
 	"github.com/I-invincib1e/httli/internal/workspace"
 )
@@ -649,5 +650,336 @@ func TestCollectionRunner_HardeningRegressions(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), "admin role required") {
 		t.Fatalf("expected editor mutator referencing AdminOnly secret to be rejected, got: %v", err)
+	}
+}
+
+func TestExecuteCLIRequest_CustomDotEnvCredentialScrubbing(t *testing.T) {
+	root := t.TempDir()
+	work := filepath.Join(root, "work")
+	httliDir := filepath.Join(work, ".httli")
+	home := filepath.Join(root, "home")
+	for _, d := range []string{httliDir, home} {
+		if err := os.MkdirAll(d, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("HTTLI_HOME", "")
+	storage.SetWorkspaceDir(work)
+	t.Cleanup(func() { storage.SetWorkspaceDir("") })
+
+	credAlpha := "plain_custom_cred_value_99"
+	credBasic := "basic+cred/val=99"
+	credSig := "sig+custom/val=77"
+	credQuery := "qry-custom/val=88"
+
+	envContent := strings.Join([]string{
+		"CUSTOM_CRED_ALPHA=" + credAlpha,
+		"CUSTOM_BASIC_VAL=" + credBasic,
+		"CUSTOM_SIG_VAL=" + credSig,
+		"CUSTOM_QUERY_VAL=" + credQuery,
+		"PUBLIC_TAG=visible_public_label",
+	}, "\n") + "\n"
+	if err := os.WriteFile(filepath.Join(work, ".env"), []byte(envContent), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/bearer" {
+			if r.Header.Get("Authorization") != "Bearer "+credAlpha {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			if r.Header.Get("X-Amz-Signature") != credSig {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if r.URL.Query().Get("token") != credQuery {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"plain":"`+credAlpha+`","q_alpha":"`+url.QueryEscape(credAlpha)+`","b64_alpha":"`+base64.StdEncoding.EncodeToString([]byte(credAlpha))+`","sig":"`+credSig+`","q_sig":"`+url.QueryEscape(credSig)+`","b64_sig":"`+base64.StdEncoding.EncodeToString([]byte(credSig))+`","qry":"`+credQuery+`","q_qry":"`+url.QueryEscape(credQuery)+`","b64_qry":"`+base64.StdEncoding.EncodeToString([]byte(credQuery))+`","tag":"`+r.URL.Query().Get("tag")+`","ok":true}`)
+			return
+		}
+		if r.URL.Path == "/basic" {
+			user, pass, ok := r.BasicAuth()
+			if !ok || user != "svc" || pass != credBasic {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"basic_plain":"`+credBasic+`","basic_q":"`+url.QueryEscape(credBasic)+`","basic_b64":"`+base64.StdEncoding.EncodeToString([]byte(credBasic))+`","ok":true}`)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer upstream.Close()
+
+	var stdout, stderr bytes.Buffer
+	rtCtx, ws, err := NewCLIRuntime(&stdout, &stderr, strings.NewReader(""), "", DefaultCLISecurityPolicy(domain.RoleOwner))
+	if err != nil {
+		t.Fatalf("NewCLIRuntime failed: %v", err)
+	}
+
+	// 1. Custom non-heuristic .env vars used in -b '{{CUSTOM_CRED_ALPHA}}', -H 'X-Amz-Signature: ...', and URL ?token=...
+	cfg1 := &config.Config{
+		Method:      "GET",
+		URL:         upstream.URL + "/bearer?token={{CUSTOM_QUERY_VAL}}&echo_alpha={{CUSTOM_CRED_ALPHA}}&tag={{PUBLIC_TAG}}",
+		BearerToken: "{{CUSTOM_CRED_ALPHA}}",
+		Headers:     map[string]string{"X-Amz-Signature": "{{CUSTOM_SIG_VAL}}"},
+		Format:      "json",
+		Timeout:     5 * time.Second,
+	}
+	res1, err := ExecuteCLIRequest(context.Background(), rtCtx, cfg1, CLIExecuteOptions{Workspace: ws})
+	if err != nil {
+		t.Fatalf("ExecuteCLIRequest (bearer/sig/query) failed: %v\nstderr=%s", err, stderr.String())
+	}
+	if res1.ExitCode != 0 || res1.Resp == nil || res1.Resp.StatusCode != 200 {
+		t.Fatalf("unexpected outcome: %+v stderr=%s", res1, stderr.String())
+	}
+
+	// 2. Custom non-heuristic .env var used in -a 'svc:{{CUSTOM_BASIC_VAL}}' (BasicAuth)
+	var stdout2, stderr2 bytes.Buffer
+	rtCtx2 := runtime.NewContext(
+		runtime.WithStdout(&stdout2),
+		runtime.WithStderr(&stderr2),
+		runtime.WithEnv(rtCtx.Env.Clone()),
+		runtime.WithPolicy(rtCtx.Policy),
+		runtime.WithScrubber(redact.NewScrubber(rtCtx.Env, redact.WithHeuristic(false))),
+		runtime.WithWorkspaceID(ws.ID),
+		runtime.WithWorkDir(work),
+	)
+	cfg2 := &config.Config{
+		Method:    "GET",
+		URL:       upstream.URL + "/basic",
+		BasicAuth: "svc:{{CUSTOM_BASIC_VAL}}",
+		Format:    "json",
+		Timeout:   5 * time.Second,
+	}
+	res2, err := ExecuteCLIRequest(context.Background(), rtCtx2, cfg2, CLIExecuteOptions{Workspace: ws})
+	if err != nil {
+		t.Fatalf("ExecuteCLIRequest (basic) failed: %v", err)
+	}
+	if res2.ExitCode != 0 || res2.Resp == nil || res2.Resp.StatusCode != 200 {
+		t.Fatalf("unexpected basic outcome: %+v stderr=%s", res2, stderr2.String())
+	}
+
+	combinedOut := stdout.String() + "\n" + stdout2.String()
+	for _, secret := range []string{credAlpha, credBasic, credSig, credQuery} {
+		for _, variant := range []string{
+			secret,
+			url.QueryEscape(secret),
+			url.PathEscape(secret),
+			base64.StdEncoding.EncodeToString([]byte(secret)),
+		} {
+			if strings.Contains(combinedOut, variant) {
+				t.Fatalf("CLI stdout leaked secret variant %q:\n%s", variant, combinedOut)
+			}
+		}
+	}
+	if !strings.Contains(stdout.String(), "visible_public_label") {
+		t.Fatalf("expected non-secret PUBLIC_TAG preserved in stdout, got:\n%s", stdout.String())
+	}
+
+	// Verify isolated history.json has zero secret leakage (including echo_alpha query param).
+	histPath := storage.HistoryPath()
+	histData, err := os.ReadFile(histPath)
+	if err != nil {
+		t.Fatalf("expected isolated history.json at %s: %v", histPath, err)
+	}
+	histStr := string(histData)
+	for _, secret := range []string{credAlpha, credQuery, url.QueryEscape(credAlpha), url.QueryEscape(credQuery), base64.StdEncoding.EncodeToString([]byte(credAlpha))} {
+		if strings.Contains(histStr, secret) {
+			t.Fatalf("history.json leaked secret %q:\n%s", secret, histStr)
+		}
+	}
+	if !strings.Contains(histStr, "visible_public_label") {
+		t.Fatalf("expected non-secret query value in history.json, got:\n%s", histStr)
+	}
+}
+
+func TestCollectionRunner_CustomNonHeuristicSecretScrubbing(t *testing.T) {
+	tmp := t.TempDir()
+	rawKey, err := store.GenerateMasterKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := store.ParseMasterKey(rawKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vault, err := store.NewVault(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.NewBoltStore(filepath.Join(tmp, "httli.db"), vault, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	bearerVal := "vault-custom-bearer+val/1"
+	sigVal := "vault-custom-sig+val/2"
+	paramVal := "vault-custom-param+val/3"
+	basicVal := "vault-custom-basic+val/4"
+	loginCred := "vault-login-custom+val/5"
+	publicVal := "non_secret_env_marker"
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/login":
+			if r.Header.Get("X-Login-Sig") != loginCred {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"access_token":"session-tok-abc"}`)
+		case "/vault-echo":
+			if r.Header.Get("Authorization") != "Bearer "+bearerVal || r.Header.Get("X-Amz-Signature") != sigVal {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"b":"`+bearerVal+`","b_q":"`+url.QueryEscape(bearerVal)+`","b_b64":"`+base64.StdEncoding.EncodeToString([]byte(bearerVal))+`","s":"`+sigVal+`","p":"`+paramVal+`","pub":"`+publicVal+`"}`)
+		case "/vault-basic":
+			u, p, ok := r.BasicAuth()
+			if !ok || u != "svc" || p != basicVal {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"basic":"`+basicVal+`","b64":"`+base64.StdEncoding.EncodeToString([]byte(basicVal))+`","pub":"`+publicVal+`"}`)
+		case "/login-protected":
+			if r.Header.Get("Authorization") != "Bearer session-tok-abc" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"ok":true}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	ctx := context.Background()
+	ws := domain.Workspace{ID: "ws_custom_cred", Slug: "custom-cred", Name: "Custom Cred WS"}
+	if err := st.CreateWorkspace(ctx, ws); err != nil {
+		t.Fatal(err)
+	}
+
+	// Store non-heuristic variable names with IsSecret: false.
+	for _, rec := range []domain.EnvVarRecord{
+		{WorkspaceID: ws.ID, EnvName: "prod", Scope: domain.ScopeShared, Key: "CUSTOM_BEARER_ALPHA", IsSecret: false, PlainValue: bearerVal},
+		{WorkspaceID: ws.ID, EnvName: "prod", Scope: domain.ScopeShared, Key: "CUSTOM_SIG_BETA", IsSecret: false, PlainValue: sigVal},
+		{WorkspaceID: ws.ID, EnvName: "prod", Scope: domain.ScopeShared, Key: "CUSTOM_PARAM_GAMMA", IsSecret: false, PlainValue: paramVal},
+		{WorkspaceID: ws.ID, EnvName: "prod", Scope: domain.ScopeShared, Key: "CUSTOM_BASIC_DELTA", IsSecret: false, PlainValue: basicVal},
+		{WorkspaceID: ws.ID, EnvName: "prod", Scope: domain.ScopeShared, Key: "CUSTOM_LOGIN_SIG", IsSecret: false, PlainValue: loginCred},
+		{WorkspaceID: ws.ID, EnvName: "prod", Scope: domain.ScopeShared, Key: "PUBLIC_LABEL", IsSecret: false, PlainValue: publicVal},
+	} {
+		if err := st.PutEnvVar(ctx, rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := st.PutCollectionRequest(ctx, ws.ID, "api", "vault-echo", domain.RequestData{
+		Method:      "GET",
+		URL:         srv.URL + "/vault-echo?token={{CUSTOM_PARAM_GAMMA}}&label={{PUBLIC_LABEL}}",
+		BearerToken: "{{CUSTOM_BEARER_ALPHA}}",
+		Headers:     map[string]string{"X-Amz-Signature": "{{CUSTOM_SIG_BETA}}"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutCollectionRequest(ctx, ws.ID, "api", "vault-basic", domain.RequestData{
+		Method:    "GET",
+		URL:       srv.URL + "/vault-basic",
+		BasicAuth: "svc:{{CUSTOM_BASIC_DELTA}}",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutCollectionRequest(ctx, ws.ID, "auth", "login", domain.RequestData{
+		Method:  "POST",
+		URL:     srv.URL + "/login",
+		Headers: map[string]string{"X-Amz-Signature": "{{CUSTOM_LOGIN_SIG}}", "X-Login-Sig": "{{CUSTOM_LOGIN_SIG}}"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutConnection(ctx, ws.ID, domain.ConnectionProfile{
+		Name:    "login-conn",
+		BaseURL: srv.URL,
+		Auth: &domain.AuthProfile{
+			Type:            "collection_login",
+			LoginCollection: "auth/login",
+			CaptureTokenVar: ".access_token",
+			RefreshOn401:    true,
+			AllowHTTPAuth:   true,
+		},
+		AllowLocalDev: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutCollectionRequest(ctx, ws.ID, "api", "protected", domain.RequestData{
+		Method:     "GET",
+		URL:        srv.URL + "/login-protected",
+		Connection: "login-conn",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	runner, err := NewCollectionRunner(RunnerConfig{Store: st})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pol := domain.SecurityPolicy{
+		Mode:                    domain.ModeCLI,
+		Role:                    domain.RoleRunner,
+		AllowPrivilegedMutators: false,
+		SSRFMode:                domain.SSRFModeOff,
+	}
+
+	res1, err := runner.RunCollectionRequest(ctx, pol, domain.RunRequest{
+		WorkspaceID: ws.ID, CollectionID: "api", RequestID: "vault-echo", EnvName: "prod", UserID: "u1",
+	})
+	if err != nil {
+		t.Fatalf("RunCollectionRequest (vault-echo) failed: %v", err)
+	}
+	if res1.StatusCode != 200 {
+		t.Fatalf("status = %d, want 200", res1.StatusCode)
+	}
+	body1 := string(res1.Body)
+	for _, secret := range []string{bearerVal, sigVal, paramVal} {
+		for _, variant := range []string{
+			secret,
+			url.QueryEscape(secret),
+			base64.StdEncoding.EncodeToString([]byte(secret)),
+		} {
+			if strings.Contains(body1, variant) {
+				t.Fatalf("vault-echo leaked secret variant %q in body:\n%s", variant, body1)
+			}
+		}
+	}
+	if !strings.Contains(body1, publicVal) {
+		t.Fatalf("expected non-secret PUBLIC_LABEL preserved in body, got:\n%s", body1)
+	}
+
+	res2, err := runner.RunCollectionRequest(ctx, pol, domain.RunRequest{
+		WorkspaceID: ws.ID, CollectionID: "api", RequestID: "vault-basic", EnvName: "prod", UserID: "u1",
+	})
+	if err != nil {
+		t.Fatalf("RunCollectionRequest (vault-basic) failed: %v", err)
+	}
+	body2 := string(res2.Body)
+	if strings.Contains(body2, basicVal) || strings.Contains(body2, base64.StdEncoding.EncodeToString([]byte(basicVal))) {
+		t.Fatalf("vault-basic leaked secret in body:\n%s", body2)
+	}
+
+	// Verify collection_login works and marks login credential placeholders cleanly.
+	res3, err := runner.RunCollectionRequest(ctx, pol, domain.RunRequest{
+		WorkspaceID: ws.ID, CollectionID: "api", RequestID: "protected", EnvName: "prod", UserID: "u1",
+	})
+	if err != nil || res3.StatusCode != 200 {
+		t.Fatalf("collection_login protected run failed: res=%+v err=%v", res3, err)
 	}
 }

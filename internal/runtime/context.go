@@ -212,12 +212,21 @@ func (c *Context) ScrubError(err error) error {
 }
 
 // DefaultEnv reads default_env from <HomeDir>/.httli/config.json when AllowLocalFiles is true
-// without touching global config.Global state. Returns "" otherwise.
+// without touching global config.Global state. Falls back to os.UserHomeDir when HomeDir is unset.
+// Returns "" when AllowLocalFiles is false or no config exists.
 func (c *Context) DefaultEnv() string {
-	if c == nil || !c.Policy.AllowLocalFiles || strings.TrimSpace(c.HomeDir) == "" {
+	if c == nil || !c.Policy.AllowLocalFiles {
 		return ""
 	}
-	path := filepath.Join(c.HomeDir, ".httli", "config.json")
+	homeDir := strings.TrimSpace(c.HomeDir)
+	if homeDir == "" {
+		var err error
+		homeDir, err = os.UserHomeDir()
+		if err != nil || strings.TrimSpace(homeDir) == "" {
+			return ""
+		}
+	}
+	path := filepath.Join(homeDir, ".httli", "config.json")
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return ""

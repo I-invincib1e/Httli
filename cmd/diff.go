@@ -98,6 +98,10 @@ func runDiffCommand(args []string) int {
 		fmt.Fprintf(os.Stderr, "Error parsing arguments: %v\n", err)
 		return 1
 	}
+	if err := runtime.ValidateEnvName(runCfg.Env); err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		return 1
+	}
 
 	baseCtx, ws, err := app.NewCLIRuntime(os.Stdout, os.Stderr, os.Stdin, runCfg.Env, policy)
 	if err != nil {
@@ -120,13 +124,21 @@ func runDiffCommand(args []string) int {
 		}
 		envA := strings.TrimSpace(envParts[0])
 		envB := strings.TrimSpace(envParts[1])
+		if err := runtime.ValidateEnvName(envA); err != nil {
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			return 1
+		}
+		if err := runtime.ValidateEnvName(envB); err != nil {
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			return 1
+		}
 
-		leftCfg, err := loadDiffTarget(baseCtx, positionals[0], runCfg)
+		leftCfg, err := loadDiffTarget(baseCtx, ws, positionals[0], runCfg)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error loading target: %v\n", err)
 			return 1
 		}
-		rightCfg, err := loadDiffTarget(baseCtx, positionals[0], runCfg)
+		rightCfg, err := loadDiffTarget(baseCtx, ws, positionals[0], runCfg)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error loading target: %v\n", err)
 			return 1
@@ -147,12 +159,12 @@ func runDiffCommand(args []string) int {
 			fmt.Fprintf(os.Stderr, "Usage:\n  httli diff <collection|url> --envs <envA>,<envB> [flags]\n  httli diff <urlA|colA> <urlB|colB> [flags]\n")
 			return 1
 		}
-		leftCfg, err := loadDiffTarget(baseCtx, positionals[0], runCfg)
+		leftCfg, err := loadDiffTarget(baseCtx, ws, positionals[0], runCfg)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error loading left target: %v\n", err)
 			return 1
 		}
-		rightCfg, err := loadDiffTarget(baseCtx, positionals[1], runCfg)
+		rightCfg, err := loadDiffTarget(baseCtx, ws, positionals[1], runCfg)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error loading right target: %v\n", err)
 			return 1
@@ -183,7 +195,7 @@ func runDiffCommand(args []string) int {
 	return 0
 }
 
-func loadDiffTarget(rtCtx *runtime.Context, target string, runCfg *config.Config) (*config.Config, error) {
+func loadDiffTarget(rtCtx *runtime.Context, ws *workspace.Workspace, target string, runCfg *config.Config) (*config.Config, error) {
 	if config.IsLikelyURLTarget(target) || strings.HasPrefix(strings.TrimSpace(target), "@") {
 		if rtCtx != nil && !rtCtx.Policy.AllowPrivilegedMutators {
 			return nil, &domain.PolicyError{
@@ -198,7 +210,7 @@ func loadDiffTarget(rtCtx *runtime.Context, target string, runCfg *config.Config
 		}
 		return clone, nil
 	}
-	cfg, err := collections.GetRequest(target)
+	cfg, err := collections.GetRequestInWorkspace(ws, target)
 	if err != nil {
 		return nil, err
 	}

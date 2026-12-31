@@ -512,7 +512,16 @@ func TestCLI_RepeatableHeaders_SecretMasking_And_EnvList(t *testing.T) {
 func TestCLI_RealUseErgonomics_UpdatePreserves_FlagOrdering_And_ErrorSanitization(t *testing.T) {
 	workDir, tmpRoot := setupCLIWorkspace(t)
 
+	var (
+		srvMu    sync.Mutex
+		lastMeth string
+		lastAuth string
+	)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srvMu.Lock()
+		lastMeth = r.Method
+		lastAuth = r.Header.Get("Authorization")
+		srvMu.Unlock()
 		w.WriteHeader(200)
 		_, _ = w.Write([]byte(`{"method":"` + r.Method + `","auth":"` + r.Header.Get("Authorization") + `"}`))
 	}))
@@ -543,8 +552,14 @@ func TestCLI_RealUseErgonomics_UpdatePreserves_FlagOrdering_And_ErrorSanitizatio
 	if runRes.ExitCode != 0 {
 		t.Fatalf("collection run with flag before name failed: exit=%d out=%q err=%q", runRes.ExitCode, runRes.Stdout, runRes.Stderr)
 	}
-	if !strings.Contains(runRes.Stdout, `"method": "POST"`) || !strings.Contains(runRes.Stdout, `"auth": "Bearer two"`) {
-		t.Fatalf("expected preserved POST method and updated TOK2 auth, got:\n%s", runRes.Stdout)
+	srvMu.Lock()
+	gotMeth, gotAuth := lastMeth, lastAuth
+	srvMu.Unlock()
+	if gotMeth != "POST" || gotAuth != "Bearer two" {
+		t.Fatalf("expected upstream POST with updated Bearer two, got method=%q auth=%q", gotMeth, gotAuth)
+	}
+	if !strings.Contains(runRes.Stdout, `"method": "POST"`) || !strings.Contains(runRes.Stdout, `"auth": "Bearer [REDACTED]"`) || strings.Contains(runRes.Stdout, `"Bearer two"`) {
+		t.Fatalf("expected preserved POST method and redacted TOK2 auth in CLI output, got:\n%s", runRes.Stdout)
 	}
 
 	// Network error must mask URL credentials on stderr

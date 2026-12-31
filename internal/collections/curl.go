@@ -11,6 +11,7 @@ import (
 	"unicode"
 
 	"github.com/I-invincib1e/httli/internal/config"
+	"github.com/I-invincib1e/httli/internal/workspace"
 )
 
 var placeholderExtractRe = regexp.MustCompile(`\{\{\s*([A-Za-z0-9_]+)\s*\}\}`)
@@ -18,6 +19,12 @@ var placeholderExtractRe = regexp.MustCompile(`\{\{\s*([A-Za-z0-9_]+)\s*\}\}`)
 // ImportCurlCommand parses a curl command string, converts literal secrets into {{VAR}}
 // placeholders, and saves it as a collection request. Returns the generated placeholder var names.
 func ImportCurlCommand(rawName, rawCmd string) ([]string, error) {
+	return ImportCurlCommandInWorkspace(nil, rawName, rawCmd)
+}
+
+// ImportCurlCommandInWorkspace parses a curl command string, converts literal secrets into {{VAR}}
+// placeholders, and saves it into ws's collection storage.
+func ImportCurlCommandInWorkspace(ws *workspace.Workspace, rawName, rawCmd string) ([]string, error) {
 	tokens, err := tokenizeShell(rawCmd)
 	if err != nil {
 		return nil, fmt.Errorf("invalid curl syntax: %w", err)
@@ -220,7 +227,7 @@ func ImportCurlCommand(rawName, rawCmd string) ([]string, error) {
 	}
 
 	placeholders := sanitizeConfigToPlaceholders(cfg)
-	if err := SaveRequest(rawName, cfg); err != nil {
+	if err := SaveRequestInWorkspace(ws, rawName, cfg); err != nil {
 		return nil, err
 	}
 	return placeholders, nil
@@ -679,7 +686,12 @@ func tokenizeShell(input string) ([]string, error) {
 // BuildSkillMarkdown emits a compact, token-efficient markdown reference of saved collections
 // for AI coding agents without MCP schema bloat.
 func BuildSkillMarkdown(prefix string) (string, error) {
-	s, err := loadStorage()
+	return BuildSkillMarkdownInWorkspace(nil, prefix)
+}
+
+// BuildSkillMarkdownInWorkspace emits a compact markdown reference of saved collections inside ws.
+func BuildSkillMarkdownInWorkspace(ws *workspace.Workspace, prefix string) (string, error) {
+	s, err := loadStorageFromWorkspace(ws)
 	if err != nil {
 		return "", fmt.Errorf("no collections found: %w", err)
 	}

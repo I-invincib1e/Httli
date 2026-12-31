@@ -90,8 +90,7 @@ func NewCLIRuntime(stdout, stderr io.Writer, stdin io.Reader, envName string, po
 		stdin = os.Stdin
 	}
 	if envName == "" {
-		_ = config.LoadGlobalConfig()
-		envName = config.Global.DefaultEnv
+		envName = runtime.NewContext(runtime.WithPolicy(policy)).DefaultEnv()
 	}
 
 	workDir := CLIWorkDirForWorkspace(ws)
@@ -191,6 +190,7 @@ func ExecuteCLIRequest(ctx context.Context, rtCtx *runtime.Context, cfg *config.
 	reqCtx.Env = reqScope
 
 	workCfg := runtime.CloneConfig(cfg)
+	markRequestCredentialPlaceholders(workCfg, reqScope)
 	extraSecrets := collectRequestLiteralSecrets(workCfg)
 	refreshScrubber := func() *redact.Scrubber {
 		// In CLI mode, scrub exact resolved secret variants without altering non-secret upstream JSON response bodies via heuristics;
@@ -353,9 +353,11 @@ func ExecuteCLIRequest(ctx context.Context, rtCtx *runtime.Context, cfg *config.
 		}
 	}
 
+	markRequestCredentialPlaceholders(workCfg, reqScope)
 	if err := reqScope.InterpolateConfig(workCfg); err != nil {
 		return nil, scrubber.ScrubError(err)
 	}
+	extraSecrets = appendUniqueSecrets(extraSecrets, collectRequestLiteralSecrets(workCfg)...)
 	scrubber = refreshScrubber()
 
 	if err := runtime.ValidateRuntimePolicy(reqCtx, workCfg); err != nil {
@@ -568,7 +570,7 @@ func ExecuteCLIRequest(ctx context.Context, rtCtx *runtime.Context, cfg *config.
 
 func refreshCLISession(
 	ctx context.Context,
-	_ *workspace.Workspace,
+	ws *workspace.Workspace,
 	pool *client.TransportPool,
 	rc *conn.RefreshCoordinator,
 	policy domain.SecurityPolicy,
@@ -581,6 +583,6 @@ func refreshCLISession(
 	scrubber domain.SecretScrubber,
 ) (*domain.SessionRecord, bool, error) {
 	return refreshConnectionWithLoader(ctx, pool, rc, policy, prof, resolver, envName, sessKey, failedToken, envScope, scrubber, policy.MaxBufferedBodyBytes, func(_ context.Context, name string) (*config.Config, error) {
-		return collections.GetRequest(name)
+		return collections.GetRequestInWorkspace(ws, name)
 	})
 }

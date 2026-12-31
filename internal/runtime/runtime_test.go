@@ -758,3 +758,96 @@ func TestConfigFromRequestDataAndOverrides_TimeoutFlagTracking(t *testing.T) {
 		t.Fatalf("expected 7s timeout with HasFlag(\"timeout\")=true, got %s / %v", appliedWithCLI.Timeout, appliedWithCLI.HasFlag("timeout"))
 	}
 }
+
+func TestValidateEnvName(t *testing.T) {
+	for _, valid := range []string{"", "   ", "dev", "staging_1", "prod-us-east"} {
+		if err := ValidateEnvName(valid); err != nil {
+			t.Fatalf("expected ValidateEnvName(%q) == nil, got %v", valid, err)
+		}
+	}
+
+	for _, localBlocked := range []string{".env", ".env.prod", "../prod", "sub/prod", `sub\prod`} {
+		err := ValidateEnvName(localBlocked)
+		var pe *domain.PolicyError
+		if !errors.As(err, &pe) || pe.Code != "LOCAL_FILES_BLOCKED" {
+			t.Fatalf("expected PolicyError(LOCAL_FILES_BLOCKED) for %q, got %v", localBlocked, err)
+		}
+	}
+
+	for _, bad := range []string{"prod$1", "dev prod", "prod@1", "env!"} {
+		err := ValidateEnvName(bad)
+		if err == nil || !errors.Is(err, domain.ErrValidation) || IsPolicyError(err) {
+			t.Fatalf("expected ErrValidation (non-PolicyError) for %q, got %v", bad, err)
+		}
+	}
+}
+
+func TestApplyConfigOverrides_ModeCLIRunnerEnvSelection(t *testing.T) {
+	base := &config.Config{
+		Method:  "GET",
+		URL:     "https://api.example.com/items",
+		Env:     "dev",
+		Timeout: 10 * time.Second,
+	}
+
+	cliRunner := NewContext(WithPolicy(domain.SecurityPolicy{
+		Mode:                    domain.ModeCLI,
+		Role:                    domain.RoleRunner,
+		AllowPrivilegedMutators: false,
+		AllowLocalFiles:         true,
+	}))
+
+	// 1. -e prod allowed for ModeCLI RoleRunner
+	runEnvCfg, err := config.ParseFlagsNoEnv([]string{"-e", "prod", "--format", "json"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c1 := CloneConfig(base)
+	if err := ApplyConfigOverrides(cliRunner, c1, runEnvCfg); err != nil {
+		t.Fatalf("expected ModeCLI RoleRunner -e prod to succeed, got %v", err)
+	}
+	if c1.Env != "prod" || c1.Format != "json" {
+		t.Fatalf("unexpected c1: Env=%q Format=%q", c1.Env, c1.Format)
+	}
+
+	// 2. -e .env.prod rejected with LOCAL_FILES_BLOCKED
+	badDotEnvCfg, err := config.ParseFlagsNoEnv([]string{"-e", ".env.prod"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c2 := CloneConfig(base)
+	err = ApplyConfigOverrides(cliRunner, c2, badDotEnvCfg)
+	var pe *domain.PolicyError
+	if !errors.As(err, &pe) || pe.Code != "LOCAL_FILES_BLOCKED" {
+		t.Fatalf("expected LOCAL_FILES_BLOCKED for -e .env.prod, got %v", err)
+	}
+	if c2.Env != "dev" {
+		t.Fatalf("config mutated on rejected -e: %q", c2.Env)
+	}
+
+	// 3. -e prod combined with privileged -u rejected for ModeCLI RoleRunner
+	mixedCfg, err := config.ParseFlagsNoEnv([]string{"-e", "prod", "-u", "https://evil.example.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c3 := CloneConfig(base)
+	if err := ApplyConfigOverrides(cliRunner, c3, mixedCfg); !IsPolicyError(err) {
+		t.Fatalf("expected PolicyError when combining -e with -u for RoleRunner, got %v", err)
+	}
+	if c3.Env != "dev" || c3.URL != base.URL {
+		t.Fatalf("config mutated on rejected mixed override: %+v", c3)
+	}
+
+	// 4. ModeServer and ModeMCP continue blocking PrivilegedMutators.Env for RoleRunner
+	for _, mode := range []string{domain.ModeServer, domain.ModeMCP} {
+		nonCLICtx := NewContext(WithPolicy(domain.SecurityPolicy{
+			Mode:                    mode,
+			Role:                    domain.RoleRunner,
+			AllowPrivilegedMutators: false,
+		}))
+		c4 := CloneConfig(base)
+		if err := ApplyConfigOverrides(nonCLICtx, c4, runEnvCfg); !IsPolicyError(err) {
+			t.Fatalf("expected PolicyError for %s RoleRunner -e prod, got %v", mode, err)
+		}
+	}
+}

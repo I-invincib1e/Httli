@@ -7,59 +7,56 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/I-invincib1e/httli/internal/config"
 	"github.com/I-invincib1e/httli/internal/domain"
+	"github.com/I-invincib1e/httli/internal/runtime"
 	"github.com/I-invincib1e/httli/internal/storage"
 	"github.com/I-invincib1e/httli/internal/workspace"
 )
 
-type Storage struct {
-	Requests map[string]RequestData `json:"requests"`
-}
+// Storage is the canonical collection storage schema shared with domain.
+type Storage = domain.CollectionStorage
 
-// RequestData now persists all request fields worth saving.
-// All new fields use omitempty so existing collections.json files
-// deserialize cleanly with zero-valued defaults.
-type RequestData struct {
-	Method          string            `json:"method"`
-	URL             string            `json:"url"`
-	Headers         map[string]string `json:"headers,omitempty"`
-	Body            string            `json:"body,omitempty"`
-	BearerToken     string            `json:"bearer_token,omitempty"`
-	BasicAuth       string            `json:"basic_auth,omitempty"`
-	TimeoutStr      string            `json:"timeout,omitempty"` // stored as "30s"
-	FollowRedirects bool              `json:"follow_redirects,omitempty"`
-	Insecure        bool              `json:"insecure,omitempty"`
-	CACert          string            `json:"cacert,omitempty"`
-	Retry           int               `json:"retry,omitempty"`
-	RetryDelay      int               `json:"retry_delay,omitempty"`
-	RetryBackoff    bool              `json:"retry_backoff,omitempty"`
-	Stream          bool              `json:"stream,omitempty"`
-	Extract         string            `json:"extract,omitempty"`
-	IdleTimeoutStr  string            `json:"idle_timeout,omitempty"`
-	Usage           string            `json:"usage,omitempty"`
-	Assert          []string          `json:"assert,omitempty"`
-	Capture         []string          `json:"capture,omitempty"`
-	Order           *int              `json:"order,omitempty"`
-	Description     string            `json:"description,omitempty"`
-	Connection      string            `json:"connection,omitempty"`
-	CreatedAt       string            `json:"created_at,omitempty"`
-	UpdatedAt       string            `json:"updated_at,omitempty"`
-}
+// RequestData is the canonical saved request template schema shared with domain.
+type RequestData = domain.RequestData
 
 // storagePath returns the resolved collections.json path.
 func storagePath() string {
 	return storage.CollectionsPath()
 }
 
+func resolveWorkspace(ws *workspace.Workspace) (*workspace.Workspace, error) {
+	if ws != nil {
+		return ws, nil
+	}
+	return storage.ResolveWorkspace()
+}
+
+func collectionsPathForWorkspace(ws *workspace.Workspace) (string, *workspace.Workspace, error) {
+	resolved, err := resolveWorkspace(ws)
+	if err != nil {
+		return "", nil, err
+	}
+	return resolved.CollectionsPath(), resolved, nil
+}
+
 // InitStorage ensures the storage directory and file exist with 0700/0600 permissions.
 func InitStorage() error {
-	path := storagePath()
-	if err := storage.EnsureDir(path); err != nil {
+	return InitStorageInWorkspace(nil)
+}
+
+// InitStorageInWorkspace ensures the collection storage directory and file exist inside ws.
+func InitStorageInWorkspace(ws *workspace.Workspace) error {
+	path, _, err := collectionsPathForWorkspace(ws)
+	if err != nil {
+		return err
+	}
+	if err := workspace.EnsureDir(filepath.Dir(path)); err != nil {
 		return err
 	}
 	return workspace.UpdateFileLocked(path, func(existing []byte) ([]byte, error) {
@@ -89,7 +86,15 @@ func decodeStorageBytes(data []byte) (Storage, error) {
 }
 
 func loadStorage() (Storage, error) {
-	data, err := workspace.ReadFileLocked(storagePath())
+	return loadStorageFromWorkspace(nil)
+}
+
+func loadStorageFromWorkspace(ws *workspace.Workspace) (Storage, error) {
+	path, _, err := collectionsPathForWorkspace(ws)
+	if err != nil {
+		return Storage{}, err
+	}
+	data, err := workspace.ReadFileLocked(path)
 	if err != nil {
 		return Storage{}, err
 	}
@@ -105,8 +110,15 @@ func encodeStorage(s Storage) ([]byte, error) {
 }
 
 func updateStorage(fn func(s *Storage) error) error {
-	path := storagePath()
-	if err := storage.EnsureDir(path); err != nil {
+	return updateStorageInWorkspace(nil, fn)
+}
+
+func updateStorageInWorkspace(ws *workspace.Workspace, fn func(s *Storage) error) error {
+	path, _, err := collectionsPathForWorkspace(ws)
+	if err != nil {
+		return err
+	}
+	if err := workspace.EnsureDir(filepath.Dir(path)); err != nil {
 		return err
 	}
 	return workspace.UpdateFileLocked(path, func(existing []byte) ([]byte, error) {
@@ -138,83 +150,24 @@ func exists(s Storage, name string) bool {
 
 // configToRequestData converts a config.Config to a RequestData for storage.
 func configToRequestData(cfg *config.Config) RequestData {
-	rd := RequestData{
-		Method:          cfg.Method,
-		URL:             cfg.URL,
-		Headers:         cfg.Headers,
-		Body:            cfg.Body,
-		BearerToken:     cfg.BearerToken,
-		BasicAuth:       cfg.BasicAuth,
-		FollowRedirects: cfg.FollowRedirects,
-		Insecure:        cfg.Insecure,
-		CACert:          cfg.CACert,
-		Retry:           cfg.Retry,
-		RetryDelay:      cfg.RetryDelay,
-		RetryBackoff:    cfg.RetryBackoff,
-		Stream:          cfg.Stream,
-		Extract:         cfg.Extract,
-		Usage:           cfg.Usage,
-		Assert:          append([]string(nil), cfg.Assert...),
-		Capture:         append([]string(nil), cfg.Capture...),
-		Order:           copyIntPtr(cfg.Order),
-		Connection:      cfg.Conn,
-	}
-	if cfg.Timeout > 0 {
-		rd.TimeoutStr = cfg.Timeout.String()
-	}
-	if cfg.IdleTimeout > 0 {
-		rd.IdleTimeoutStr = cfg.IdleTimeout.String()
-	}
-	return rd
+	return runtime.RequestDataFromConfig(cfg)
 }
 
 // requestDataToConfig hydrates a config.Config from stored RequestData.
 func requestDataToConfig(req RequestData) *config.Config {
-	cfg := &config.Config{
-		Method:          req.Method,
-		URL:             req.URL,
-		Headers:         make(map[string]string),
-		Body:            req.Body,
-		BearerToken:     req.BearerToken,
-		BasicAuth:       req.BasicAuth,
-		FollowRedirects: req.FollowRedirects,
-		Insecure:        req.Insecure,
-		CACert:          req.CACert,
-		Retry:           req.Retry,
-		RetryDelay:      req.RetryDelay,
-		RetryBackoff:    req.RetryBackoff,
-		Stream:          req.Stream,
-		Extract:         req.Extract,
-		Usage:           req.Usage,
-		Assert:          append([]string(nil), req.Assert...),
-		Capture:         append([]string(nil), req.Capture...),
-		Order:           copyIntPtr(req.Order),
-		Conn:            req.Connection,
-		Timeout:         30 * time.Second, // safe default
+	cfg, err := runtime.ConfigFromRequestData(req)
+	if err == nil {
+		return cfg
 	}
-	if req.TimeoutStr != "" {
-		if d, err := time.ParseDuration(req.TimeoutStr); err == nil {
-			cfg.Timeout = d
-			cfg.SetFlags = map[string]bool{"timeout": true}
-		}
+	sanitized := req
+	if _, pErr := time.ParseDuration(sanitized.TimeoutStr); pErr != nil {
+		sanitized.TimeoutStr = ""
 	}
-	if req.IdleTimeoutStr != "" {
-		if d, err := time.ParseDuration(req.IdleTimeoutStr); err == nil {
-			cfg.IdleTimeout = d
-		}
+	if _, pErr := time.ParseDuration(sanitized.IdleTimeoutStr); pErr != nil {
+		sanitized.IdleTimeoutStr = ""
 	}
-	for k, v := range req.Headers {
-		cfg.Headers[k] = v
-	}
+	cfg, _ = runtime.ConfigFromRequestData(sanitized)
 	return cfg
-}
-
-func copyIntPtr(p *int) *int {
-	if p == nil {
-		return nil
-	}
-	v := *p
-	return &v
 }
 
 // ValidateNoLiteralSecrets rejects collection entries containing literal credentials
@@ -304,6 +257,11 @@ func cookieValuesArePlaceholders(v string) bool {
 
 // SaveRequest saves a parsed config into the collection, failing if it already exists.
 func SaveRequest(rawName string, cfg *config.Config) error {
+	return SaveRequestInWorkspace(nil, rawName, cfg)
+}
+
+// SaveRequestInWorkspace saves a parsed config into ws's collection, failing if it already exists.
+func SaveRequestInWorkspace(ws *workspace.Workspace, rawName string, cfg *config.Config) error {
 	name, err := normalizeName(rawName)
 	if err != nil {
 		return err
@@ -312,7 +270,7 @@ func SaveRequest(rawName string, cfg *config.Config) error {
 	if err := ValidateNoLiteralSecrets(rd); err != nil {
 		return err
 	}
-	return updateStorage(func(s *Storage) error {
+	return updateStorageInWorkspace(ws, func(s *Storage) error {
 		if exists(*s, name) {
 			return fmt.Errorf("request '%s' already exists, use 'update' instead", name)
 		}
@@ -328,11 +286,16 @@ func SaveRequest(rawName string, cfg *config.Config) error {
 // When cfg.SetFlags is present (CLI invocation), only explicitly passed flags are updated,
 // preserving existing method, URL, headers, body, auth, timeout, and retry settings.
 func UpdateRequest(rawName string, cfg *config.Config) error {
+	return UpdateRequestInWorkspace(nil, rawName, cfg)
+}
+
+// UpdateRequestInWorkspace updates an existing request in ws's collection.
+func UpdateRequestInWorkspace(ws *workspace.Workspace, rawName string, cfg *config.Config) error {
 	name, err := normalizeName(rawName)
 	if err != nil {
 		return err
 	}
-	return updateStorage(func(s *Storage) error {
+	return updateStorageInWorkspace(ws, func(s *Storage) error {
 		existing, ok := s.Requests[name]
 		if !ok {
 			return fmt.Errorf("request '%s' not found, use 'save' instead", name)
@@ -353,6 +316,10 @@ func UpdateRequest(rawName string, cfg *config.Config) error {
 
 		rd.CreatedAt = existing.CreatedAt     // preserve original creation time
 		rd.Description = existing.Description // preserve description
+		rd.Version = existing.Version
+		rd.ETag = existing.ETag
+		rd.OwnerID = existing.OwnerID
+		rd.UpdatedBy = existing.UpdatedBy
 		rd.UpdatedAt = time.Now().Format(time.RFC3339)
 		s.Requests[name] = rd
 		return nil
@@ -361,11 +328,16 @@ func UpdateRequest(rawName string, cfg *config.Config) error {
 
 // DescribeRequest sets or updates the description for a saved request.
 func DescribeRequest(rawName, description string) error {
+	return DescribeRequestInWorkspace(nil, rawName, description)
+}
+
+// DescribeRequestInWorkspace sets or updates the description for a saved request in ws.
+func DescribeRequestInWorkspace(ws *workspace.Workspace, rawName, description string) error {
 	name, err := normalizeName(rawName)
 	if err != nil {
 		return err
 	}
-	return updateStorage(func(s *Storage) error {
+	return updateStorageInWorkspace(ws, func(s *Storage) error {
 		req, ok := s.Requests[name]
 		if !ok {
 			return fmt.Errorf("request '%s' not found", name)
@@ -379,11 +351,16 @@ func DescribeRequest(rawName, description string) error {
 
 // DeleteRequest removes a request from the collection.
 func DeleteRequest(rawName string) error {
+	return DeleteRequestInWorkspace(nil, rawName)
+}
+
+// DeleteRequestInWorkspace removes a request from ws's collection.
+func DeleteRequestInWorkspace(ws *workspace.Workspace, rawName string) error {
 	name, err := normalizeName(rawName)
 	if err != nil {
 		return err
 	}
-	return updateStorage(func(s *Storage) error {
+	return updateStorageInWorkspace(ws, func(s *Storage) error {
 		if !exists(*s, name) {
 			return fmt.Errorf("request '%s' not found", name)
 		}
@@ -395,11 +372,16 @@ func DeleteRequest(rawName string) error {
 // GetRequest retrieves a saved request and builds a Config from it.
 // Does NOT call InterpolateAll — callers must do that explicitly.
 func GetRequest(rawName string) (*config.Config, error) {
+	return GetRequestInWorkspace(nil, rawName)
+}
+
+// GetRequestInWorkspace retrieves a saved request from ws and hydrates a Config from it.
+func GetRequestInWorkspace(ws *workspace.Workspace, rawName string) (*config.Config, error) {
 	name, err := normalizeName(rawName)
 	if err != nil {
 		return nil, err
 	}
-	s, err := loadStorage()
+	s, err := loadStorageFromWorkspace(ws)
 	if err != nil {
 		return nil, err
 	}
@@ -419,10 +401,20 @@ func ListCollections() {
 
 // ListCollectionsTo writes saved collections grouped by namespace to w.
 func ListCollectionsTo(w io.Writer) {
+	ListCollectionsToInWorkspace(nil, w)
+}
+
+// ListCollectionsToInWorkspace writes saved collections from ws grouped by namespace to w.
+func ListCollectionsToInWorkspace(ws *workspace.Workspace, w io.Writer) {
 	if w == nil {
 		w = os.Stdout
 	}
-	s, err := loadStorage()
+	resolved, err := resolveWorkspace(ws)
+	if err != nil {
+		fmt.Fprintln(w, "No collections found. Use 'httli collection save <name> [options]' to create one.")
+		return
+	}
+	s, err := loadStorageFromWorkspace(resolved)
 	if err != nil || len(s.Requests) == 0 {
 		fmt.Fprintln(w, "No collections found. Use 'httli collection save <name> [options]' to create one.")
 		return
@@ -484,14 +476,19 @@ func ListCollectionsTo(w io.Writer) {
 		}
 	}
 
-	if storage.IsProjectLocal() {
-		fmt.Fprintf(w, "\n  (project-local: %s)\n", storagePath())
+	if resolved != nil && resolved.IsLocal {
+		fmt.Fprintf(w, "\n  (project-local: %s)\n", resolved.CollectionsPath())
 	}
 }
 
 // ListAllNames returns all collection names sorted deterministically (for run-all pattern matching).
 func ListAllNames() ([]string, error) {
-	s, err := loadStorage()
+	return ListAllNamesInWorkspace(nil)
+}
+
+// ListAllNamesInWorkspace returns all collection names in ws sorted deterministically.
+func ListAllNamesInWorkspace(ws *workspace.Workspace) ([]string, error) {
+	s, err := loadStorageFromWorkspace(ws)
 	if err != nil {
 		return nil, err
 	}
@@ -510,10 +507,15 @@ func ListAllNames() ([]string, error) {
 //  2. Capture dependencies (--capture VAR=.path -> {{VAR}}) ensure producers execute before
 //     dependent consumers within the batch, preserving the base priority order among independent steps.
 func ResolveExecutionOrder(targets []string) ([]string, error) {
+	return ResolveExecutionOrderInWorkspace(nil, targets)
+}
+
+// ResolveExecutionOrderInWorkspace returns targets ordered deterministically using ws's collections.
+func ResolveExecutionOrderInWorkspace(ws *workspace.Workspace, targets []string) ([]string, error) {
 	if len(targets) <= 1 {
 		return append([]string(nil), targets...), nil
 	}
-	s, err := loadStorage()
+	s, err := loadStorageFromWorkspace(ws)
 	if err != nil {
 		return nil, err
 	}
@@ -621,10 +623,19 @@ func selectProducer(producers []int, consumer int) int {
 
 // ExportCollections writes all collections to a file.
 func ExportCollections(path string) error {
-	if err := InitStorage(); err != nil {
+	return ExportCollectionsInWorkspace(nil, path)
+}
+
+// ExportCollectionsInWorkspace writes all collections in ws to path.
+func ExportCollectionsInWorkspace(ws *workspace.Workspace, path string) error {
+	resolved, err := resolveWorkspace(ws)
+	if err != nil {
 		return err
 	}
-	s, err := loadStorage()
+	if err := InitStorageInWorkspace(resolved); err != nil {
+		return err
+	}
+	s, err := loadStorageFromWorkspace(resolved)
 	if err != nil {
 		return err
 	}
@@ -657,10 +668,19 @@ func ImportCollections(path string, mode string) error {
 
 // ImportCollectionsTo reads a JSON file, merges into current storage under a file lock, and reports to w.
 func ImportCollectionsTo(w io.Writer, path string, mode string) error {
+	return ImportCollectionsInWorkspace(nil, path, mode, w)
+}
+
+// ImportCollectionsInWorkspace reads a JSON file, merges into ws's storage under a file lock, and reports to w.
+func ImportCollectionsInWorkspace(ws *workspace.Workspace, path string, mode string, w io.Writer) error {
 	if w == nil {
 		w = os.Stdout
 	}
-	if err := InitStorage(); err != nil {
+	resolved, err := resolveWorkspace(ws)
+	if err != nil {
+		return err
+	}
+	if err := InitStorageInWorkspace(resolved); err != nil {
 		return err
 	}
 
@@ -686,7 +706,7 @@ func ImportCollectionsTo(w io.Writer, path string, mode string) error {
 	}
 
 	var added, skipped, overwritten int
-	if err := updateStorage(func(s *Storage) error {
+	if err := updateStorageInWorkspace(resolved, func(s *Storage) error {
 		added, skipped, overwritten = 0, 0, 0
 		for name, req := range incoming.Requests {
 			if exists(*s, name) {
@@ -715,7 +735,12 @@ func ImportCollectionsTo(w io.Writer, path string, mode string) error {
 
 // LoadAll returns a snapshot copy of all saved requests under shared lock.
 func LoadAll() (Storage, error) {
-	s, err := loadStorage()
+	return LoadAllInWorkspace(nil)
+}
+
+// LoadAllInWorkspace returns a snapshot copy of all saved requests in ws under shared lock.
+func LoadAllInWorkspace(ws *workspace.Workspace) (Storage, error) {
+	s, err := loadStorageFromWorkspace(ws)
 	if err != nil && errors.Is(err, os.ErrNotExist) {
 		return Storage{Requests: make(map[string]RequestData)}, nil
 	}

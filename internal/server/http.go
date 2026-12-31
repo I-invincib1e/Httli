@@ -5,6 +5,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,20 +13,38 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/I-invincib1e/httli/internal/auth"
+	"github.com/I-invincib1e/httli/internal/collections"
+	"github.com/I-invincib1e/httli/internal/config"
+	"github.com/I-invincib1e/httli/internal/conn"
 	"github.com/I-invincib1e/httli/internal/domain"
 	"github.com/I-invincib1e/httli/internal/store"
 )
 
+var (
+	validWorkspaceSlugRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,62}$`)
+	validUsernameRe      = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
+	validEnvNameRe       = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+	validHTTPMethodRe    = regexp.MustCompile(`^[A-Za-z-]+$`)
+)
+
 const (
-	maxJSONBodyBytes = 1 * 1024 * 1024
-	defaultAuditLim  = 100
-	maxAuditLim      = 1000
+	maxJSONBodyBytes       = 1 * 1024 * 1024
+	defaultAuditLim        = 100
+	maxAuditLim            = 1000
+	defaultBodyReadTimeout = 15 * time.Second
+	defaultAuthRateLimit   = 20
+	defaultAuthRateWindow  = 1 * time.Minute
+	defaultMaxRateLimitIPs = 4096
+	oidcStateCookieName    = "httli_oidc_state"
 )
 
 // Config configures a Server with explicitly injected dependencies.
@@ -36,6 +55,14 @@ type Config struct {
 	Scrubber          domain.SecretScrubber
 	BasePolicy        domain.SecurityPolicy
 	TrustProxyHeaders bool
+	TrustedProxyCIDRs []netip.Prefix
+	BodyReadTimeout   time.Duration
+	TLSCertFile       string
+	TLSKeyFile        string
+	AuthRateLimit     int // 0 uses default (20); <0 disables per-IP auth rate limiting
+	AuthRateWindow    time.Duration
+	MaxRateLimitIPs   int
+	Now               func() time.Time
 }
 
 // EnvConfig configures NewServerFromEnv for httli serve startup.
@@ -47,17 +74,30 @@ type EnvConfig struct {
 	Scrubber          domain.SecretScrubber
 	BasePolicy        domain.SecurityPolicy
 	TrustProxyHeaders bool
+	TrustedProxyCIDRs []netip.Prefix
+	BodyReadTimeout   time.Duration
+	TLSCertFile       string
+	TLSKeyFile        string
+	AuthRateLimit     int
+	AuthRateWindow    time.Duration
+	MaxRateLimitIPs   int
 }
 
 // Server serves the /v1 HTTP and SSE API.
 type Server struct {
-	store      domain.WorkspaceStore
-	auth       *auth.Service
-	runner     domain.Runner
-	scrubber   domain.SecretScrubber
-	basePolicy domain.SecurityPolicy
-	trustProxy bool
-	closer     io.Closer
+	store             domain.WorkspaceStore
+	auth              *auth.Service
+	runner            domain.Runner
+	scrubber          domain.SecretScrubber
+	basePolicy        domain.SecurityPolicy
+	trustProxy        bool
+	trustedProxyCIDRs []netip.Prefix
+	bodyReadTimeout   time.Duration
+	tlsCertFile       string
+	tlsKeyFile        string
+	authLimiter       *ipRateLimiter
+	now               func() time.Time
+	closer            io.Closer
 }
 
 // NewServer constructs a Server from validated Store and Auth dependencies.
@@ -68,6 +108,45 @@ func NewServer(cfg Config) (*Server, error) {
 	if cfg.Auth == nil {
 		return nil, fmt.Errorf("%w: auth service is required", domain.ErrValidation)
 	}
+	certFile := strings.TrimSpace(cfg.TLSCertFile)
+	keyFile := strings.TrimSpace(cfg.TLSKeyFile)
+	if (certFile == "") != (keyFile == "") {
+		return nil, fmt.Errorf("%w: both tls_cert_file and tls_key_file must be provided together", domain.ErrValidation)
+	}
+	var trustedCIDRs []netip.Prefix
+	for _, p := range cfg.TrustedProxyCIDRs {
+		if !p.IsValid() {
+			return nil, fmt.Errorf("%w: invalid trusted proxy CIDR", domain.ErrValidation)
+		}
+		trustedCIDRs = append(trustedCIDRs, p)
+	}
+
+	readTimeout := cfg.BodyReadTimeout
+	if readTimeout <= 0 {
+		readTimeout = defaultBodyReadTimeout
+	}
+	nowFn := cfg.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+
+	var limiter *ipRateLimiter
+	if cfg.AuthRateLimit >= 0 {
+		limit := cfg.AuthRateLimit
+		if limit == 0 {
+			limit = defaultAuthRateLimit
+		}
+		win := cfg.AuthRateWindow
+		if win <= 0 {
+			win = defaultAuthRateWindow
+		}
+		maxIPs := cfg.MaxRateLimitIPs
+		if maxIPs <= 0 {
+			maxIPs = defaultMaxRateLimitIPs
+		}
+		limiter = newIPRateLimiter(limit, win, maxIPs, nowFn)
+	}
+
 	base := cfg.BasePolicy
 	base.Mode = domain.ModeServer
 	base.AllowLocalFiles = false
@@ -76,13 +155,24 @@ func NewServer(cfg Config) (*Server, error) {
 	base.SSRFMode = domain.SSRFModeStrict
 
 	return &Server{
-		store:      cfg.Store,
-		auth:       cfg.Auth,
-		runner:     cfg.Runner,
-		scrubber:   cfg.Scrubber,
-		basePolicy: base,
-		trustProxy: cfg.TrustProxyHeaders,
+		store:             cfg.Store,
+		auth:              cfg.Auth,
+		runner:            cfg.Runner,
+		scrubber:          cfg.Scrubber,
+		basePolicy:        base,
+		trustProxy:        cfg.TrustProxyHeaders,
+		trustedProxyCIDRs: trustedCIDRs,
+		bodyReadTimeout:   readTimeout,
+		tlsCertFile:       certFile,
+		tlsKeyFile:        keyFile,
+		authLimiter:       limiter,
+		now:               nowFn,
 	}, nil
+}
+
+// TLSEnabled reports whether TLS certificate and key files are configured.
+func (s *Server) TLSEnabled() bool {
+	return s.tlsCertFile != "" && s.tlsKeyFile != ""
 }
 
 // NewServerFromEnv initializes Vault (failing fast if HTTLI_MASTER_KEY is missing or <32 bytes),
@@ -143,6 +233,13 @@ func NewServerFromEnv(cfg EnvConfig) (*Server, error) {
 		Scrubber:          cfg.Scrubber,
 		BasePolicy:        cfg.BasePolicy,
 		TrustProxyHeaders: cfg.TrustProxyHeaders,
+		TrustedProxyCIDRs: cfg.TrustedProxyCIDRs,
+		BodyReadTimeout:   cfg.BodyReadTimeout,
+		TLSCertFile:       cfg.TLSCertFile,
+		TLSKeyFile:        cfg.TLSKeyFile,
+		AuthRateLimit:     cfg.AuthRateLimit,
+		AuthRateWindow:    cfg.AuthRateWindow,
+		MaxRateLimitIPs:   cfg.MaxRateLimitIPs,
 	})
 	if err != nil {
 		_ = boltStore.Close()
@@ -167,17 +264,63 @@ func (s *Server) Close() error {
 	return nil
 }
 
-// ListenAndServe starts the HTTP server with safe timeouts and graceful shutdown on ctx cancellation.
-func (s *Server) ListenAndServe(ctx context.Context, addr string) error {
+func (s *Server) buildHTTPServer(addr string) *http.Server {
 	httpSrv := &http.Server{
 		Addr:              addr,
 		Handler:           s,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       60 * time.Second,
+		// WriteTimeout is intentionally omitted so long-lived SSE /run streams are not severed;
+		// request body reads are bounded per-request via ResponseController.SetReadDeadline.
 	}
+	if s.TLSEnabled() {
+		httpSrv.TLSConfig = &tls.Config{
+			MinVersion: tls.VersionTLS12,
+		}
+	}
+	return httpSrv
+}
+
+// ListenAndServe starts the HTTP (or TLS 1.2+) server with safe timeouts and graceful shutdown on ctx cancellation.
+func (s *Server) ListenAndServe(ctx context.Context, addr string) error {
+	httpSrv := s.buildHTTPServer(addr)
 	errCh := make(chan error, 1)
 	go func() {
-		err := httpSrv.ListenAndServe()
+		var err error
+		if s.TLSEnabled() {
+			err = httpSrv.ListenAndServeTLS(s.tlsCertFile, s.tlsKeyFile)
+		} else {
+			err = httpSrv.ListenAndServe()
+		}
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+			return
+		}
+		errCh <- nil
+	}()
+
+	select {
+	case <-ctx.Done():
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = httpSrv.Shutdown(shutCtx)
+		return <-errCh
+	case err := <-errCh:
+		return err
+	}
+}
+
+// ServeListener serves HTTP (or TLS 1.2+) over an already-bound net.Listener with graceful shutdown.
+func (s *Server) ServeListener(ctx context.Context, ln net.Listener) error {
+	httpSrv := s.buildHTTPServer(ln.Addr().String())
+	errCh := make(chan error, 1)
+	go func() {
+		var err error
+		if s.TLSEnabled() {
+			err = httpSrv.ServeTLS(ln, s.tlsCertFile, s.tlsKeyFile)
+		} else {
+			err = httpSrv.Serve(ln)
+		}
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 			return
@@ -240,6 +383,28 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		s.handleCreateToken(w, r)
 		return
+
+	case "/v1/workspaces":
+		switch r.Method {
+		case http.MethodGet:
+			s.handleListWorkspaces(w, r)
+		case http.MethodPost:
+			s.handleCreateWorkspace(w, r)
+		default:
+			s.methodNotAllowed(w, http.MethodGet, http.MethodPost)
+		}
+		return
+
+	case "/v1/users":
+		switch r.Method {
+		case http.MethodGet:
+			s.handleListUsers(w, r)
+		case http.MethodPost:
+			s.handleCreateUser(w, r)
+		default:
+			s.methodNotAllowed(w, http.MethodGet, http.MethodPost)
+		}
+		return
 	}
 
 	if strings.HasPrefix(path, "/v1/tokens/") {
@@ -250,6 +415,23 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			s.handleRevokeToken(w, r, tokID)
+			return
+		}
+	}
+
+	if strings.HasPrefix(path, "/v1/users/") {
+		rawUserID := strings.TrimPrefix(path, "/v1/users/")
+		if rawUserID != "" && !strings.Contains(rawUserID, "/") {
+			userID, err := url.PathUnescape(rawUserID)
+			if err != nil || !isValidPathSegment(userID) {
+				s.writeError(w, http.StatusBadRequest, "bad_request", "invalid user id")
+				return
+			}
+			if r.Method != http.MethodPatch {
+				s.methodNotAllowed(w, http.MethodPatch)
+				return
+			}
+			s.handlePatchUser(w, r, userID)
 			return
 		}
 	}
@@ -326,6 +508,90 @@ func (s *Server) dispatchWorkspaceRoute(w http.ResponseWriter, r *http.Request, 
 			s.handleAudit(w, r, wsID)
 			return
 		}
+
+	case "memberships":
+		if len(parts) == 2 {
+			switch r.Method {
+			case http.MethodGet:
+				s.handleListMemberships(w, r, wsID)
+			case http.MethodPut:
+				s.handlePutMembership(w, r, wsID)
+			default:
+				s.methodNotAllowed(w, http.MethodGet, http.MethodPut)
+			}
+			return
+		}
+		if len(parts) == 4 {
+			targetUserID, err1 := url.PathUnescape(parts[2])
+			envName, err2 := url.PathUnescape(parts[3])
+			if err1 != nil || err2 != nil || !isValidPathSegment(targetUserID) || !isValidMembershipEnv(envName) {
+				s.writeError(w, http.StatusBadRequest, "bad_request", "invalid membership path")
+				return
+			}
+			if r.Method != http.MethodDelete {
+				s.methodNotAllowed(w, http.MethodDelete)
+				return
+			}
+			s.handleDeleteMembership(w, r, wsID, targetUserID, envName)
+			return
+		}
+
+	case "collections":
+		if len(parts) == 2 {
+			if r.Method != http.MethodGet {
+				s.methodNotAllowed(w, http.MethodGet)
+				return
+			}
+			s.handleListCollections(w, r, wsID)
+			return
+		}
+		if len(parts) == 4 {
+			colID, err1 := url.PathUnescape(parts[2])
+			reqID, err2 := url.PathUnescape(parts[3])
+			if err1 != nil || err2 != nil || !isValidPathSegment(colID) || !isValidPathSegment(reqID) {
+				s.writeError(w, http.StatusBadRequest, "bad_request", "invalid collection request path")
+				return
+			}
+			switch r.Method {
+			case http.MethodGet:
+				s.handleGetCollectionRequest(w, r, wsID, colID, reqID)
+			case http.MethodPut:
+				s.handlePutCollectionRequest(w, r, wsID, colID, reqID)
+			case http.MethodDelete:
+				s.handleDeleteCollectionRequest(w, r, wsID, colID, reqID)
+			default:
+				s.methodNotAllowed(w, http.MethodGet, http.MethodPut, http.MethodDelete)
+			}
+			return
+		}
+
+	case "connections":
+		if len(parts) == 2 {
+			if r.Method != http.MethodGet {
+				s.methodNotAllowed(w, http.MethodGet)
+				return
+			}
+			s.handleListConnections(w, r, wsID)
+			return
+		}
+		if len(parts) == 3 {
+			connName, err := url.PathUnescape(parts[2])
+			if err != nil || !isValidPathSegment(connName) {
+				s.writeError(w, http.StatusBadRequest, "bad_request", "invalid connection name")
+				return
+			}
+			switch r.Method {
+			case http.MethodGet:
+				s.handleGetConnection(w, r, wsID, connName)
+			case http.MethodPut:
+				s.handlePutConnection(w, r, wsID, connName)
+			case http.MethodDelete:
+				s.handleDeleteConnection(w, r, wsID, connName)
+			default:
+				s.methodNotAllowed(w, http.MethodGet, http.MethodPut, http.MethodDelete)
+			}
+			return
+		}
 	}
 
 	s.writeError(w, http.StatusNotFound, "not_found", "not found")
@@ -339,6 +605,9 @@ type loginRequest struct {
 }
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	if !s.allowAuthRequest(w, r, "auth.login") {
+		return
+	}
 	var req loginRequest
 	if err := s.decodeJSONBody(w, r, &req); err != nil {
 		s.writeError(w, http.StatusBadRequest, "bad_request", err.Error())
@@ -348,6 +617,9 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	res, err := s.auth.LoginPassword(r.Context(), req.Username, req.Password)
 	if err != nil {
 		status, code := mapDomainError(err)
+		if status == http.StatusTooManyRequests {
+			w.Header().Set("Retry-After", "1")
+		}
 		s.emitAudit(r.Context(), domain.AuditEvent{
 			Action:     "auth.login",
 			TargetType: "user",
@@ -373,16 +645,31 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleOIDCLogin(w http.ResponseWriter, r *http.Request) {
+	if !s.allowAuthRequest(w, r, "auth.oidc_login") {
+		return
+	}
 	if !s.auth.OIDCEnabled() {
 		s.writeError(w, http.StatusNotImplemented, "oidc_disabled", "OIDC is not configured")
 		return
 	}
-	authURL, state, err := s.auth.StartOIDCLogin(r.Context())
+	authURL, state, sealedCookie, err := s.auth.StartOIDCLoginForClientWithToken(r.Context(), s.clientIP(r))
 	if err != nil {
 		status, code := mapDomainError(err)
+		if status == http.StatusTooManyRequests {
+			w.Header().Set("Retry-After", "1")
+		}
 		s.writeError(w, status, code, s.scrubErrMsg(err))
 		return
 	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     oidcStateCookieName,
+		Value:    sealedCookie,
+		Path:     "/v1/auth/oidc",
+		HttpOnly: true,
+		Secure:   r.TLS != nil || s.TLSEnabled(),
+		SameSite: http.SameSiteLaxMode,
+		MaxAge:   600,
+	})
 	if r.URL.Query().Get("mode") == "json" || strings.Contains(strings.ToLower(r.Header.Get("Accept")), "application/json") {
 		s.writeJSON(w, http.StatusOK, map[string]string{
 			"authorization_url": authURL,
@@ -394,9 +681,25 @@ func (s *Server) handleOIDCLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
+	if !s.allowAuthRequest(w, r, "auth.oidc_callback") {
+		return
+	}
 	if !s.auth.OIDCEnabled() {
 		s.writeError(w, http.StatusNotImplemented, "oidc_disabled", "OIDC is not configured")
 		return
+	}
+	var sealedCookie string
+	if c, err := r.Cookie(oidcStateCookieName); err == nil {
+		sealedCookie = c.Value
+		http.SetCookie(w, &http.Cookie{
+			Name:     oidcStateCookieName,
+			Value:    "",
+			Path:     "/v1/auth/oidc",
+			HttpOnly: true,
+			Secure:   r.TLS != nil || s.TLSEnabled(),
+			SameSite: http.SameSiteLaxMode,
+			MaxAge:   -1,
+		})
 	}
 	q := r.URL.Query()
 	if idpErr := q.Get("error"); idpErr != "" {
@@ -411,7 +714,7 @@ func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	res, err := s.auth.CompleteOIDCCallback(r.Context(), q.Get("code"), q.Get("state"))
+	res, err := s.auth.CompleteOIDCCallbackWithToken(r.Context(), q.Get("code"), q.Get("state"), sealedCookie)
 	if err != nil {
 		status, code := mapDomainError(err)
 		s.emitAudit(r.Context(), domain.AuditEvent{
@@ -1577,6 +1880,14 @@ func (s *Server) handleAudit(w http.ResponseWriter, r *http.Request, wsIDOrSlug 
 // --- Helpers ---
 
 func (s *Server) decodeJSONBody(w http.ResponseWriter, r *http.Request, dst interface{}) error {
+	if s.bodyReadTimeout > 0 {
+		rc := http.NewResponseController(w)
+		if err := rc.SetReadDeadline(time.Now().Add(s.bodyReadTimeout)); err == nil {
+			defer func() {
+				_ = rc.SetReadDeadline(time.Time{})
+			}()
+		}
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
 	dec := json.NewDecoder(r.Body)
 	if err := dec.Decode(dst); err != nil {
@@ -1635,6 +1946,34 @@ func (s *Server) scrubErrMsg(err error) string {
 	return err.Error()
 }
 
+type syncAuditAppender interface {
+	AppendSync(ctx context.Context, ev domain.AuditEvent) error
+}
+
+type auditLoggerProvider interface {
+	AuditLogger() *store.AuditLogger
+}
+
+func isCriticalServerAuditAction(action string) bool {
+	lower := strings.ToLower(strings.TrimSpace(action))
+	for _, prefix := range []string{
+		"auth.",
+		"token.",
+		"secret.",
+		"user.",
+		"workspace.",
+		"membership.",
+		"collection.",
+		"connection.",
+		"vault.",
+	} {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Server) emitAudit(ctx context.Context, ev domain.AuditEvent) {
 	if s.store == nil {
 		return
@@ -1642,22 +1981,231 @@ func (s *Server) emitAudit(ctx context.Context, ev domain.AuditEvent) {
 	if s.scrubber != nil {
 		ev = scrubAuditEvent(ev, s.scrubber)
 	}
+	if isCriticalServerAuditAction(ev.Action) {
+		if p, ok := s.store.(auditLoggerProvider); ok {
+			if al := p.AuditLogger(); al != nil {
+				_ = al.AppendSync(ctx, ev)
+				return
+			}
+		}
+		if sa, ok := s.store.(syncAuditAppender); ok {
+			_ = sa.AppendSync(ctx, ev)
+			return
+		}
+	}
 	_ = s.store.AppendAudit(ctx, ev)
 }
 
+func (s *Server) allowAuthRequest(w http.ResponseWriter, r *http.Request, action string) bool {
+	if s.authLimiter == nil {
+		return true
+	}
+	ip := s.clientIP(r)
+	allowed, retryAfter := s.authLimiter.allow(ip)
+	if allowed {
+		return true
+	}
+	if retryAfter < 1 {
+		retryAfter = 1
+	}
+	w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+	s.emitAudit(r.Context(), domain.AuditEvent{
+		Action:     action,
+		StatusCode: http.StatusTooManyRequests,
+		RemoteIP:   ip,
+		Outcome:    "denied",
+		Summary:    map[string]string{"reason": "rate_limited"},
+	})
+	s.writeError(w, http.StatusTooManyRequests, "too_many_requests", "rate limit exceeded")
+	return false
+}
+
 func (s *Server) clientIP(r *http.Request) string {
+	peerRaw := strings.TrimSpace(r.RemoteAddr)
+	if host, _, err := net.SplitHostPort(peerRaw); err == nil && host != "" {
+		peerRaw = host
+	}
+	peerAddr, peerOK := parseIPAddr(peerRaw)
+
+	if len(s.trustedProxyCIDRs) > 0 {
+		if !peerOK || !ipInPrefixes(peerAddr, s.trustedProxyCIDRs) {
+			if peerOK {
+				return peerAddr.String()
+			}
+			return peerRaw
+		}
+		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+			parts := strings.Split(xff, ",")
+			for i := len(parts) - 1; i >= 0; i-- {
+				ip, ok := parseForwardedIP(parts[i])
+				if !ok {
+					// Stop walking left if any untrusted/malformed entry is encountered.
+					break
+				}
+				if !ipInPrefixes(ip, s.trustedProxyCIDRs) {
+					return ip.String()
+				}
+			}
+		}
+		if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
+			if ip, ok := parseForwardedIP(xri); ok && !ipInPrefixes(ip, s.trustedProxyCIDRs) {
+				return ip.String()
+			}
+		}
+		return peerAddr.String()
+	}
+
 	if s.trustProxy {
 		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
-			if first, _, _ := strings.Cut(xff, ","); strings.TrimSpace(first) != "" {
-				return strings.TrimSpace(first)
+			parts := strings.Split(xff, ",")
+			if len(parts) > 0 {
+				if ip, ok := parseForwardedIP(parts[len(parts)-1]); ok {
+					return ip.String()
+				}
+			}
+		}
+		if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
+			if ip, ok := parseForwardedIP(xri); ok {
+				return ip.String()
 			}
 		}
 	}
-	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
-	if err == nil && host != "" {
-		return host
+
+	if peerOK {
+		return peerAddr.String()
 	}
-	return strings.TrimSpace(r.RemoteAddr)
+	return peerRaw
+}
+
+func parseIPAddr(raw string) (netip.Addr, bool) {
+	s := strings.TrimSpace(raw)
+	s = strings.Trim(s, "[]")
+	if s == "" {
+		return netip.Addr{}, false
+	}
+	addr, err := netip.ParseAddr(s)
+	if err != nil {
+		return netip.Addr{}, false
+	}
+	return addr.Unmap(), true
+}
+
+func parseForwardedIP(raw string) (netip.Addr, bool) {
+	s := strings.TrimSpace(raw)
+	s = strings.Trim(s, `"`)
+	if s == "" {
+		return netip.Addr{}, false
+	}
+	if ap, err := netip.ParseAddrPort(s); err == nil {
+		return ap.Addr().Unmap(), true
+	}
+	return parseIPAddr(s)
+}
+
+func ipInPrefixes(addr netip.Addr, prefixes []netip.Prefix) bool {
+	for _, p := range prefixes {
+		if p.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+type ipBucket struct {
+	tokens     float64
+	lastRefill time.Time
+	lastSeen   time.Time
+}
+
+type ipRateLimiter struct {
+	mu      sync.Mutex
+	limit   int
+	window  time.Duration
+	maxIPs  int
+	now     func() time.Time
+	entries map[string]*ipBucket
+}
+
+func newIPRateLimiter(limit int, window time.Duration, maxIPs int, now func() time.Time) *ipRateLimiter {
+	return &ipRateLimiter{
+		limit:   limit,
+		window:  window,
+		maxIPs:  maxIPs,
+		now:     now,
+		entries: make(map[string]*ipBucket),
+	}
+}
+
+func (l *ipRateLimiter) allow(ip string) (allowed bool, retryAfterSec int) {
+	now := l.now()
+	ratePerSec := float64(l.limit) / l.window.Seconds()
+	maxTokens := float64(l.limit)
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	b, exists := l.entries[ip]
+	if !exists {
+		if len(l.entries) >= l.maxIPs {
+			l.evictLocked(now)
+		}
+		b = &ipBucket{
+			tokens:     maxTokens,
+			lastRefill: now,
+			lastSeen:   now,
+		}
+		l.entries[ip] = b
+	} else {
+		elapsed := now.Sub(b.lastRefill).Seconds()
+		if elapsed > 0 {
+			b.tokens += elapsed * ratePerSec
+			if b.tokens > maxTokens {
+				b.tokens = maxTokens
+			}
+			b.lastRefill = now
+		}
+		b.lastSeen = now
+	}
+
+	if b.tokens >= 1.0 {
+		b.tokens -= 1.0
+		return true, 0
+	}
+	needed := 1.0 - b.tokens
+	waitSec := 1
+	if ratePerSec > 0 {
+		waitSec = int(math.Ceil(needed / ratePerSec))
+		if waitSec < 1 {
+			waitSec = 1
+		}
+	}
+	return false, waitSec
+}
+
+func (l *ipRateLimiter) evictLocked(now time.Time) {
+	staleCutoff := l.window
+	if staleCutoff < 5*time.Minute {
+		staleCutoff = 5 * time.Minute
+	}
+	for k, b := range l.entries {
+		if now.Sub(b.lastSeen) > staleCutoff {
+			delete(l.entries, k)
+		}
+	}
+	for len(l.entries) >= l.maxIPs {
+		var oldestKey string
+		var oldestTime time.Time
+		for k, b := range l.entries {
+			if oldestKey == "" || b.lastSeen.Before(oldestTime) {
+				oldestKey = k
+				oldestTime = b.lastSeen
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(l.entries, oldestKey)
+	}
 }
 
 func actorTokenID(id *auth.AuthIdentity) string {
@@ -1677,7 +2225,7 @@ func mapDomainError(err error) (status int, code string) {
 		return http.StatusNotFound, "not_found"
 	case errors.Is(err, domain.ErrConflict):
 		return http.StatusConflict, "conflict"
-	case errors.Is(err, auth.ErrOIDCStateCapacity):
+	case errors.Is(err, auth.ErrOIDCStateCapacity), errors.Is(err, auth.ErrAuthCapacity):
 		return http.StatusTooManyRequests, "too_many_requests"
 	case errors.Is(err, domain.ErrValidation):
 		return http.StatusBadRequest, "bad_request"
@@ -1867,4 +2415,1288 @@ func (m multiCloser) Close() error {
 		}
 	}
 	return firstErr
+}
+
+// --- Management DTO Projections & Helpers ---
+
+// UserSummary is an API-safe projection of domain.User with no password hash.
+type UserSummary struct {
+	ID          string     `json:"id"`
+	Username    string     `json:"username"`
+	Email       string     `json:"email,omitempty"`
+	DisplayName string     `json:"display_name,omitempty"`
+	OIDCIssuer  string     `json:"oidc_issuer,omitempty"`
+	OIDCSubject string     `json:"oidc_subject,omitempty"`
+	SystemRole  string     `json:"system_role"`
+	DisabledAt  *time.Time `json:"disabled_at,omitempty"`
+	CreatedAt   time.Time  `json:"created_at"`
+	UpdatedAt   time.Time  `json:"updated_at"`
+}
+
+// WorkspaceSummary is an API-safe projection of domain.Workspace with no wrapped DEK.
+type WorkspaceSummary struct {
+	ID         string    `json:"id"`
+	Slug       string    `json:"slug"`
+	Name       string    `json:"name"`
+	KEKVersion int       `json:"kek_version"`
+	CreatedAt  time.Time `json:"created_at"`
+	UpdatedAt  time.Time `json:"updated_at"`
+}
+
+func toUserSummary(u domain.User) UserSummary {
+	return UserSummary{
+		ID:          u.ID,
+		Username:    u.Username,
+		Email:       u.Email,
+		DisplayName: u.DisplayName,
+		OIDCIssuer:  u.OIDCIssuer,
+		OIDCSubject: u.OIDCSubject,
+		SystemRole:  u.SystemRole,
+		DisabledAt:  u.DisabledAt,
+		CreatedAt:   u.CreatedAt,
+		UpdatedAt:   u.UpdatedAt,
+	}
+}
+
+func toWorkspaceSummary(w domain.Workspace) WorkspaceSummary {
+	return WorkspaceSummary{
+		ID:         w.ID,
+		Slug:       w.Slug,
+		Name:       w.Name,
+		KEKVersion: w.KEKVersion,
+		CreatedAt:  w.CreatedAt,
+		UpdatedAt:  w.UpdatedAt,
+	}
+}
+
+func (s *Server) mgmtStore(w http.ResponseWriter) (domain.ManagementStore, bool) {
+	mgmt, ok := s.store.(domain.ManagementStore)
+	if !ok {
+		s.writeError(w, http.StatusNotImplemented, "not_implemented", "management store is not supported")
+		return nil, false
+	}
+	return mgmt, true
+}
+
+func isValidPathSegment(seg string) bool {
+	if seg == "" || seg == "." || seg == ".." || len(seg) > 128 {
+		return false
+	}
+	if strings.Contains(seg, "..") || strings.ContainsAny(seg, "/\\\r\n\t \x00") {
+		return false
+	}
+	return true
+}
+
+func isValidMembershipEnv(env string) bool {
+	if env == "*" {
+		return true
+	}
+	return validEnvNameRe.MatchString(env)
+}
+
+// --- Workspace & User Management Handlers ---
+
+func (s *Server) handleListWorkspaces(w http.ResponseWriter, r *http.Request) {
+	id, err := s.auth.AuthenticateBearer(r.Context(), r.Header.Get("Authorization"))
+	if err != nil {
+		status, code := mapDomainError(err)
+		s.writeError(w, status, code, s.scrubErrMsg(err))
+		return
+	}
+	mgmt, ok := s.mgmtStore(w)
+	if !ok {
+		return
+	}
+
+	var list []domain.Workspace
+	if auth.RequireGlobalSystemAdmin(id) == nil {
+		list, err = mgmt.ListWorkspaces(r.Context())
+	} else {
+		list, err = mgmt.ListUserWorkspaces(r.Context(), id.User.ID)
+		if err == nil && id.IsPAT {
+			filtered := make([]domain.Workspace, 0, 1)
+			for _, ws := range list {
+				if id.Token != nil && ws.ID == id.Token.WorkspaceID {
+					filtered = append(filtered, ws)
+				}
+			}
+			list = filtered
+		}
+	}
+	if err != nil {
+		status, code := mapDomainError(err)
+		s.writeError(w, status, code, s.scrubErrMsg(err))
+		return
+	}
+
+	out := make([]WorkspaceSummary, 0, len(list))
+	for _, ws := range list {
+		out = append(out, toWorkspaceSummary(ws))
+	}
+	s.writeJSON(w, http.StatusOK, map[string]interface{}{
+		"workspaces": out,
+	})
+}
+
+type createWorkspaceRequest struct {
+	Slug string `json:"slug"`
+	Name string `json:"name,omitempty"`
+}
+
+func (s *Server) handleCreateWorkspace(w http.ResponseWriter, r *http.Request) {
+	id, err := s.auth.AuthenticateBearer(r.Context(), r.Header.Get("Authorization"))
+	if err != nil {
+		status, code := mapDomainError(err)
+		s.writeError(w, status, code, s.scrubErrMsg(err))
+		return
+	}
+	if err := auth.RequireGlobalSystemAdmin(id); err != nil {
+		status, code := mapDomainError(err)
+		s.emitAudit(r.Context(), domain.AuditEvent{
+			ActorUserID:  id.User.ID,
+			ActorTokenID: actorTokenID(id),
+			Action:       "workspace.create",
+			StatusCode:   status,
+			RemoteIP:     s.clientIP(r),
+			Outcome:      "denied",
+		})
+		s.writeError(w, status, code, s.scrubErrMsg(err))
+		return
+	}
+	mgmt, ok := s.mgmtStore(w)
+	if !ok {
+		return
+	}
+
+	var req createWorkspaceRequest
+	if err := s.decodeJSONBody(w, r, &req); err != nil {
+		s.writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	slug := strings.TrimSpace(req.Slug)
+	if !validWorkspaceSlugRe.MatchString(slug) {
+		s.writeError(w, http.StatusBadRequest, "bad_request", "workspace slug must match ^[a-z0-9][a-z0-9_-]{0,62}$")
+		return
+	}
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		name = slug
+	}
+
+	now := time.Now().UTC()
+	ws := domain.Workspace{
+		Slug:      slug,
+		Name:      name,
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	if err := mgmt.CreateWorkspace(r.Context(), ws); err != nil {
+		status, code := mapDomainError(err)
+		s.writeError(w, status, code, s.scrubErrMsg(err))
+		return
+	}
+	created, err := mgmt.GetWorkspace(r.Context(), slug)
+	if err != nil {
+		status, code := mapDomainError(err)
+		s.writeError(w, status, code, s.scrubErrMsg(err))
+		return
+	}
+
+	// Grant creator wildcard membership capped strictly to their own global SystemRole.
+	_ = mgmt.SetEnvMembership(r.Context(), domain.EnvMembership{
+		WorkspaceID: created.ID,
+		UserID:      id.User.ID,
+		EnvName:     "*",
+		Role:        id.User.SystemRole,
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	})
+
+	s.emitAudit(r.Context(), domain.AuditEvent{
+		WorkspaceID: created.ID,
+		ActorUserID: id.User.ID,
+		Action:      "workspace.create",
+		TargetType:  "workspace",
+		TargetID:    created.ID,
+		StatusCode:  http.StatusCreated,
+		RemoteIP:    s.clientIP(r),
+		Outcome:     "success",
+		Summary:     map[string]string{"slug": created.Slug},
+	})
+	s.writeJSON(w, http.StatusCreated, toWorkspaceSummary(*created))
+}
+
+func (s *Server) handleListUsers(w http.ResponseWriter, r *http.Request) {
+	id, err := s.auth.AuthenticateBearer(r.Context(), r.Header.Get("Authorization"))
+	if err != nil {
+		status, code := mapDomainError(err)
+		s.writeError(w, status, code, s.scrubErrMsg(err))
+		return
+	}
+	if err := auth.RequireGlobalSystemAdmin(id); err != nil {
+		status, code := mapDomainError(err)
+		s.writeError(w, status, code, s.scrubErrMsg(err))
+		return
+	}
+	mgmt, ok := s.mgmtStore(w)
+	if !ok {
+		return
+	}
+
+	users, err := mgmt.ListUsers(r.Context())
+	if err != nil {
+		status, code := mapDomainError(err)
+		s.writeError(w, status, code, s.scrubErrMsg(err))
+		return
+	}
+	out := make([]UserSummary, 0, len(users))
+	for _, u := range users {
+		out = append(out, toUserSummary(u))
+	}
+	s.writeJSON(w, http.StatusOK, map[string]interface{}{
+		"users": out,
+	})
+}
+
+type createUserRequest struct {
+	Username    string `json:"username"`
+	Email       string `json:"email,omitempty"`
+	DisplayName string `json:"display_name,omitempty"`
+	Password    string `json:"password"`
+	SystemRole  string `json:"system_role,omitempty"`
+}
+
+func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
+	id, err := s.auth.AuthenticateBearer(r.Context(), r.Header.Get("Authorization"))
+	if err != nil {
+		status, code := mapDomainError(err)
+		s.writeError(w, status, code, s.scrubErrMsg(err))
+		return
+	}
+	if err := auth.RequireGlobalSystemAdmin(id); err != nil {
+		status, code := mapDomainError(err)
+		s.emitAudit(r.Context(), domain.AuditEvent{
+			ActorUserID:  id.User.ID,
+			ActorTokenID: actorTokenID(id),
+			Action:       "user.create",
+			StatusCode:   status,
+			RemoteIP:     s.clientIP(r),
+			Outcome:      "denied",
+		})
+		s.writeError(w, status, code, s.scrubErrMsg(err))
+		return
+	}
+	mgmt, ok := s.mgmtStore(w)
+	if !ok {
+		return
+	}
+
+	var req createUserRequest
+	if err := s.decodeJSONBody(w, r, &req); err != nil {
+		s.writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	username := strings.TrimSpace(req.Username)
+	if !validUsernameRe.MatchString(username) {
+		s.writeError(w, http.StatusBadRequest, "bad_request", "username must match ^[A-Za-z0-9._-]{1,64}$")
+		return
+	}
+	if req.Password == "" {
+		s.writeError(w, http.StatusBadRequest, "bad_request", "password is required")
+		return
+	}
+	role := strings.TrimSpace(req.SystemRole)
+	if role == "" {
+		role = domain.RoleViewer
+	}
+	if !auth.IsValidRole(role) {
+		s.writeError(w, http.StatusBadRequest, "bad_request", "invalid system_role")
+		return
+	}
+	if auth.RoleRank(role) > auth.RoleRank(id.User.SystemRole) {
+		s.emitAudit(r.Context(), domain.AuditEvent{
+			ActorUserID: id.User.ID,
+			Action:      "user.create",
+			TargetType:  "user",
+			TargetID:    username,
+			StatusCode:  http.StatusForbidden,
+			RemoteIP:    s.clientIP(r),
+			Outcome:     "denied",
+			Summary:     map[string]string{"reason": "role_escalation"},
+		})
+		s.writeError(w, http.StatusForbidden, "forbidden", "cannot create user with system_role higher than caller")
+		return
+	}
+
+	pwHash, err := s.auth.HashPasswordContext(r.Context(), req.Password)
+	if err != nil {
+		status, code := mapDomainError(err)
+		if status == http.StatusTooManyRequests {
+			w.Header().Set("Retry-After", "1")
+		}
+		s.writeError(w, status, code, s.scrubErrMsg(err))
+		return
+	}
+
+	now := time.Now().UTC()
+	u := domain.User{
+		Username:     username,
+		Email:        strings.TrimSpace(req.Email),
+		DisplayName:  strings.TrimSpace(req.DisplayName),
+		PasswordHash: pwHash,
+		SystemRole:   role,
+		CreatedAt:    now,
+		UpdatedAt:    now,
+	}
+	if err := mgmt.CreateUser(r.Context(), u); err != nil {
+		status, code := mapDomainError(err)
+		s.writeError(w, status, code, s.scrubErrMsg(err))
+		return
+	}
+	created, err := mgmt.GetUserByUsername(r.Context(), username)
+	if err != nil {
+		status, code := mapDomainError(err)
+		s.writeError(w, status, code, s.scrubErrMsg(err))
+		return
+	}
+
+	s.emitAudit(r.Context(), domain.AuditEvent{
+		ActorUserID: id.User.ID,
+		Action:      "user.create",
+		TargetType:  "user",
+		TargetID:    created.ID,
+		StatusCode:  http.StatusCreated,
+		RemoteIP:    s.clientIP(r),
+		Outcome:     "success",
+		Summary:     map[string]string{"username": created.Username, "system_role": created.SystemRole},
+	})
+	s.writeJSON(w, http.StatusCreated, toUserSummary(*created))
+}
+
+type patchUserRequest struct {
+	Disabled *bool `json:"disabled"`
+}
+
+func (s *Server) handlePatchUser(w http.ResponseWriter, r *http.Request, targetUserID string) {
+	id, err := s.auth.AuthenticateBearer(r.Context(), r.Header.Get("Authorization"))
+	if err != nil {
+		status, code := mapDomainError(err)
+		s.writeError(w, status, code, s.scrubErrMsg(err))
+		return
+	}
+	if err := auth.RequireGlobalSystemAdmin(id); err != nil {
+		status, code := mapDomainError(err)
+		s.emitAudit(r.Context(), domain.AuditEvent{
+			ActorUserID:  id.User.ID,
+			ActorTokenID: actorTokenID(id),
+			Action:       "user.disable",
+			TargetType:   "user",
+			TargetID:     targetUserID,
+			StatusCode:   status,
+			RemoteIP:     s.clientIP(r),
+			Outcome:      "denied",
+		})
+		s.writeError(w, status, code, s.scrubErrMsg(err))
+		return
+	}
+	mgmt, ok := s.mgmtStore(w)
+	if !ok {
+		return
+	}
+
+	var req patchUserRequest
+	if err := s.decodeJSONBody(w, r, &req); err != nil {
+		s.writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	if req.Disabled == nil {
+		s.writeError(w, http.StatusBadRequest, "bad_request", "disabled boolean field is required")
+		return
+	}
+
+	target, err := mgmt.GetUserByID(r.Context(), targetUserID)
+	if err != nil {
+		status, code := mapDomainError(err)
+		s.writeError(w, status, code, s.scrubErrMsg(err))
+		return
+	}
+
+	action := "user.enable"
+	if *req.Disabled {
+		action = "user.disable"
+	}
+
+	if *req.Disabled && target.ID == id.User.ID {
+		s.writeError(w, http.StatusBadRequest, "bad_request", "cannot disable own account")
+		return
+	}
+	if auth.RoleRank(target.SystemRole) > auth.RoleRank(id.User.SystemRole) {
+		s.emitAudit(r.Context(), domain.AuditEvent{
+			ActorUserID: id.User.ID,
+			Action:      action,
+			TargetType:  "user",
+			TargetID:    target.ID,
+			StatusCode:  http.StatusForbidden,
+			RemoteIP:    s.clientIP(r),
+			Outcome:     "denied",
+			Summary:     map[string]string{"reason": "higher_system_role"},
+		})
+		s.writeError(w, http.StatusForbidden, "forbidden", "cannot modify user with higher system role")
+		return
+	}
+
+	if err := mgmt.SetUserDisabled(r.Context(), target.ID, *req.Disabled); err != nil {
+		status, code := mapDomainError(err)
+		s.writeError(w, status, code, s.scrubErrMsg(err))
+		return
+	}
+	updated, err := mgmt.GetUserByID(r.Context(), target.ID)
+	if err != nil {
+		status, code := mapDomainError(err)
+		s.writeError(w, status, code, s.scrubErrMsg(err))
+		return
+	}
+
+	s.emitAudit(r.Context(), domain.AuditEvent{
+		ActorUserID: id.User.ID,
+		Action:      action,
+		TargetType:  "user",
+		TargetID:    updated.ID,
+		StatusCode:  http.StatusOK,
+		RemoteIP:    s.clientIP(r),
+		Outcome:     "success",
+	})
+	s.writeJSON(w, http.StatusOK, toUserSummary(*updated))
+}
+
+// --- Membership Management Handlers ---
+
+func (s *Server) handleListMemberships(w http.ResponseWriter, r *http.Request, wsIDOrSlug string) {
+	id, err := s.auth.AuthenticateBearer(r.Context(), r.Header.Get("Authorization"))
+	if err != nil {
+		status, code := mapDomainError(err)
+		s.writeError(w, status, code, s.scrubErrMsg(err))
+		return
+	}
+	mgmt, ok := s.mgmtStore(w)
+	if !ok {
+		return
+	}
+	ws, err := mgmt.GetWorkspace(r.Context(), wsIDOrSlug)
+	if err != nil {
+		status, code := mapDomainError(err)
+		s.writeError(w, status, code, s.scrubErrMsg(err))
+		return
+	}
+	if _, err := s.auth.AuthorizeEnv(r.Context(), id, ws.ID, "*", auth.PermMembershipManage); err != nil {
+		status, code := mapDomainError(err)
+		s.writeError(w, status, code, s.scrubErrMsg(err))
+		return
+	}
+
+	memberships, err := mgmt.ListEnvMemberships(r.Context(), ws.ID)
+	if err != nil {
+		status, code := mapDomainError(err)
+		s.writeError(w, status, code, s.scrubErrMsg(err))
+		return
+	}
+	if envFilter := strings.TrimSpace(r.URL.Query().Get("env")); envFilter != "" {
+		filtered := make([]domain.EnvMembership, 0, len(memberships))
+		for _, m := range memberships {
+			if m.EnvName == envFilter {
+				filtered = append(filtered, m)
+			}
+		}
+		memberships = filtered
+	}
+	s.writeJSON(w, http.StatusOK, map[string]interface{}{
+		"workspace_id": ws.ID,
+		"memberships":  memberships,
+	})
+}
+
+type putMembershipRequest struct {
+	User    string `json:"user"`
+	UserID  string `json:"user_id,omitempty"`
+	EnvName string `json:"env_name"`
+	Role    string `json:"role"`
+}
+
+func (s *Server) handlePutMembership(w http.ResponseWriter, r *http.Request, wsIDOrSlug string) {
+	id, err := s.auth.AuthenticateBearer(r.Context(), r.Header.Get("Authorization"))
+	if err != nil {
+		status, code := mapDomainError(err)
+		s.writeError(w, status, code, s.scrubErrMsg(err))
+		return
+	}
+	mgmt, ok := s.mgmtStore(w)
+	if !ok {
+		return
+	}
+	ws, err := mgmt.GetWorkspace(r.Context(), wsIDOrSlug)
+	if err != nil {
+		status, code := mapDomainError(err)
+		s.writeError(w, status, code, s.scrubErrMsg(err))
+		return
+	}
+
+	var req putMembershipRequest
+	if err := s.decodeJSONBody(w, r, &req); err != nil {
+		s.writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	userRef := strings.TrimSpace(req.User)
+	if userRef == "" {
+		userRef = strings.TrimSpace(req.UserID)
+	}
+	envName := strings.TrimSpace(req.EnvName)
+	role := strings.TrimSpace(req.Role)
+	if userRef == "" || !isValidMembershipEnv(envName) || !auth.IsValidRole(role) {
+		s.writeError(w, http.StatusBadRequest, "bad_request", "valid user, env_name ('*' or ^[A-Za-z0-9_-]+$), and role are required")
+		return
+	}
+
+	actor, err := s.auth.AuthorizeEnv(r.Context(), id, ws.ID, envName, auth.PermMembershipManage)
+	if err != nil {
+		status, code := mapDomainError(err)
+		s.emitAudit(r.Context(), domain.AuditEvent{
+			WorkspaceID:  ws.ID,
+			EnvName:      envName,
+			ActorUserID:  id.User.ID,
+			ActorTokenID: actorTokenID(id),
+			Action:       "membership.set",
+			StatusCode:   status,
+			RemoteIP:     s.clientIP(r),
+			Outcome:      "denied",
+		})
+		s.writeError(w, status, code, s.scrubErrMsg(err))
+		return
+	}
+
+	target, err := mgmt.GetUserByID(r.Context(), userRef)
+	if errors.Is(err, domain.ErrNotFound) {
+		target, err = mgmt.GetUserByUsername(r.Context(), userRef)
+	}
+	if err != nil {
+		status, code := mapDomainError(err)
+		s.writeError(w, status, code, s.scrubErrMsg(err))
+		return
+	}
+
+	// Anti-escalation: cannot assign role higher than own, cannot self-escalate, cannot modify higher-ranked existing target.
+	if auth.RoleRank(role) > auth.RoleRank(actor.Role) || (target.ID == actor.UserID && auth.RoleRank(role) > auth.RoleRank(actor.Role)) {
+		s.emitAudit(r.Context(), domain.AuditEvent{
+			WorkspaceID:  ws.ID,
+			EnvName:      envName,
+			ActorUserID:  actor.UserID,
+			ActorTokenID: actor.TokenID,
+			Action:       "membership.set",
+			TargetType:   "membership",
+			TargetID:     target.ID + ":" + envName,
+			StatusCode:   http.StatusForbidden,
+			RemoteIP:     s.clientIP(r),
+			Outcome:      "denied",
+			Summary:      map[string]string{"reason": "role_escalation"},
+		})
+		s.writeError(w, http.StatusForbidden, "forbidden", "cannot grant membership role higher than caller's role")
+		return
+	}
+	if existingRole, gErr := mgmt.GetEnvRole(r.Context(), ws.ID, target.ID, envName); gErr == nil {
+		if auth.RoleRank(existingRole) > auth.RoleRank(actor.Role) {
+			s.emitAudit(r.Context(), domain.AuditEvent{
+				WorkspaceID:  ws.ID,
+				EnvName:      envName,
+				ActorUserID:  actor.UserID,
+				ActorTokenID: actor.TokenID,
+				Action:       "membership.set",
+				TargetType:   "membership",
+				TargetID:     target.ID + ":" + envName,
+				StatusCode:   http.StatusForbidden,
+				RemoteIP:     s.clientIP(r),
+				Outcome:      "denied",
+				Summary:      map[string]string{"reason": "modify_higher_role"},
+			})
+			s.writeError(w, http.StatusForbidden, "forbidden", "cannot modify membership higher than caller's role")
+			return
+		}
+	}
+
+	// Prevent downgrading the workspace's last remaining "*" owner.
+	if envName == "*" && role != domain.RoleOwner {
+		memberships, mErr := mgmt.ListEnvMemberships(r.Context(), ws.ID)
+		if mErr != nil {
+			status, code := mapDomainError(mErr)
+			s.writeError(w, status, code, s.scrubErrMsg(mErr))
+			return
+		}
+		if isLastStarOwner(memberships, target.ID) {
+			s.writeError(w, http.StatusConflict, "conflict", "cannot downgrade the last workspace owner")
+			return
+		}
+	}
+
+	now := time.Now().UTC()
+	m := domain.EnvMembership{
+		WorkspaceID: ws.ID,
+		UserID:      target.ID,
+		EnvName:     envName,
+		Role:        role,
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}
+	if err := mgmt.SetEnvMembership(r.Context(), m); err != nil {
+		status, code := mapDomainError(err)
+		s.writeError(w, status, code, s.scrubErrMsg(err))
+		return
+	}
+
+	s.emitAudit(r.Context(), domain.AuditEvent{
+		WorkspaceID:  ws.ID,
+		EnvName:      envName,
+		ActorUserID:  actor.UserID,
+		ActorTokenID: actor.TokenID,
+		Action:       "membership.set",
+		TargetType:   "membership",
+		TargetID:     target.ID + ":" + envName,
+		StatusCode:   http.StatusOK,
+		RemoteIP:     s.clientIP(r),
+		Outcome:      "success",
+		Summary:      map[string]string{"role": role},
+	})
+	s.writeJSON(w, http.StatusOK, m)
+}
+
+func (s *Server) handleDeleteMembership(w http.ResponseWriter, r *http.Request, wsIDOrSlug, targetUserID, envName string) {
+	id, err := s.auth.AuthenticateBearer(r.Context(), r.Header.Get("Authorization"))
+	if err != nil {
+		status, code := mapDomainError(err)
+		s.writeError(w, status, code, s.scrubErrMsg(err))
+		return
+	}
+	mgmt, ok := s.mgmtStore(w)
+	if !ok {
+		return
+	}
+	ws, err := mgmt.GetWorkspace(r.Context(), wsIDOrSlug)
+	if err != nil {
+		status, code := mapDomainError(err)
+		s.writeError(w, status, code, s.scrubErrMsg(err))
+		return
+	}
+
+	actor, err := s.auth.AuthorizeEnv(r.Context(), id, ws.ID, envName, auth.PermMembershipManage)
+	if err != nil {
+		status, code := mapDomainError(err)
+		s.emitAudit(r.Context(), domain.AuditEvent{
+			WorkspaceID:  ws.ID,
+			EnvName:      envName,
+			ActorUserID:  id.User.ID,
+			ActorTokenID: actorTokenID(id),
+			Action:       "membership.delete",
+			TargetType:   "membership",
+			TargetID:     targetUserID + ":" + envName,
+			StatusCode:   status,
+			RemoteIP:     s.clientIP(r),
+			Outcome:      "denied",
+		})
+		s.writeError(w, status, code, s.scrubErrMsg(err))
+		return
+	}
+
+	memberships, err := mgmt.ListEnvMemberships(r.Context(), ws.ID)
+	if err != nil {
+		status, code := mapDomainError(err)
+		s.writeError(w, status, code, s.scrubErrMsg(err))
+		return
+	}
+	var existing *domain.EnvMembership
+	for i := range memberships {
+		if memberships[i].UserID == targetUserID && memberships[i].EnvName == envName {
+			existing = &memberships[i]
+			break
+		}
+	}
+	if existing == nil {
+		s.writeError(w, http.StatusNotFound, "not_found", "membership not found")
+		return
+	}
+	if auth.RoleRank(existing.Role) > auth.RoleRank(actor.Role) {
+		s.emitAudit(r.Context(), domain.AuditEvent{
+			WorkspaceID:  ws.ID,
+			EnvName:      envName,
+			ActorUserID:  actor.UserID,
+			ActorTokenID: actor.TokenID,
+			Action:       "membership.delete",
+			TargetType:   "membership",
+			TargetID:     targetUserID + ":" + envName,
+			StatusCode:   http.StatusForbidden,
+			RemoteIP:     s.clientIP(r),
+			Outcome:      "denied",
+			Summary:      map[string]string{"reason": "delete_higher_role"},
+		})
+		s.writeError(w, http.StatusForbidden, "forbidden", "cannot delete membership higher than caller's role")
+		return
+	}
+	if envName == "*" && existing.Role == domain.RoleOwner && isLastStarOwner(memberships, targetUserID) {
+		s.writeError(w, http.StatusConflict, "conflict", "cannot remove the last workspace owner")
+		return
+	}
+
+	if err := mgmt.DeleteEnvMembership(r.Context(), ws.ID, targetUserID, envName); err != nil {
+		status, code := mapDomainError(err)
+		s.writeError(w, status, code, s.scrubErrMsg(err))
+		return
+	}
+	s.emitAudit(r.Context(), domain.AuditEvent{
+		WorkspaceID:  ws.ID,
+		EnvName:      envName,
+		ActorUserID:  actor.UserID,
+		ActorTokenID: actor.TokenID,
+		Action:       "membership.delete",
+		TargetType:   "membership",
+		TargetID:     targetUserID + ":" + envName,
+		StatusCode:   http.StatusOK,
+		RemoteIP:     s.clientIP(r),
+		Outcome:      "success",
+	})
+	s.writeJSON(w, http.StatusOK, map[string]string{
+		"status":   "deleted",
+		"user_id":  targetUserID,
+		"env_name": envName,
+	})
+}
+
+func isLastStarOwner(memberships []domain.EnvMembership, targetUserID string) bool {
+	starOwners := 0
+	targetIsStarOwner := false
+	for _, m := range memberships {
+		if m.EnvName == "*" && m.Role == domain.RoleOwner {
+			starOwners++
+			if m.UserID == targetUserID {
+				targetIsStarOwner = true
+			}
+		}
+	}
+	return targetIsStarOwner && starOwners <= 1
+}
+
+// --- Collection Management Handlers ---
+
+func (s *Server) handleListCollections(w http.ResponseWriter, r *http.Request, wsIDOrSlug string) {
+	id, err := s.auth.AuthenticateBearer(r.Context(), r.Header.Get("Authorization"))
+	if err != nil {
+		status, code := mapDomainError(err)
+		s.writeError(w, status, code, s.scrubErrMsg(err))
+		return
+	}
+	mgmt, ok := s.mgmtStore(w)
+	if !ok {
+		return
+	}
+	ws, err := mgmt.GetWorkspace(r.Context(), wsIDOrSlug)
+	if err != nil {
+		status, code := mapDomainError(err)
+		s.writeError(w, status, code, s.scrubErrMsg(err))
+		return
+	}
+	if _, err := s.auth.HasWorkspacePermission(r.Context(), id, ws.ID, auth.PermCollectionRead); err != nil {
+		status, code := mapDomainError(err)
+		s.writeError(w, status, code, s.scrubErrMsg(err))
+		return
+	}
+
+	cols, err := mgmt.ListCollections(r.Context(), ws.ID)
+	if err != nil {
+		status, code := mapDomainError(err)
+		s.writeError(w, status, code, s.scrubErrMsg(err))
+		return
+	}
+	s.writeJSON(w, http.StatusOK, map[string]interface{}{
+		"workspace_id": ws.ID,
+		"collections":  cols,
+	})
+}
+
+func (s *Server) handleGetCollectionRequest(w http.ResponseWriter, r *http.Request, wsIDOrSlug, colID, reqID string) {
+	id, err := s.auth.AuthenticateBearer(r.Context(), r.Header.Get("Authorization"))
+	if err != nil {
+		status, code := mapDomainError(err)
+		s.writeError(w, status, code, s.scrubErrMsg(err))
+		return
+	}
+	mgmt, ok := s.mgmtStore(w)
+	if !ok {
+		return
+	}
+	ws, err := mgmt.GetWorkspace(r.Context(), wsIDOrSlug)
+	if err != nil {
+		status, code := mapDomainError(err)
+		s.writeError(w, status, code, s.scrubErrMsg(err))
+		return
+	}
+	if _, err := s.auth.HasWorkspacePermission(r.Context(), id, ws.ID, auth.PermCollectionRead); err != nil {
+		status, code := mapDomainError(err)
+		s.writeError(w, status, code, s.scrubErrMsg(err))
+		return
+	}
+
+	rd, err := mgmt.GetCollectionRequest(r.Context(), ws.ID, colID, reqID)
+	if err != nil {
+		status, code := mapDomainError(err)
+		s.writeError(w, status, code, s.scrubErrMsg(err))
+		return
+	}
+	rd.URL = config.SanitizeURL(rd.URL)
+	s.writeJSON(w, http.StatusOK, rd)
+}
+
+func (s *Server) handlePutCollectionRequest(w http.ResponseWriter, r *http.Request, wsIDOrSlug, colID, reqID string) {
+	id, err := s.auth.AuthenticateBearer(r.Context(), r.Header.Get("Authorization"))
+	if err != nil {
+		status, code := mapDomainError(err)
+		s.writeError(w, status, code, s.scrubErrMsg(err))
+		return
+	}
+	mgmt, ok := s.mgmtStore(w)
+	if !ok {
+		return
+	}
+	ws, err := mgmt.GetWorkspace(r.Context(), wsIDOrSlug)
+	if err != nil {
+		status, code := mapDomainError(err)
+		s.writeError(w, status, code, s.scrubErrMsg(err))
+		return
+	}
+
+	actor, err := s.auth.AuthorizeEnv(r.Context(), id, ws.ID, "*", auth.PermCollectionWrite)
+	if err != nil {
+		status, code := mapDomainError(err)
+		s.emitAudit(r.Context(), domain.AuditEvent{
+			WorkspaceID:  ws.ID,
+			ActorUserID:  id.User.ID,
+			ActorTokenID: actorTokenID(id),
+			Action:       "collection.put",
+			TargetType:   "collection_request",
+			TargetID:     colID + "/" + reqID,
+			StatusCode:   status,
+			RemoteIP:     s.clientIP(r),
+			Outcome:      "denied",
+		})
+		s.writeError(w, status, code, s.scrubErrMsg(err))
+		return
+	}
+
+	var rd domain.RequestData
+	if err := s.decodeJSONBody(w, r, &rd); err != nil {
+		s.writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	if err := validateCollectionRequestPayload(&rd); err != nil {
+		s.writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	if err := collections.ValidateNoLiteralSecrets(rd); err != nil {
+		s.writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	if strings.TrimSpace(rd.OwnerID) == "" {
+		rd.OwnerID = actor.UserID
+	}
+	rd.UpdatedBy = actor.UserID
+
+	if err := mgmt.PutCollectionRequest(r.Context(), ws.ID, colID, reqID, rd); err != nil {
+		status, code := mapDomainError(err)
+		s.writeError(w, status, code, s.scrubErrMsg(err))
+		return
+	}
+	saved, err := mgmt.GetCollectionRequest(r.Context(), ws.ID, colID, reqID)
+	if err != nil {
+		status, code := mapDomainError(err)
+		s.writeError(w, status, code, s.scrubErrMsg(err))
+		return
+	}
+
+	s.emitAudit(r.Context(), domain.AuditEvent{
+		WorkspaceID:  ws.ID,
+		ActorUserID:  actor.UserID,
+		ActorTokenID: actor.TokenID,
+		Action:       "collection.put",
+		TargetType:   "collection_request",
+		TargetID:     colID + "/" + reqID,
+		StatusCode:   http.StatusOK,
+		RemoteIP:     s.clientIP(r),
+		Outcome:      "success",
+		Summary:      map[string]string{"version": strconv.FormatInt(saved.Version, 10)},
+	})
+	s.writeJSON(w, http.StatusOK, saved)
+}
+
+func validateCollectionRequestPayload(rd *domain.RequestData) error {
+	rd.Method = strings.ToUpper(strings.TrimSpace(rd.Method))
+	if rd.Method == "" || !validHTTPMethodRe.MatchString(rd.Method) {
+		return fmt.Errorf("valid HTTP method is required")
+	}
+	rd.URL = strings.TrimSpace(rd.URL)
+	if rd.URL == "" || strings.ContainsAny(rd.URL, "\r\n\x00") {
+		return fmt.Errorf("valid URL template is required")
+	}
+	if rd.Retry < 0 || rd.RetryDelay < 0 {
+		return fmt.Errorf("retry and retry_delay must be non-negative")
+	}
+	if ts := strings.TrimSpace(rd.TimeoutStr); ts != "" {
+		d, err := time.ParseDuration(ts)
+		if err != nil || d <= 0 {
+			return fmt.Errorf("invalid timeout duration %q", ts)
+		}
+	}
+	if its := strings.TrimSpace(rd.IdleTimeoutStr); its != "" {
+		d, err := time.ParseDuration(its)
+		if err != nil || d <= 0 {
+			return fmt.Errorf("invalid idle_timeout duration %q", its)
+		}
+	}
+	for _, expr := range rd.Assert {
+		if err := config.ValidateAssertExpr(expr); err != nil {
+			return err
+		}
+	}
+	for _, spec := range rd.Capture {
+		if _, _, err := config.ParseCaptureSpec(spec); err != nil {
+			return err
+		}
+	}
+	if strings.TrimSpace(rd.Usage) != "" {
+		if _, err := config.ParseUsageSpec(rd.Usage); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Server) handleDeleteCollectionRequest(w http.ResponseWriter, r *http.Request, wsIDOrSlug, colID, reqID string) {
+	id, err := s.auth.AuthenticateBearer(r.Context(), r.Header.Get("Authorization"))
+	if err != nil {
+		status, code := mapDomainError(err)
+		s.writeError(w, status, code, s.scrubErrMsg(err))
+		return
+	}
+	mgmt, ok := s.mgmtStore(w)
+	if !ok {
+		return
+	}
+	ws, err := mgmt.GetWorkspace(r.Context(), wsIDOrSlug)
+	if err != nil {
+		status, code := mapDomainError(err)
+		s.writeError(w, status, code, s.scrubErrMsg(err))
+		return
+	}
+
+	actor, err := s.auth.AuthorizeEnv(r.Context(), id, ws.ID, "*", auth.PermCollectionWrite)
+	if err != nil {
+		status, code := mapDomainError(err)
+		s.emitAudit(r.Context(), domain.AuditEvent{
+			WorkspaceID:  ws.ID,
+			ActorUserID:  id.User.ID,
+			ActorTokenID: actorTokenID(id),
+			Action:       "collection.delete",
+			TargetType:   "collection_request",
+			TargetID:     colID + "/" + reqID,
+			StatusCode:   status,
+			RemoteIP:     s.clientIP(r),
+			Outcome:      "denied",
+		})
+		s.writeError(w, status, code, s.scrubErrMsg(err))
+		return
+	}
+
+	if err := mgmt.DeleteCollectionRequest(r.Context(), ws.ID, colID, reqID); err != nil {
+		status, code := mapDomainError(err)
+		s.writeError(w, status, code, s.scrubErrMsg(err))
+		return
+	}
+	s.emitAudit(r.Context(), domain.AuditEvent{
+		WorkspaceID:  ws.ID,
+		ActorUserID:  actor.UserID,
+		ActorTokenID: actor.TokenID,
+		Action:       "collection.delete",
+		TargetType:   "collection_request",
+		TargetID:     colID + "/" + reqID,
+		StatusCode:   http.StatusOK,
+		RemoteIP:     s.clientIP(r),
+		Outcome:      "success",
+	})
+	s.writeJSON(w, http.StatusOK, map[string]string{
+		"status":        "deleted",
+		"collection_id": colID,
+		"request_id":    reqID,
+	})
+}
+
+// --- Connection Management Handlers ---
+
+func (s *Server) handleListConnections(w http.ResponseWriter, r *http.Request, wsIDOrSlug string) {
+	id, err := s.auth.AuthenticateBearer(r.Context(), r.Header.Get("Authorization"))
+	if err != nil {
+		status, code := mapDomainError(err)
+		s.writeError(w, status, code, s.scrubErrMsg(err))
+		return
+	}
+	mgmt, ok := s.mgmtStore(w)
+	if !ok {
+		return
+	}
+	ws, err := mgmt.GetWorkspace(r.Context(), wsIDOrSlug)
+	if err != nil {
+		status, code := mapDomainError(err)
+		s.writeError(w, status, code, s.scrubErrMsg(err))
+		return
+	}
+	if _, err := s.auth.HasWorkspacePermission(r.Context(), id, ws.ID, auth.PermCollectionRead); err != nil {
+		status, code := mapDomainError(err)
+		s.writeError(w, status, code, s.scrubErrMsg(err))
+		return
+	}
+
+	conns, err := mgmt.ListConnections(r.Context(), ws.ID)
+	if err != nil {
+		status, code := mapDomainError(err)
+		s.writeError(w, status, code, s.scrubErrMsg(err))
+		return
+	}
+	s.writeJSON(w, http.StatusOK, map[string]interface{}{
+		"workspace_id": ws.ID,
+		"connections":  conns,
+	})
+}
+
+func (s *Server) handleGetConnection(w http.ResponseWriter, r *http.Request, wsIDOrSlug, connName string) {
+	id, err := s.auth.AuthenticateBearer(r.Context(), r.Header.Get("Authorization"))
+	if err != nil {
+		status, code := mapDomainError(err)
+		s.writeError(w, status, code, s.scrubErrMsg(err))
+		return
+	}
+	mgmt, ok := s.mgmtStore(w)
+	if !ok {
+		return
+	}
+	ws, err := mgmt.GetWorkspace(r.Context(), wsIDOrSlug)
+	if err != nil {
+		status, code := mapDomainError(err)
+		s.writeError(w, status, code, s.scrubErrMsg(err))
+		return
+	}
+	if _, err := s.auth.HasWorkspacePermission(r.Context(), id, ws.ID, auth.PermCollectionRead); err != nil {
+		status, code := mapDomainError(err)
+		s.writeError(w, status, code, s.scrubErrMsg(err))
+		return
+	}
+
+	prof, err := mgmt.GetConnection(r.Context(), ws.ID, connName)
+	if err != nil {
+		status, code := mapDomainError(err)
+		s.writeError(w, status, code, s.scrubErrMsg(err))
+		return
+	}
+	prof.ProxyURL = config.SanitizeURL(prof.ProxyURL)
+	s.writeJSON(w, http.StatusOK, prof)
+}
+
+func (s *Server) handlePutConnection(w http.ResponseWriter, r *http.Request, wsIDOrSlug, connName string) {
+	id, err := s.auth.AuthenticateBearer(r.Context(), r.Header.Get("Authorization"))
+	if err != nil {
+		status, code := mapDomainError(err)
+		s.writeError(w, status, code, s.scrubErrMsg(err))
+		return
+	}
+	mgmt, ok := s.mgmtStore(w)
+	if !ok {
+		return
+	}
+	ws, err := mgmt.GetWorkspace(r.Context(), wsIDOrSlug)
+	if err != nil {
+		status, code := mapDomainError(err)
+		s.writeError(w, status, code, s.scrubErrMsg(err))
+		return
+	}
+
+	actor, err := s.auth.AuthorizeEnv(r.Context(), id, ws.ID, "*", auth.PermCollectionWrite)
+	if err != nil {
+		status, code := mapDomainError(err)
+		s.emitAudit(r.Context(), domain.AuditEvent{
+			WorkspaceID:  ws.ID,
+			ActorUserID:  id.User.ID,
+			ActorTokenID: actorTokenID(id),
+			Action:       "connection.put",
+			TargetType:   "connection",
+			TargetID:     connName,
+			StatusCode:   status,
+			RemoteIP:     s.clientIP(r),
+			Outcome:      "denied",
+		})
+		s.writeError(w, status, code, s.scrubErrMsg(err))
+		return
+	}
+
+	var prof domain.ConnectionProfile
+	if err := s.decodeJSONBody(w, r, &prof); err != nil {
+		s.writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	if strings.TrimSpace(prof.Name) == "" {
+		prof.Name = connName
+	} else if !strings.EqualFold(strings.TrimSpace(prof.Name), connName) {
+		s.writeError(w, http.StatusBadRequest, "bad_request", "connection profile name does not match URL path")
+		return
+	}
+
+	if err := validateConnectionPayload(prof); err != nil {
+		s.writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	if prof.AllowLocalDev && !auth.Allows(actor.Role, auth.PermAdminSecret) {
+		s.emitAudit(r.Context(), domain.AuditEvent{
+			WorkspaceID:  ws.ID,
+			ActorUserID:  actor.UserID,
+			ActorTokenID: actor.TokenID,
+			Action:       "connection.put",
+			TargetType:   "connection",
+			TargetID:     prof.Name,
+			StatusCode:   http.StatusForbidden,
+			RemoteIP:     s.clientIP(r),
+			Outcome:      "denied",
+			Summary:      map[string]string{"reason": "allow_local_dev_requires_admin"},
+		})
+		s.writeError(w, http.StatusForbidden, "forbidden", "allow_local_dev requires wildcard admin or owner role")
+		return
+	}
+
+	if err := mgmt.PutConnection(r.Context(), ws.ID, prof); err != nil {
+		status, code := mapDomainError(err)
+		s.writeError(w, status, code, s.scrubErrMsg(err))
+		return
+	}
+	saved, err := mgmt.GetConnection(r.Context(), ws.ID, prof.Name)
+	if err != nil {
+		status, code := mapDomainError(err)
+		s.writeError(w, status, code, s.scrubErrMsg(err))
+		return
+	}
+
+	s.emitAudit(r.Context(), domain.AuditEvent{
+		WorkspaceID:  ws.ID,
+		ActorUserID:  actor.UserID,
+		ActorTokenID: actor.TokenID,
+		Action:       "connection.put",
+		TargetType:   "connection",
+		TargetID:     saved.Name,
+		StatusCode:   http.StatusOK,
+		RemoteIP:     s.clientIP(r),
+		Outcome:      "success",
+		Summary:      map[string]string{"version": strconv.FormatInt(saved.Version, 10)},
+	})
+	s.writeJSON(w, http.StatusOK, saved)
+}
+
+func validateConnectionPayload(prof domain.ConnectionProfile) error {
+	if err := conn.ValidateProfile(prof); err != nil {
+		return err
+	}
+	if defEnv := strings.TrimSpace(prof.DefaultEnv); defEnv != "" && !validEnvNameRe.MatchString(defEnv) {
+		return fmt.Errorf("default_env %q must match ^[A-Za-z0-9_-]+$", defEnv)
+	}
+	if ts := strings.TrimSpace(prof.Timeout); ts != "" {
+		d, err := time.ParseDuration(ts)
+		if err != nil || d <= 0 {
+			return fmt.Errorf("invalid timeout duration %q", ts)
+		}
+	}
+	if its := strings.TrimSpace(prof.IdleTimeout); its != "" {
+		d, err := time.ParseDuration(its)
+		if err != nil || d <= 0 {
+			return fmt.Errorf("invalid idle_timeout duration %q", its)
+		}
+	}
+	if err := collections.ValidateNoLiteralSecrets(domain.RequestData{Headers: prof.Headers}); err != nil {
+		return err
+	}
+	if proxy := strings.TrimSpace(prof.ProxyURL); proxy != "" {
+		pu, err := url.Parse(proxy)
+		if err != nil || pu.Scheme == "" || pu.Host == "" {
+			return fmt.Errorf("invalid proxy_url %q", proxy)
+		}
+		if pu.User != nil {
+			return fmt.Errorf("proxy_url credentials are not allowed")
+		}
+	}
+	if prof.TLS != nil {
+		if strings.TrimSpace(prof.TLS.CACert) != "" ||
+			strings.TrimSpace(prof.TLS.ClientCert) != "" ||
+			strings.TrimSpace(prof.TLS.ClientKey) != "" {
+			return fmt.Errorf("local TLS file paths (cacert, client_cert, client_key) are not allowed on server connections; use inline cacert_pem")
+		}
+		if prof.TLS.Insecure {
+			return fmt.Errorf("tls.insecure is not allowed on server connections")
+		}
+	}
+	return nil
+}
+
+func (s *Server) handleDeleteConnection(w http.ResponseWriter, r *http.Request, wsIDOrSlug, connName string) {
+	id, err := s.auth.AuthenticateBearer(r.Context(), r.Header.Get("Authorization"))
+	if err != nil {
+		status, code := mapDomainError(err)
+		s.writeError(w, status, code, s.scrubErrMsg(err))
+		return
+	}
+	mgmt, ok := s.mgmtStore(w)
+	if !ok {
+		return
+	}
+	ws, err := mgmt.GetWorkspace(r.Context(), wsIDOrSlug)
+	if err != nil {
+		status, code := mapDomainError(err)
+		s.writeError(w, status, code, s.scrubErrMsg(err))
+		return
+	}
+
+	actor, err := s.auth.AuthorizeEnv(r.Context(), id, ws.ID, "*", auth.PermCollectionWrite)
+	if err != nil {
+		status, code := mapDomainError(err)
+		s.emitAudit(r.Context(), domain.AuditEvent{
+			WorkspaceID:  ws.ID,
+			ActorUserID:  id.User.ID,
+			ActorTokenID: actorTokenID(id),
+			Action:       "connection.delete",
+			TargetType:   "connection",
+			TargetID:     connName,
+			StatusCode:   status,
+			RemoteIP:     s.clientIP(r),
+			Outcome:      "denied",
+		})
+		s.writeError(w, status, code, s.scrubErrMsg(err))
+		return
+	}
+
+	if err := mgmt.DeleteConnection(r.Context(), ws.ID, connName); err != nil {
+		status, code := mapDomainError(err)
+		s.writeError(w, status, code, s.scrubErrMsg(err))
+		return
+	}
+	s.emitAudit(r.Context(), domain.AuditEvent{
+		WorkspaceID:  ws.ID,
+		ActorUserID:  actor.UserID,
+		ActorTokenID: actor.TokenID,
+		Action:       "connection.delete",
+		TargetType:   "connection",
+		TargetID:     connName,
+		StatusCode:   http.StatusOK,
+		RemoteIP:     s.clientIP(r),
+		Outcome:      "success",
+	})
+	s.writeJSON(w, http.StatusOK, map[string]string{
+		"status": "deleted",
+		"name":   connName,
+	})
 }

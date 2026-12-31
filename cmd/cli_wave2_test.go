@@ -18,6 +18,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/I-invincib1e/httli/internal/config"
+	"github.com/I-invincib1e/httli/internal/conn"
 	"github.com/I-invincib1e/httli/internal/domain"
 	"github.com/I-invincib1e/httli/internal/store"
 	"github.com/I-invincib1e/httli/internal/workspace"
@@ -688,5 +690,154 @@ func TestCLI_Wave2_ReviewRegressions(t *testing.T) {
 		if connDenied.ExitCode == 0 {
 			t.Fatalf("expected HTTLI_ROLE=%s to deny conn add", role)
 		}
+	}
+}
+
+func TestCLI_Wave3_RunnerLocalEnvSelectionAndValidation(t *testing.T) {
+	workDir, tmpRoot := setupCLIWorkspace(t)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Header.Get("Authorization") {
+		case "Bearer dev_secret_1":
+			_, _ = io.WriteString(w, `{"env":"dev"}`)
+		case "Bearer prod_secret_2":
+			_, _ = io.WriteString(w, `{"env":"prod"}`)
+		default:
+			w.WriteHeader(http.StatusUnauthorized)
+		}
+	}))
+	defer srv.Close()
+
+	if err := os.WriteFile(filepath.Join(workDir, ".env.dev"), []byte("WHOAMI_KEY=dev_secret_1\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workDir, ".env.prod"), []byte("WHOAMI_KEY=prod_secret_2\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if res := runCLI(t, workDir, tmpRoot, nil, "col", "save", "api/whoami", "-m", "GET", "-u", srv.URL+"/whoami", "-b", "{{WHOAMI_KEY}}"); res.ExitCode != 0 {
+		t.Fatalf("col save failed: %s", res.Stderr)
+	}
+
+	runnerEnv := map[string]string{"HTTLI_ROLE": "runner"}
+
+	// 1. Runner succeeds on col run -e prod
+	rRun := runCLI(t, workDir, tmpRoot, runnerEnv, "col", "run", "api/whoami", "-e", "prod", "-q", "--no-history")
+	if rRun.ExitCode != 0 || !strings.Contains(rRun.Stdout, `"env": "prod"`) {
+		t.Fatalf("expected runner col run -e prod to succeed, exit=%d stdout=%s stderr=%s", rRun.ExitCode, rRun.Stdout, rRun.Stderr)
+	}
+
+	// 2. Runner succeeds on col run-all -e prod
+	rAll := runCLI(t, workDir, tmpRoot, runnerEnv, "col", "run-all", "-e", "prod")
+	if rAll.ExitCode != 0 || !strings.Contains(rAll.Stdout, "Success: 1") {
+		t.Fatalf("expected runner col run-all -e prod to succeed, exit=%d stdout=%s stderr=%s", rAll.ExitCode, rAll.Stdout, rAll.Stderr)
+	}
+
+	// 3. Runner executes diff --envs dev,prod cleanly (differences found, no policy error)
+	rDiff := runCLI(t, workDir, tmpRoot, runnerEnv, "diff", "api/whoami", "--envs", "dev,prod")
+	if rDiff.ExitCode != 0 || !strings.Contains(rDiff.Stdout, `"dev"`) || !strings.Contains(rDiff.Stdout, `"prod"`) {
+		t.Fatalf("expected runner diff --envs dev,prod to succeed, exit=%d stdout=%s stderr=%s", rDiff.ExitCode, rDiff.Stdout, rDiff.Stderr)
+	}
+
+	// 4. Runner still blocked when combining -e prod with privileged header mutator -H
+	rMut := runCLI(t, workDir, tmpRoot, runnerEnv, "col", "run", "api/whoami", "-e", "prod", "-H", "X-Mut: 1")
+	if rMut.ExitCode == 0 || !strings.Contains(rMut.Stderr, "policy violation") {
+		t.Fatalf("expected policy violation for runner -e prod -H X-Mut:1, got exit=%d stderr=%s", rMut.ExitCode, rMut.Stderr)
+	}
+
+	// 5. Invalid/traversal env names rejected across col run, col run-all, diff --envs, env list, and conn.ValidateProfile
+	for _, args := range [][]string{
+		{"col", "run", "api/whoami", "-e", ".env.prod"},
+		{"col", "run-all", "-e", "../prod"},
+		{"diff", "api/whoami", "--envs", "dev,.env.prod"},
+		{"env", "list", "-e", "../bad"},
+	} {
+		bad := runCLI(t, workDir, tmpRoot, runnerEnv, args...)
+		if bad.ExitCode == 0 {
+			t.Fatalf("expected invalid env in %v to fail, got exit=0 stdout=%s", args, bad.Stdout)
+		}
+	}
+
+	if err := conn.ValidateProfile(domain.ConnectionProfile{
+		Name:       "bad-env",
+		BaseURL:    "https://api.example.com",
+		DefaultEnv: ".env.prod",
+	}); err == nil {
+		t.Fatal("expected ValidateProfile to reject DefaultEnv '.env.prod'")
+	}
+	if err := conn.ValidateProfile(domain.ConnectionProfile{
+		Name:       "good-env",
+		BaseURL:    "https://api.example.com",
+		DefaultEnv: "staging_us-1",
+	}); err != nil {
+		t.Fatalf("expected ValidateProfile to accept clean DefaultEnv, got %v", err)
+	}
+}
+
+func TestCLI_Wave3_RemoteTerminalSanitization(t *testing.T) {
+	dirty := "hello \x1b[31mred\x1b[0m \x1b]0;spoof-title\x07\x1b]8;;https://evil\x1b\\link\x1b]8;;\x1b\\ \x1b\x01\x07\x08\x7f\x9b32mend\r\nok\tcol\roverwrite✓"
+
+	// 1. sanitizeTerminalOutput strips ANSI CSI/OSC/ESC and control chars when sanitize=true
+	clean := sanitizeTerminalOutput(dirty, true)
+	for _, forbidden := range []string{"\x1b", "\x07", "\x08", "\x7f", "\x01", "\x9b", "\r"} {
+		if strings.Contains(clean, forbidden) {
+			t.Fatalf("sanitized output still contained %q: %q", forbidden, clean)
+		}
+	}
+	want := "hello red link end\nok\tcol\noverwrite✓"
+	if clean != want {
+		t.Fatalf("sanitizeTerminalOutput mismatch:\ngot:  %q\nwant: %q", clean, want)
+	}
+
+	// 2. sanitize=false preserves verbatim bytes
+	if raw := sanitizeTerminalOutput(dirty, false); raw != dirty {
+		t.Fatalf("expected verbatim output when sanitize=false, got %q", raw)
+	}
+
+	// 3. writeRemoteOutput sanitizes when isTTY && !raw && format != "json"
+	runResBytes, err := json.Marshal(domain.RunResult{
+		StatusCode: 200,
+		Body:       []byte("hi \x1b[31mbad\x1b[0m \x1b]0;pwn\x07body\x00"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var ttyOut bytes.Buffer
+	if err := writeRemoteOutput(&ttyOut, runResBytes, &config.Config{}, true); err != nil {
+		t.Fatalf("writeRemoteOutput tty: %v", err)
+	}
+	if strings.Contains(ttyOut.String(), "\x1b") || strings.Contains(ttyOut.String(), "\x07") || strings.Contains(ttyOut.String(), "\x00") {
+		t.Fatalf("writeRemoteOutput leaked control/ANSI on TTY: %q", ttyOut.String())
+	}
+	if strings.TrimSpace(ttyOut.String()) != "hi bad body" {
+		t.Fatalf("unexpected TTY remote output: %q", ttyOut.String())
+	}
+
+	// 4. --raw on TTY preserves verbatim bytes
+	var rawOut bytes.Buffer
+	if err := writeRemoteOutput(&rawOut, runResBytes, &config.Config{Raw: true}, true); err != nil {
+		t.Fatalf("writeRemoteOutput raw: %v", err)
+	}
+	if rawOut.String() != "hi \x1b[31mbad\x1b[0m \x1b]0;pwn\x07body\x00" {
+		t.Fatalf("expected verbatim raw output on TTY with --raw, got %q", rawOut.String())
+	}
+
+	// 5. Non-TTY pipe preserves verbatim bytes
+	var pipeOut bytes.Buffer
+	if err := writeRemoteOutput(&pipeOut, runResBytes, &config.Config{}, false); err != nil {
+		t.Fatalf("writeRemoteOutput non-TTY: %v", err)
+	}
+	if !strings.Contains(pipeOut.String(), "\x1b[31m") {
+		t.Fatalf("expected non-TTY pipe output preserved verbatim, got %q", pipeOut.String())
+	}
+
+	// 6. SSE helper sanitizes on TTY when !raw && format != "json"
+	var sseOut bytes.Buffer
+	if err := writeRemoteSSEChunk(&sseOut, "data-\x1b[33myellow\x1b[0m-\x1b", &config.Config{}, true); err != nil {
+		t.Fatalf("writeRemoteSSEChunk: %v", err)
+	}
+	if strings.Contains(sseOut.String(), "\x1b") || strings.TrimSpace(sseOut.String()) != "data-yellow-" {
+		t.Fatalf("unexpected sanitized SSE chunk: %q", sseOut.String())
 	}
 }

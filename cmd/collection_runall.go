@@ -67,6 +67,10 @@ func runCollectionAll(args []string) int {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		return 1
 	}
+	if err := runtime.ValidateEnvName(runCfg.Env); err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		return 1
+	}
 
 	rtCtx, ws, err := app.NewCLIRuntime(os.Stdout, os.Stderr, os.Stdin, runCfg.Env, policy)
 	if err != nil {
@@ -76,7 +80,7 @@ func runCollectionAll(args []string) int {
 	outW := rtCtx.Out()
 	errW := rtCtx.Err()
 
-	allNames, err := collections.ListAllNames()
+	allNames, err := collections.ListAllNamesInWorkspace(ws)
 	if err != nil {
 		fmt.Fprintf(errW, "Error: %v\n", err)
 		return 1
@@ -104,7 +108,7 @@ func runCollectionAll(args []string) int {
 		return 0
 	}
 
-	targets, err = collections.ResolveExecutionOrder(targets)
+	targets, err = collections.ResolveExecutionOrderInWorkspace(ws, targets)
 	if err != nil {
 		fmt.Fprintf(errW, "Error: %v\n", err)
 		return 1
@@ -159,7 +163,7 @@ func runCollectionAll(args []string) int {
 			fmt.Fprintf(outW, "[%d/%d] %s...\n", i+1, len(targets), name)
 		}
 
-		cfg, err := collections.GetRequest(name)
+		cfg, err := collections.GetRequestInWorkspace(ws, name)
 		if err != nil {
 			res := runResult{Name: name, Error: rtCtx.ScrubString(err.Error())}
 			results = append(results, res)

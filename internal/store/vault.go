@@ -171,7 +171,19 @@ func (v *Vault) GenerateDEK() ([]byte, error) {
 }
 
 // WrapDEK encrypts a workspace DEK using the master KEK with AAD bound to workspaceID and kekVersion.
+// When kekVersion < 1, the Vault's active KEK version is used.
 func (v *Vault) WrapDEK(workspaceID string, dek []byte, kekVersion int) ([]byte, error) {
+	if v == nil || v.masterAEAD == nil {
+		return nil, ErrInvalidMasterKey
+	}
+	if kekVersion < 1 {
+		kekVersion = v.kekVersion
+	}
+	return v.WrapDEKWithVersion(workspaceID, dek, kekVersion)
+}
+
+// WrapDEKWithVersion encrypts a workspace DEK under an explicit positive kekVersion.
+func (v *Vault) WrapDEKWithVersion(workspaceID string, dek []byte, kekVersion int) ([]byte, error) {
 	if v == nil || v.masterAEAD == nil {
 		return nil, ErrInvalidMasterKey
 	}
@@ -182,7 +194,7 @@ func (v *Vault) WrapDEK(workspaceID string, dek []byte, kekVersion int) ([]byte,
 		return nil, fmt.Errorf("%w: DEK must be %d bytes", domain.ErrValidation, MasterKeySize)
 	}
 	if kekVersion < 1 {
-		kekVersion = v.kekVersion
+		return nil, fmt.Errorf("%w: kek version must be >= 1", domain.ErrValidation)
 	}
 
 	nonce := make([]byte, chacha20poly1305.NonceSizeX)
@@ -303,9 +315,11 @@ func (v *Vault) DecryptEnvVar(ws domain.Workspace, rec domain.EnvVarRecord) (dom
 	if !out.IsSecret {
 		return out, nil
 	}
-	kekVer := out.KeyVersion
+	// Always unwrap the workspace DEK using the workspace's current KEKVersion so
+	// master KEK rotations preserve decryption of existing secrets without re-encrypting every env row.
+	kekVer := ws.KEKVersion
 	if kekVer < 1 {
-		kekVer = ws.KEKVersion
+		kekVer = out.KeyVersion
 	}
 	if kekVer < 1 {
 		kekVer = v.kekVersion

@@ -463,3 +463,25 @@ type WorkspaceStore interface {
 	AppendAudit(ctx context.Context, ev AuditEvent) error
 	ListAudit(ctx context.Context, workspaceID string, limit int) ([]AuditEvent, error)
 }
+
+// ManagementStore extends WorkspaceStore with self-hosted workspace, user, RBAC membership,
+// collection, and connection management operations for httli serve.
+type ManagementStore interface {
+	WorkspaceStore
+
+	ListWorkspaces(ctx context.Context) ([]Workspace, error)
+	ListUserWorkspaces(ctx context.Context, userID string) ([]Workspace, error)
+	ListUsers(ctx context.Context) ([]User, error)
+	SetUserDisabled(ctx context.Context, userID string, disabled bool) error
+
+	ListEnvMemberships(ctx context.Context, workspaceID string) ([]EnvMembership, error)
+	DeleteEnvMembership(ctx context.Context, workspaceID, userID, envName string) error
+
+	PutCollectionRequest(ctx context.Context, workspaceID, collectionID, requestID string, rd RequestData) error
+	GetCollectionRequest(ctx context.Context, workspaceID, collectionID, requestID string) (*RequestData, error)
+	DeleteCollectionRequest(ctx context.Context, workspaceID, collectionID, requestID string) error
+
+	PutConnection(ctx context.Context, workspaceID string, prof ConnectionProfile) error
+	GetConnection(ctx context.Context, workspaceID, name string) (*ConnectionProfile, error)
+	DeleteConnection(ctx context.Context, workspaceID, name string) error
+}

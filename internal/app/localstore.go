@@ -2,7 +2,6 @@ package app
 
 import (
 	"context"
-	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -22,7 +21,6 @@ import (
 )
 
 var (
-	safeEnvNameRe     = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 	varPlaceholderRe  = regexp.MustCompile(`\{\{\s*([A-Za-z0-9_]+)\s*\}\}`)
 	blockedProcessEnv = map[string]bool{
 		"HTTLI_MASTER_KEY":    true,
@@ -108,8 +106,10 @@ func (s *LocalStore) PreloadEnv(envName string) error {
 	if envKey == "" {
 		envKey = "default"
 	}
-	if envKey != "default" && !safeEnvNameRe.MatchString(envKey) {
-		return fmt.Errorf("%w: invalid environment name %q", domain.ErrValidation, envName)
+	if envKey != "default" {
+		if err := runtime.ValidateEnvName(envKey); err != nil {
+			return err
+		}
 	}
 
 	dotEnvName := envKey

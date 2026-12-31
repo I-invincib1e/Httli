@@ -715,3 +715,430 @@ func TestBoltStoreExternalAuditLoggerClose(t *testing.T) {
 		t.Fatal("expected owned AuditLogger to be closed after BoltStore.Close")
 	}
 }
+
+func TestManagementStore_UsersWorkspacesMembershipsCollectionsConnections(t *testing.T) {
+	ctx := context.Background()
+	vault, err := NewVault(mustTestKey(t))
+	if err != nil {
+		t.Fatalf("NewVault: %v", err)
+	}
+	st, err := NewBoltStore(filepath.Join(t.TempDir(), "mgmt.db"), vault, nil)
+	if err != nil {
+		t.Fatalf("NewBoltStore: %v", err)
+	}
+	defer st.Close()
+
+	var mgmt domain.ManagementStore = st
+
+	// Users: ListUsers strips PasswordHash and sorts deterministically; SetUserDisabled toggles DisabledAt.
+	if err := mgmt.CreateUser(ctx, domain.User{
+		ID: "usr_b", Username: "Zed", Email: "zed@example.com",
+		PasswordHash: "secret-hash-z", SystemRole: domain.RoleViewer,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgmt.CreateUser(ctx, domain.User{
+		ID: "usr_a", Username: "alice", Email: "alice@example.com",
+		PasswordHash: "secret-hash-a", SystemRole: domain.RoleAdmin,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	users, err := mgmt.ListUsers(ctx)
+	if err != nil {
+		t.Fatalf("ListUsers: %v", err)
+	}
+	if len(users) != 2 || users[0].Username != "alice" || users[1].Username != "Zed" {
+		t.Fatalf("unexpected ListUsers order: %+v", users)
+	}
+	for _, u := range users {
+		if u.PasswordHash != "" {
+			t.Fatalf("ListUsers leaked PasswordHash on %s", u.ID)
+		}
+	}
+
+	if err := mgmt.SetUserDisabled(ctx, "usr_missing", true); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for missing user, got %v", err)
+	}
+	if err := mgmt.SetUserDisabled(ctx, "usr_b", true); err != nil {
+		t.Fatalf("SetUserDisabled(true): %v", err)
+	}
+	uDisabled, err := mgmt.GetUserByID(ctx, "usr_b")
+	if err != nil || uDisabled.DisabledAt == nil {
+		t.Fatalf("expected DisabledAt set, got %+v err=%v", uDisabled, err)
+	}
+	if err := mgmt.SetUserDisabled(ctx, "usr_b", false); err != nil {
+		t.Fatalf("SetUserDisabled(false): %v", err)
+	}
+	uEnabled, err := mgmt.GetUserByID(ctx, "usr_b")
+	if err != nil || uEnabled.DisabledAt != nil {
+		t.Fatalf("expected DisabledAt cleared, got %+v err=%v", uEnabled, err)
+	}
+
+	// Workspaces & Memberships.
+	if err := mgmt.CreateWorkspace(ctx, domain.Workspace{ID: "ws_2", Slug: "beta", Name: "Beta"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgmt.CreateWorkspace(ctx, domain.Workspace{ID: "ws_1", Slug: "alpha", Name: "Alpha"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgmt.CreateWorkspace(ctx, domain.Workspace{ID: "ws_3", Slug: "gamma", Name: "Gamma"}); err != nil {
+		t.Fatal(err)
+	}
+
+	allWS, err := mgmt.ListWorkspaces(ctx)
+	if err != nil || len(allWS) != 3 {
+		t.Fatalf("ListWorkspaces: got %d err=%v", len(allWS), err)
+	}
+	if allWS[0].Slug != "alpha" || allWS[1].Slug != "beta" || allWS[2].Slug != "gamma" {
+		t.Fatalf("unexpected ListWorkspaces sort order: %+v", allWS)
+	}
+
+	if err := mgmt.SetEnvMembership(ctx, domain.EnvMembership{WorkspaceID: "ws_1", UserID: "usr_a", EnvName: "dev", Role: domain.RoleEditor}); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgmt.SetEnvMembership(ctx, domain.EnvMembership{WorkspaceID: "ws_1", UserID: "usr_a", EnvName: "prod", Role: domain.RoleRunner}); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgmt.SetEnvMembership(ctx, domain.EnvMembership{WorkspaceID: "ws_3", UserID: "usr_a", EnvName: "*", Role: domain.RoleOwner}); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgmt.SetEnvMembership(ctx, domain.EnvMembership{WorkspaceID: "ws_2", UserID: "usr_b", EnvName: "dev", Role: domain.RoleViewer}); err != nil {
+		t.Fatal(err)
+	}
+
+	userWS, err := mgmt.ListUserWorkspaces(ctx, "usr_a")
+	if err != nil || len(userWS) != 2 || userWS[0].Slug != "alpha" || userWS[1].Slug != "gamma" {
+		t.Fatalf("ListUserWorkspaces(usr_a): got %+v err=%v", userWS, err)
+	}
+
+	memsBySlug, err := mgmt.ListEnvMemberships(ctx, "alpha")
+	if err != nil || len(memsBySlug) != 2 || memsBySlug[0].EnvName != "dev" || memsBySlug[1].EnvName != "prod" {
+		t.Fatalf("ListEnvMemberships(alpha): got %+v err=%v", memsBySlug, err)
+	}
+
+	if err := mgmt.DeleteEnvMembership(ctx, "ws_3", "usr_a", "*"); err != nil {
+		t.Fatalf("DeleteEnvMembership: %v", err)
+	}
+	if err := mgmt.DeleteEnvMembership(ctx, "ws_3", "usr_a", "*"); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound on repeated DeleteEnvMembership, got %v", err)
+	}
+	userWSAfterDelete, err := mgmt.ListUserWorkspaces(ctx, "usr_a")
+	if err != nil || len(userWSAfterDelete) != 1 || userWSAfterDelete[0].ID != "ws_1" {
+		t.Fatalf("ListUserWorkspaces after membership removal: got %+v err=%v", userWSAfterDelete, err)
+	}
+
+	// Collections: normalization, optimistic Version, CreatedAt preservation, defensive copy, DeleteCollectionRequest.
+	if err := mgmt.PutCollectionRequest(ctx, "ws_1", "  Users ", " Get-User ", domain.RequestData{
+		Method:  "GET",
+		URL:     "https://api.example.com/users/{{USER_ID}}",
+		Headers: map[string]string{"Accept": "application/json"},
+	}); err != nil {
+		t.Fatalf("PutCollectionRequest initial: %v", err)
+	}
+	gotReq, err := mgmt.GetCollectionRequest(ctx, "alpha", "users", "get-user")
+	if err != nil {
+		t.Fatalf("GetCollectionRequest: %v", err)
+	}
+	if gotReq.Version != 1 || gotReq.CreatedAt == "" || gotReq.UpdatedAt == "" {
+		t.Fatalf("unexpected initial version/timestamps: %+v", gotReq)
+	}
+	origCreatedAt := gotReq.CreatedAt
+
+	// Valid optimistic update increments version and preserves CreatedAt.
+	gotReq.Description = "Updated description"
+	if err := mgmt.PutCollectionRequest(ctx, "ws_1", "users", "get-user", *gotReq); err != nil {
+		t.Fatalf("PutCollectionRequest update v1: %v", err)
+	}
+	gotReq2, err := mgmt.GetCollectionRequest(ctx, "ws_1", "users", "get-user")
+	if err != nil || gotReq2.Version != 2 || gotReq2.CreatedAt != origCreatedAt || gotReq2.Description != "Updated description" {
+		t.Fatalf("unexpected v2 request: %+v err=%v", gotReq2, err)
+	}
+
+	// Stale version fails with ErrConflict.
+	staleReq := *gotReq2
+	staleReq.Version = 1
+	if err := mgmt.PutCollectionRequest(ctx, "ws_1", "users", "get-user", staleReq); !errors.Is(err, domain.ErrConflict) {
+		t.Fatalf("expected ErrConflict on stale request version, got %v", err)
+	}
+
+	if err := mgmt.DeleteCollectionRequest(ctx, "ws_1", "users", "get-user"); err != nil {
+		t.Fatalf("DeleteCollectionRequest: %v", err)
+	}
+	if err := mgmt.DeleteCollectionRequest(ctx, "ws_1", "users", "get-user"); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound on repeated DeleteCollectionRequest, got %v", err)
+	}
+	if colsAfter, err := mgmt.ListCollections(ctx, "ws_1"); err != nil || len(colsAfter) != 0 {
+		t.Fatalf("expected 0 collections after deleting last request, got %+v err=%v", colsAfter, err)
+	}
+
+	// Connections: case-insensitive Put/Get/Delete + Version check.
+	if err := mgmt.PutConnection(ctx, "ws_1", domain.ConnectionProfile{
+		Name:    "OpenAI-Prod",
+		BaseURL: "https://api.openai.com",
+		Auth:    &domain.AuthProfile{Type: "bearer", TokenRef: "OPENAI_API_KEY"},
+	}); err != nil {
+		t.Fatalf("PutConnection: %v", err)
+	}
+	connGot, err := mgmt.GetConnection(ctx, "alpha", "openai-prod")
+	if err != nil || connGot.Name != "OpenAI-Prod" || connGot.Version != 1 {
+		t.Fatalf("GetConnection case-insensitive: %+v err=%v", connGot, err)
+	}
+	connGot.DefaultEnv = "prod"
+	if err := mgmt.PutConnection(ctx, "ws_1", *connGot); err != nil {
+		t.Fatalf("PutConnection v1->v2: %v", err)
+	}
+	connStale := *connGot
+	connStale.Version = 1
+	if err := mgmt.PutConnection(ctx, "ws_1", connStale); !errors.Is(err, domain.ErrConflict) {
+		t.Fatalf("expected ErrConflict on stale connection version, got %v", err)
+	}
+	if err := mgmt.DeleteConnection(ctx, "ws_1", "OPENAI-PROD"); err != nil {
+		t.Fatalf("DeleteConnection: %v", err)
+	}
+	if err := mgmt.DeleteConnection(ctx, "ws_1", "openai-prod"); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound on repeated DeleteConnection, got %v", err)
+	}
+}
+
+func TestBoltStore_RotateKEK(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "rotate.db")
+
+	oldKey := mustTestKey(t)
+	newKey := mustTestKey(t)
+	thirdKey := mustTestKey(t)
+
+	oldVault, err := NewVault(oldKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := NewBoltStore(dbPath, oldVault, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := st.CreateWorkspace(ctx, domain.Workspace{ID: "ws_1", Slug: "one", Name: "One"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateWorkspace(ctx, domain.Workspace{ID: "ws_2", Slug: "two", Name: "Two"}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := st.PutEnvVar(ctx, domain.EnvVarRecord{
+		WorkspaceID: "ws_1", EnvName: "prod", Scope: domain.ScopeShared,
+		Key: "API_KEY", IsSecret: true, PlainValue: "secret-ws1-shared",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutEnvVar(ctx, domain.EnvVarRecord{
+		WorkspaceID: "ws_2", EnvName: "dev", Scope: domain.ScopeUserOverride, OwnerUserID: "usr_alice",
+		Key: "USER_TOKEN", IsSecret: true, PlainValue: "secret-ws2-alice",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reject invalid newMasterKey.
+	if _, err := st.RotateKEK(ctx, []byte("short")); !errors.Is(err, ErrInvalidMasterKey) {
+		t.Fatalf("expected ErrInvalidMasterKey on invalid RotateKEK key, got %v", err)
+	}
+
+	rotated, err := st.RotateKEK(ctx, newKey)
+	if err != nil {
+		t.Fatalf("RotateKEK: %v", err)
+	}
+	if rotated != 2 {
+		t.Fatalf("rotated = %d, want 2", rotated)
+	}
+
+	ws1, err := st.GetWorkspace(ctx, "ws_1")
+	if err != nil || ws1.KEKVersion != 2 {
+		t.Fatalf("ws_1 KEKVersion = %d, want 2 (err=%v)", ws1.KEKVersion, err)
+	}
+
+	// Existing encrypted secrets still decrypt cleanly without touching env rows.
+	v1, err := st.GetEnvVar(ctx, "ws_1", "prod", domain.ScopeShared, "", "API_KEY")
+	if err != nil || v1.PlainValue != "secret-ws1-shared" {
+		t.Fatalf("GetEnvVar ws_1 after RotateKEK: %+v err=%v", v1, err)
+	}
+	v2, err := st.GetEnvVar(ctx, "ws_2", "dev", domain.ScopeUserOverride, "usr_alice", "USER_TOKEN")
+	if err != nil || v2.PlainValue != "secret-ws2-alice" {
+		t.Fatalf("GetEnvVar ws_2 after RotateKEK: %+v err=%v", v2, err)
+	}
+
+	// Verify audit event was logged.
+	audits, err := st.ListAudit(ctx, "", 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundRotateAudit := false
+	for _, ev := range audits {
+		if ev.Action == "vault.rotate_kek" && ev.Summary["workspaces_rotated"] == "2" {
+			foundRotateAudit = true
+		}
+	}
+	if !foundRotateAudit {
+		t.Fatalf("expected vault.rotate_kek audit event, got %+v", audits)
+	}
+
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reopening with the OLD master key must fail to unwrap / decrypt pre-existing secrets.
+	staleVault, err := NewVault(oldKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stOld, err := NewBoltStore(dbPath, staleVault, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stOld.GetEnvVar(ctx, "ws_1", "prod", domain.ScopeShared, "", "API_KEY"); !errors.Is(err, ErrDecryptionFailed) {
+		_ = stOld.Close()
+		t.Fatalf("expected ErrDecryptionFailed when opening rotated DB with old key, got %v", err)
+	}
+	_ = stOld.Close()
+
+	// Reopening with NewVault(newKey) succeeds and supports a second rotation.
+	newVaultReopen, err := NewVault(newKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stNew, err := NewBoltStore(dbPath, newVaultReopen, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stNew.Close()
+
+	v1Reopen, err := stNew.GetEnvVar(ctx, "ws_1", "prod", domain.ScopeShared, "", "API_KEY")
+	if err != nil || v1Reopen.PlainValue != "secret-ws1-shared" {
+		t.Fatalf("reopened GetEnvVar ws_1: %+v err=%v", v1Reopen, err)
+	}
+	if rotated2, err := stNew.RotateKEK(ctx, thirdKey); err != nil || rotated2 != 2 {
+		t.Fatalf("second RotateKEK: rotated=%d err=%v", rotated2, err)
+	}
+	ws1After2, err := stNew.GetWorkspace(ctx, "ws_1")
+	if err != nil || ws1After2.KEKVersion != 3 {
+		t.Fatalf("ws_1 KEKVersion after 2nd rotation = %d, want 3 (err=%v)", ws1After2.KEKVersion, err)
+	}
+	v1After2, err := stNew.GetEnvVar(ctx, "ws_1", "prod", domain.ScopeShared, "", "API_KEY")
+	if err != nil || v1After2.PlainValue != "secret-ws1-shared" {
+		t.Fatalf("GetEnvVar ws_1 after 2nd rotation: %+v err=%v", v1After2, err)
+	}
+}
+
+func TestAuditLogger_GroupCommitBatchFlushCloseAndBackpressure(t *testing.T) {
+	ctx := context.Background()
+	auditPath := filepath.Join(t.TempDir(), "group-audit.jsonl")
+	al, err := NewAuditLogger(auditPath)
+	if err != nil {
+		t.Fatalf("NewAuditLogger: %v", err)
+	}
+
+	const routineWorkers = 8
+	const routinePerWorker = 40
+	const criticalCount = 20
+
+	var wg sync.WaitGroup
+	for w := 0; w < routineWorkers; w++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := 0; i < routinePerWorker; i++ {
+				if err := al.Append(ctx, domain.AuditEvent{
+					WorkspaceID: "ws_group",
+					Action:      "run.execute",
+					Outcome:     "success",
+					Summary:     map[string]string{"w": fmt.Sprintf("%d-%d", worker, i)},
+				}); err != nil {
+					t.Errorf("routine Append: %v", err)
+				}
+			}
+		}(w)
+	}
+
+	for c := 0; c < criticalCount; c++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			action := "auth.login"
+			if idx%2 == 1 {
+				action = "secret.write"
+			}
+			if err := al.Append(ctx, domain.AuditEvent{
+				WorkspaceID: "ws_group",
+				Action:      action,
+				Outcome:     "success",
+				TargetID:    fmt.Sprintf("crit-%d", idx),
+			}); err != nil {
+				t.Errorf("critical Append: %v", err)
+			}
+		}(c)
+	}
+
+	// Explicit AppendSync for a routine action.
+	if err := al.AppendSync(ctx, domain.AuditEvent{
+		WorkspaceID: "ws_group",
+		Action:      "audit.read",
+		Outcome:     "success",
+		TargetID:    "sync-explicit",
+	}); err != nil {
+		t.Fatalf("AppendSync: %v", err)
+	}
+
+	// Concurrent List calls while writers are active.
+	for r := 0; r < 5; r++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := al.List(ctx, "ws_group", 25); err != nil {
+				t.Errorf("concurrent List: %v", err)
+			}
+		}()
+	}
+
+	wg.Wait()
+
+	if dropped := al.DroppedCount(); dropped != 0 {
+		t.Fatalf("DroppedCount = %d, want 0", dropped)
+	}
+
+	// Immediate List visibility without waiting for periodic ticker.
+	wantTotal := routineWorkers*routinePerWorker + criticalCount + 1
+	listed, err := al.List(ctx, "ws_group", 0)
+	if err != nil {
+		t.Fatalf("List all: %v", err)
+	}
+	if len(listed) != wantTotal {
+		t.Fatalf("listed %d events, want %d", len(listed), wantTotal)
+	}
+
+	if err := al.Sync(ctx); err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+
+	// Close is idempotent and rejects subsequent writes/syncs with ErrAuditClosed.
+	if err := al.Close(); err != nil {
+		t.Fatalf("Close 1: %v", err)
+	}
+	if err := al.Close(); err != nil {
+		t.Fatalf("Close 2: %v", err)
+	}
+	if err := al.Append(ctx, domain.AuditEvent{Action: "run.execute", Outcome: "success"}); !errors.Is(err, ErrAuditClosed) {
+		t.Fatalf("expected ErrAuditClosed after Close, got %v", err)
+	}
+	if err := al.AppendSync(ctx, domain.AuditEvent{Action: "run.execute", Outcome: "success"}); !errors.Is(err, ErrAuditClosed) {
+		t.Fatalf("expected ErrAuditClosed from AppendSync after Close, got %v", err)
+	}
+	if err := al.Sync(ctx); !errors.Is(err, ErrAuditClosed) {
+		t.Fatalf("expected ErrAuditClosed from Sync after Close, got %v", err)
+	}
+
+	// List on closed logger still reads all persisted events cleanly.
+	afterClose, err := al.List(ctx, "ws_group", 0)
+	if err != nil || len(afterClose) != wantTotal {
+		t.Fatalf("List after Close: got %d err=%v, want %d", len(afterClose), err, wantTotal)
+	}
+}

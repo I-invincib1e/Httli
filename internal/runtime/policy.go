@@ -12,7 +12,30 @@ import (
 	"github.com/I-invincib1e/httli/internal/redact"
 )
 
-var templateVarRe = regexp.MustCompile(`\{\{\s*([A-Za-z0-9_]+)\s*\}\}`)
+var (
+	templateVarRe  = regexp.MustCompile(`\{\{\s*([A-Za-z0-9_]+)\s*\}\}`)
+	validEnvNameRe = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+)
+
+// ValidateEnvName validates an environment name.
+// Empty or whitespace-only names are permitted. Names containing path separators or leading dots
+// are rejected with *domain.PolicyError (LOCAL_FILES_BLOCKED); other invalid names return domain.ErrValidation.
+func ValidateEnvName(envName string) error {
+	trimmed := strings.TrimSpace(envName)
+	if trimmed == "" {
+		return nil
+	}
+	if strings.ContainsAny(trimmed, "/\\") || strings.HasPrefix(trimmed, ".") {
+		return &domain.PolicyError{
+			Code: "LOCAL_FILES_BLOCKED",
+			Err:  fmt.Errorf("local .env file reference or path %q is blocked as an environment name", envName),
+		}
+	}
+	if !validEnvNameRe.MatchString(trimmed) {
+		return fmt.Errorf("%w: invalid environment name %q", domain.ErrValidation, envName)
+	}
+	return nil
+}
 
 // ValidateRuntimePolicy enforces [C2] runtime security boundaries on cfg under ctx:
 //   - When Policy.AllowLocalFiles is false: blocks @file, @- stdin, -f/BodyFile,
@@ -64,14 +87,10 @@ func ValidateRuntimePolicy(ctx *Context, cfg *config.Config) error {
 				Err:  fmt.Errorf("output file (-o/--output) %q is blocked when AllowLocalFiles is false", cfg.OutputFile),
 			}
 		}
-		if envName := strings.TrimSpace(cfg.Env); envName != "" {
-			if strings.ContainsAny(envName, "/\\") || strings.HasPrefix(envName, ".") {
-				return &domain.PolicyError{
-					Code: "LOCAL_FILES_BLOCKED",
-					Err:  fmt.Errorf("local .env file reference %q is blocked when AllowLocalFiles is false", cfg.Env),
-				}
-			}
-		}
+	}
+
+	if err := ValidateEnvName(cfg.Env); err != nil {
+		return err
 	}
 
 	if err := validateEffectiveInsecureTLS(policy, env, cfg, cfg.Insecure); err != nil {

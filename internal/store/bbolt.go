@@ -10,7 +10,9 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/I-invincib1e/httli/internal/domain"
@@ -33,16 +35,20 @@ var (
 
 var placeholderExtractRe = regexp.MustCompile(`\{\{\s*([A-Za-z0-9_]+)\s*\}\}`)
 
-// BoltStore implements domain.WorkspaceStore backed by go.etcd.io/bbolt,
+// BoltStore implements domain.ManagementStore (and domain.WorkspaceStore) backed by go.etcd.io/bbolt,
 // envelope-encrypted secrets via Vault, and append-only JSONL audit logging.
 type BoltStore struct {
 	db        *bolt.DB
+	vaultMu   sync.RWMutex
 	vault     *Vault
 	audit     *AuditLogger
 	ownsAudit bool
 }
 
-var _ domain.WorkspaceStore = (*BoltStore)(nil)
+var (
+	_ domain.WorkspaceStore  = (*BoltStore)(nil)
+	_ domain.ManagementStore = (*BoltStore)(nil)
+)
 
 // NewBoltStore opens a bbolt-backed WorkspaceStore at dbPath.
 // vault must be non-nil (enforcing validated 32-byte HTTLI_MASTER_KEY).
@@ -108,6 +114,8 @@ func NewBoltStore(dbPath string, vault *Vault, audit *AuditLogger) (*BoltStore, 
 
 // Vault returns the underlying envelope encryption Vault.
 func (s *BoltStore) Vault() *Vault {
+	s.vaultMu.RLock()
+	defer s.vaultMu.RUnlock()
 	return s.vault
 }
 
@@ -417,6 +425,78 @@ func (s *BoltStore) GetUserByOIDC(ctx context.Context, issuer, subject string) (
 	return out, err
 }
 
+// ListUsers returns all persisted users with PasswordHash stripped, sorted deterministically by username.
+func (s *BoltStore) ListUsers(ctx context.Context) ([]domain.User, error) {
+	if err := ctxErr(ctx); err != nil {
+		return nil, err
+	}
+	var users []domain.User
+	err := s.db.View(func(tx *bolt.Tx) error {
+		return tx.Bucket(bucketUsers).ForEach(func(_, val []byte) error {
+			if val == nil {
+				return nil
+			}
+			var su storedUser
+			if err := json.Unmarshal(val, &su); err != nil {
+				return err
+			}
+			u := su.toDomain()
+			u.PasswordHash = ""
+			users = append(users, u)
+			return nil
+		})
+	})
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(users, func(i, j int) bool {
+		li, lj := strings.ToLower(users[i].Username), strings.ToLower(users[j].Username)
+		if li != lj {
+			return li < lj
+		}
+		return users[i].ID < users[j].ID
+	})
+	if users == nil {
+		users = []domain.User{}
+	}
+	return users, nil
+}
+
+// SetUserDisabled sets or clears DisabledAt and updates UpdatedAt for userID.
+func (s *BoltStore) SetUserDisabled(ctx context.Context, userID string, disabled bool) error {
+	if err := ctxErr(ctx); err != nil {
+		return err
+	}
+	userID = strings.TrimSpace(userID)
+	if userID == "" {
+		return domain.ErrNotFound
+	}
+	return s.db.Update(func(tx *bolt.Tx) error {
+		users := tx.Bucket(bucketUsers)
+		raw := users.Get([]byte(userID))
+		if raw == nil {
+			return domain.ErrNotFound
+		}
+		var su storedUser
+		if err := json.Unmarshal(raw, &su); err != nil {
+			return err
+		}
+		now := time.Now().UTC()
+		if disabled {
+			ts := now
+			su.DisabledAt = &ts
+		} else {
+			su.DisabledAt = nil
+		}
+		su.UpdatedAt = now
+		data, err := json.Marshal(su)
+		if err != nil {
+			return err
+		}
+		return users.Put([]byte(userID), data)
+	})
+}
+
 func (s *BoltStore) CreateWorkspace(ctx context.Context, w domain.Workspace) error {
 	if err := ctxErr(ctx); err != nil {
 		return err
@@ -436,23 +516,27 @@ func (s *BoltStore) CreateWorkspace(ctx context.Context, w domain.Workspace) err
 		}
 		w.ID = "ws_" + id
 	}
+	s.vaultMu.RLock()
+	defer s.vaultMu.RUnlock()
+	vlt := s.vault
+
 	if w.KEKVersion < 1 {
-		w.KEKVersion = s.vault.KEKVersion()
+		w.KEKVersion = vlt.KEKVersion()
 	}
 	if len(w.WrappedDEK) == 0 {
-		dek, err := s.vault.GenerateDEK()
+		dek, err := vlt.GenerateDEK()
 		if err != nil {
 			return err
 		}
 		defer wipeBytes(dek)
-		wrapped, err := s.vault.WrapDEK(w.ID, dek, w.KEKVersion)
+		wrapped, err := vlt.WrapDEK(w.ID, dek, w.KEKVersion)
 		if err != nil {
 			return err
 		}
 		w.WrappedDEK = wrapped
 	} else {
 		// Validate caller-provided wrapped DEK can actually be unwrapped with our master KEK.
-		dek, err := s.vault.UnwrapDEK(w.ID, w.WrappedDEK, w.KEKVersion)
+		dek, err := vlt.UnwrapDEK(w.ID, w.WrappedDEK, w.KEKVersion)
 		if err != nil {
 			return err
 		}
@@ -535,6 +619,211 @@ func getStoredWorkspaceTx(tx *bolt.Tx, idOrSlug string) (storedWorkspace, error)
 		return storedWorkspace{}, err
 	}
 	return sw, nil
+}
+
+// ListWorkspaces returns all persisted workspaces sorted deterministically by slug.
+func (s *BoltStore) ListWorkspaces(ctx context.Context) ([]domain.Workspace, error) {
+	if err := ctxErr(ctx); err != nil {
+		return nil, err
+	}
+	var out []domain.Workspace
+	err := s.db.View(func(tx *bolt.Tx) error {
+		return tx.Bucket(bucketWorkspaces).ForEach(func(_, val []byte) error {
+			if val == nil {
+				return nil
+			}
+			var sw storedWorkspace
+			if err := json.Unmarshal(val, &sw); err != nil {
+				return err
+			}
+			out = append(out, sw.toDomain())
+			return nil
+		})
+	})
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Slug != out[j].Slug {
+			return out[i].Slug < out[j].Slug
+		}
+		return out[i].ID < out[j].ID
+	})
+	if out == nil {
+		out = []domain.Workspace{}
+	}
+	return out, nil
+}
+
+// ListUserWorkspaces returns all workspaces where userID holds at least one EnvMembership.
+func (s *BoltStore) ListUserWorkspaces(ctx context.Context, userID string) ([]domain.Workspace, error) {
+	if err := ctxErr(ctx); err != nil {
+		return nil, err
+	}
+	userID = strings.TrimSpace(userID)
+	if userID == "" {
+		return []domain.Workspace{}, nil
+	}
+	var out []domain.Workspace
+	err := s.db.View(func(tx *bolt.Tx) error {
+		mBucket := tx.Bucket(bucketMemberships)
+		if mBucket == nil {
+			return nil
+		}
+		seen := make(map[string]struct{})
+		return mBucket.ForEach(func(wsKey, v []byte) error {
+			if v != nil {
+				return nil
+			}
+			wsBucket := mBucket.Bucket(wsKey)
+			if wsBucket == nil {
+				return nil
+			}
+			userBucket := wsBucket.Bucket([]byte(userID))
+			if userBucket == nil {
+				return nil
+			}
+			if firstK, _ := userBucket.Cursor().First(); firstK == nil {
+				return nil
+			}
+			sw, err := getStoredWorkspaceTx(tx, string(wsKey))
+			if err != nil {
+				if errors.Is(err, domain.ErrNotFound) {
+					return nil
+				}
+				return err
+			}
+			if _, ok := seen[sw.ID]; ok {
+				return nil
+			}
+			seen[sw.ID] = struct{}{}
+			out = append(out, sw.toDomain())
+			return nil
+		})
+	})
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Slug != out[j].Slug {
+			return out[i].Slug < out[j].Slug
+		}
+		return out[i].ID < out[j].ID
+	})
+	if out == nil {
+		out = []domain.Workspace{}
+	}
+	return out, nil
+}
+
+// RotateKEK re-wraps every workspace DEK atomically under newMasterKey with an incremented KEKVersion.
+// Pre-existing encrypted env secrets remain valid without touching individual secret rows.
+func (s *BoltStore) RotateKEK(ctx context.Context, newMasterKey []byte) (int, error) {
+	if err := ctxErr(ctx); err != nil {
+		return 0, err
+	}
+	newVault, err := NewVault(newMasterKey)
+	if err != nil {
+		return 0, err
+	}
+
+	var rotated int
+	err = func() error {
+		s.vaultMu.Lock()
+		defer s.vaultMu.Unlock()
+
+		oldVault := s.vault
+		if oldVault == nil {
+			return ErrInvalidMasterKey
+		}
+		maxVer := oldVault.KEKVersion() + 1
+		if maxVer < 2 {
+			maxVer = 2
+		}
+
+		now := time.Now().UTC()
+		txErr := s.db.Update(func(tx *bolt.Tx) error {
+			wss := tx.Bucket(bucketWorkspaces)
+			bySlug := tx.Bucket(bucketWorkspacesSlug)
+
+			var existing []storedWorkspace
+			if fErr := wss.ForEach(func(_, val []byte) error {
+				if val == nil {
+					return nil
+				}
+				var sw storedWorkspace
+				if uErr := json.Unmarshal(val, &sw); uErr != nil {
+					return uErr
+				}
+				existing = append(existing, sw)
+				return nil
+			}); fErr != nil {
+				return fErr
+			}
+
+			for _, sw := range existing {
+				curVer := sw.KEKVersion
+				if curVer < 1 {
+					curVer = oldVault.KEKVersion()
+				}
+				dek, uErr := oldVault.UnwrapDEK(sw.ID, sw.WrappedDEK, curVer)
+				if uErr != nil {
+					return fmt.Errorf("unwrap dek for workspace %s: %w", sw.ID, uErr)
+				}
+				nextVer := curVer + 1
+				if nextVer < 2 {
+					nextVer = 2
+				}
+				rewrapped, wErr := newVault.WrapDEKWithVersion(sw.ID, dek, nextVer)
+				wipeBytes(dek)
+				if wErr != nil {
+					return fmt.Errorf("rewrap dek for workspace %s: %w", sw.ID, wErr)
+				}
+
+				sw.WrappedDEK = rewrapped
+				sw.KEKVersion = nextVer
+				sw.UpdatedAt = now
+
+				data, mErr := json.Marshal(sw)
+				if mErr != nil {
+					return mErr
+				}
+				if pErr := wss.Put([]byte(sw.ID), data); pErr != nil {
+					return pErr
+				}
+				if pErr := bySlug.Put([]byte(sw.Slug), []byte(sw.ID)); pErr != nil {
+					return pErr
+				}
+				if nextVer > maxVer {
+					maxVer = nextVer
+				}
+				rotated++
+			}
+			return nil
+		})
+		if txErr != nil {
+			return txErr
+		}
+
+		newVault.kekVersion = maxVer
+		s.vault = newVault
+		return nil
+	}()
+	if err != nil {
+		return 0, err
+	}
+
+	if s.audit != nil {
+		_ = s.audit.Append(ctx, domain.AuditEvent{
+			Action:     "vault.rotate_kek",
+			TargetType: "vault",
+			Outcome:    "success",
+			Summary: map[string]string{
+				"workspaces_rotated": strconv.Itoa(rotated),
+			},
+		})
+	}
+	return rotated, nil
 }
 
 // --- Per-Environment RBAC & PATs ---
@@ -624,6 +913,68 @@ func (s *BoltStore) GetEnvRole(ctx context.Context, workspaceID, userID, envName
 	return role, err
 }
 
+// ListEnvMemberships returns all RBAC memberships for workspaceID (ID or slug), sorted deterministically.
+func (s *BoltStore) ListEnvMemberships(ctx context.Context, workspaceID string) ([]domain.EnvMembership, error) {
+	if err := ctxErr(ctx); err != nil {
+		return nil, err
+	}
+	workspaceID = strings.TrimSpace(workspaceID)
+	if workspaceID == "" {
+		return nil, fmt.Errorf("%w: workspace_id is required", domain.ErrValidation)
+	}
+	var out []domain.EnvMembership
+	err := s.db.View(func(tx *bolt.Tx) error {
+		sw, err := getStoredWorkspaceTx(tx, workspaceID)
+		if err != nil {
+			return err
+		}
+		mRoot := tx.Bucket(bucketMemberships)
+		if mRoot == nil {
+			return nil
+		}
+		wsBucket := mRoot.Bucket([]byte(sw.ID))
+		if wsBucket == nil && sw.ID != workspaceID {
+			wsBucket = mRoot.Bucket([]byte(workspaceID))
+		}
+		if wsBucket == nil {
+			return nil
+		}
+		return wsBucket.ForEach(func(userKey, v []byte) error {
+			if v != nil {
+				return nil
+			}
+			userBucket := wsBucket.Bucket(userKey)
+			if userBucket == nil {
+				return nil
+			}
+			return userBucket.ForEach(func(_, envVal []byte) error {
+				if envVal == nil {
+					return nil
+				}
+				var m domain.EnvMembership
+				if err := json.Unmarshal(envVal, &m); err != nil {
+					return err
+				}
+				out = append(out, m)
+				return nil
+			})
+		})
+	})
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].UserID != out[j].UserID {
+			return out[i].UserID < out[j].UserID
+		}
+		return out[i].EnvName < out[j].EnvName
+	})
+	if out == nil {
+		out = []domain.EnvMembership{}
+	}
+	return out, nil
+}
+
 // DeleteEnvMembership removes a user's RBAC membership for (workspaceID, envName).
 func (s *BoltStore) DeleteEnvMembership(ctx context.Context, workspaceID, userID, envName string) error {
 	if err := ctxErr(ctx); err != nil {
@@ -636,7 +987,13 @@ func (s *BoltStore) DeleteEnvMembership(ctx context.Context, workspaceID, userID
 		return fmt.Errorf("%w: workspace_id, user_id, and env_name are required", domain.ErrValidation)
 	}
 	return s.db.Update(func(tx *bolt.Tx) error {
-		wsBucket := tx.Bucket(bucketMemberships).Bucket([]byte(workspaceID))
+		mRoot := tx.Bucket(bucketMemberships)
+		wsBucket := mRoot.Bucket([]byte(workspaceID))
+		if wsBucket == nil {
+			if sw, err := getStoredWorkspaceTx(tx, workspaceID); err == nil {
+				wsBucket = mRoot.Bucket([]byte(sw.ID))
+			}
+		}
 		if wsBucket == nil {
 			return domain.ErrNotFound
 		}
@@ -830,8 +1187,12 @@ func (s *BoltStore) PutEnvVar(ctx context.Context, v domain.EnvVarRecord) error 
 		return err
 	}
 
+	s.vaultMu.RLock()
+	defer s.vaultMu.RUnlock()
+	vlt := s.vault
+
 	return s.db.Update(func(tx *bolt.Tx) error {
-		return s.putEnvVarTx(tx, v)
+		return s.putEnvVarTx(tx, vlt, v)
 	})
 }
 
@@ -851,9 +1212,13 @@ func (s *BoltStore) PutEnvVars(ctx context.Context, vars []domain.EnvVarRecord) 
 		}
 	}
 
+	s.vaultMu.RLock()
+	defer s.vaultMu.RUnlock()
+	vlt := s.vault
+
 	return s.db.Update(func(tx *bolt.Tx) error {
 		for _, v := range vars {
-			if err := s.putEnvVarTx(tx, v); err != nil {
+			if err := s.putEnvVarTx(tx, vlt, v); err != nil {
 				return err
 			}
 		}
@@ -861,7 +1226,7 @@ func (s *BoltStore) PutEnvVars(ctx context.Context, vars []domain.EnvVarRecord) 
 	})
 }
 
-func (s *BoltStore) putEnvVarTx(tx *bolt.Tx, v domain.EnvVarRecord) error {
+func (s *BoltStore) putEnvVarTx(tx *bolt.Tx, vlt *Vault, v domain.EnvVarRecord) error {
 	sw, err := getStoredWorkspaceTx(tx, v.WorkspaceID)
 	if err != nil {
 		return err
@@ -917,7 +1282,7 @@ func (s *BoltStore) putEnvVarTx(tx *bolt.Tx, v domain.EnvVarRecord) error {
 				sv.KeyVersion = v.KeyVersion
 			}
 		} else {
-			enc, err := s.vault.EncryptEnvVar(ws, v)
+			enc, err := vlt.EncryptEnvVar(ws, v)
 			if err != nil {
 				return err
 			}
@@ -945,6 +1310,10 @@ func (s *BoltStore) GetEnvVar(ctx context.Context, workspaceID, envName, scope, 
 	if err := validateEnvVarKeyAndScope(workspaceID, envName, scope, ownerUserID, key); err != nil {
 		return nil, err
 	}
+
+	s.vaultMu.RLock()
+	defer s.vaultMu.RUnlock()
+	vlt := s.vault
 
 	var ws domain.Workspace
 	var rec domain.EnvVarRecord
@@ -981,7 +1350,7 @@ func (s *BoltStore) GetEnvVar(ctx context.Context, workspaceID, envName, scope, 
 		rec.Scope = scope
 		rec.OwnerUserID = ownerUserID
 		rec.Key = key
-		dec, err := s.vault.DecryptEnvVar(ws, rec)
+		dec, err := vlt.DecryptEnvVar(ws, rec)
 		if err != nil {
 			return nil, err
 		}
@@ -1167,22 +1536,26 @@ func findEnvVarBucketTx(tx *bolt.Tx, workspaceID, envName, scope, ownerUserID st
 
 // --- Safe Metadata Views & Persistence Helpers ---
 
-// PutCollectionRequest stores a secret-free saved collection RequestData in the workspace.
+// PutCollectionRequest stores a secret-free saved collection RequestData in the workspace
+// with normalized collection/request IDs, optimistic Version checks, and timestamps.
 func (s *BoltStore) PutCollectionRequest(ctx context.Context, workspaceID, collectionID, requestID string, req domain.RequestData) error {
 	if err := ctxErr(ctx); err != nil {
 		return err
 	}
 	workspaceID = strings.TrimSpace(workspaceID)
-	collectionID = strings.TrimSpace(collectionID)
-	requestID = strings.TrimSpace(requestID)
-	if workspaceID == "" || collectionID == "" || requestID == "" {
+	collectionID = strings.ToLower(strings.TrimSpace(collectionID))
+	requestID = strings.ToLower(strings.TrimSpace(requestID))
+	if workspaceID == "" || collectionID == "" || requestID == "" || strings.Contains(collectionID, "//") || strings.Contains(requestID, "//") {
 		return fmt.Errorf("%w: workspace_id, collection_id, and request_id are required", domain.ErrValidation)
 	}
+	stored := cloneRequestData(req)
+
 	return s.db.Update(func(tx *bolt.Tx) error {
-		if _, err := getStoredWorkspaceTx(tx, workspaceID); err != nil {
+		sw, err := getStoredWorkspaceTx(tx, workspaceID)
+		if err != nil {
 			return err
 		}
-		wsBucket, err := tx.Bucket(bucketCollections).CreateBucketIfNotExists([]byte(workspaceID))
+		wsBucket, err := tx.Bucket(bucketCollections).CreateBucketIfNotExists([]byte(sw.ID))
 		if err != nil {
 			return err
 		}
@@ -1190,7 +1563,32 @@ func (s *BoltStore) PutCollectionRequest(ctx context.Context, workspaceID, colle
 		if err != nil {
 			return err
 		}
-		data, err := json.Marshal(req)
+
+		nowStr := time.Now().UTC().Format(time.RFC3339)
+		var nextVersion int64 = 1
+		if prevRaw := colBucket.Get([]byte(requestID)); prevRaw != nil {
+			var prev domain.RequestData
+			if err := json.Unmarshal(prevRaw, &prev); err != nil {
+				return err
+			}
+			if stored.Version > 0 && prev.Version != stored.Version {
+				return fmt.Errorf("%w: expected version %d, current %d", domain.ErrConflict, stored.Version, prev.Version)
+			}
+			nextVersion = prev.Version + 1
+			if strings.TrimSpace(prev.CreatedAt) != "" {
+				stored.CreatedAt = prev.CreatedAt
+			}
+		} else if stored.Version > 0 {
+			return fmt.Errorf("%w: expected existing version %d", domain.ErrConflict, stored.Version)
+		}
+
+		if strings.TrimSpace(stored.CreatedAt) == "" {
+			stored.CreatedAt = nowStr
+		}
+		stored.Version = nextVersion
+		stored.UpdatedAt = nowStr
+
+		data, err := json.Marshal(stored)
 		if err != nil {
 			return err
 		}
@@ -1203,12 +1601,19 @@ func (s *BoltStore) GetCollectionRequest(ctx context.Context, workspaceID, colle
 	if err := ctxErr(ctx); err != nil {
 		return nil, err
 	}
+	workspaceID = strings.TrimSpace(workspaceID)
+	collectionID = strings.ToLower(strings.TrimSpace(collectionID))
+	requestID = strings.ToLower(strings.TrimSpace(requestID))
+	if workspaceID == "" || collectionID == "" || requestID == "" {
+		return nil, domain.ErrNotFound
+	}
 	var out *domain.RequestData
 	err := s.db.View(func(tx *bolt.Tx) error {
-		if _, err := getStoredWorkspaceTx(tx, workspaceID); err != nil {
+		sw, err := getStoredWorkspaceTx(tx, workspaceID)
+		if err != nil {
 			return err
 		}
-		wsBucket := tx.Bucket(bucketCollections).Bucket([]byte(workspaceID))
+		wsBucket := findWorkspaceSubBucketTx(tx, bucketCollections, sw.ID, workspaceID)
 		if wsBucket == nil {
 			return domain.ErrNotFound
 		}
@@ -1224,13 +1629,51 @@ func (s *BoltStore) GetCollectionRequest(ctx context.Context, workspaceID, colle
 		if err := json.Unmarshal(raw, &req); err != nil {
 			return err
 		}
-		out = &req
+		cp := cloneRequestData(req)
+		out = &cp
 		return nil
 	})
 	return out, err
 }
 
-// PutConnection stores a ConnectionProfile in the workspace.
+// DeleteCollectionRequest removes a saved RequestData entry, returning domain.ErrNotFound if absent.
+func (s *BoltStore) DeleteCollectionRequest(ctx context.Context, workspaceID, collectionID, requestID string) error {
+	if err := ctxErr(ctx); err != nil {
+		return err
+	}
+	workspaceID = strings.TrimSpace(workspaceID)
+	collectionID = strings.ToLower(strings.TrimSpace(collectionID))
+	requestID = strings.ToLower(strings.TrimSpace(requestID))
+	if workspaceID == "" || collectionID == "" || requestID == "" {
+		return fmt.Errorf("%w: workspace_id, collection_id, and request_id are required", domain.ErrValidation)
+	}
+	return s.db.Update(func(tx *bolt.Tx) error {
+		sw, err := getStoredWorkspaceTx(tx, workspaceID)
+		if err != nil {
+			return err
+		}
+		wsBucket := findWorkspaceSubBucketTx(tx, bucketCollections, sw.ID, workspaceID)
+		if wsBucket == nil {
+			return domain.ErrNotFound
+		}
+		colBucket := wsBucket.Bucket([]byte(collectionID))
+		if colBucket == nil {
+			return domain.ErrNotFound
+		}
+		if colBucket.Get([]byte(requestID)) == nil {
+			return domain.ErrNotFound
+		}
+		if err := colBucket.Delete([]byte(requestID)); err != nil {
+			return err
+		}
+		if k, _ := colBucket.Cursor().First(); k == nil {
+			_ = wsBucket.DeleteBucket([]byte(collectionID))
+		}
+		return nil
+	})
+}
+
+// PutConnection stores a ConnectionProfile in the workspace under canonical lowercase lookup with optimistic Version checks.
 func (s *BoltStore) PutConnection(ctx context.Context, workspaceID string, conn domain.ConnectionProfile) error {
 	if err := ctxErr(ctx); err != nil {
 		return err
@@ -1240,37 +1683,67 @@ func (s *BoltStore) PutConnection(ctx context.Context, workspaceID string, conn 
 	if workspaceID == "" || conn.Name == "" {
 		return fmt.Errorf("%w: workspace_id and connection name are required", domain.ErrValidation)
 	}
+	canonKey := strings.ToLower(conn.Name)
+	stored := cloneConnectionProfile(conn)
+
 	return s.db.Update(func(tx *bolt.Tx) error {
-		if _, err := getStoredWorkspaceTx(tx, workspaceID); err != nil {
-			return err
-		}
-		wsBucket, err := tx.Bucket(bucketConnections).CreateBucketIfNotExists([]byte(workspaceID))
+		sw, err := getStoredWorkspaceTx(tx, workspaceID)
 		if err != nil {
 			return err
 		}
-		data, err := json.Marshal(conn)
+		wsBucket, err := tx.Bucket(bucketConnections).CreateBucketIfNotExists([]byte(sw.ID))
 		if err != nil {
 			return err
 		}
-		return wsBucket.Put([]byte(conn.Name), data)
+
+		matchedKey, prevRaw := findConnectionEntryTx(wsBucket, conn.Name)
+		var nextVersion int64 = 1
+		if prevRaw != nil {
+			var prev domain.ConnectionProfile
+			if err := json.Unmarshal(prevRaw, &prev); err != nil {
+				return err
+			}
+			if stored.Version > 0 && prev.Version != stored.Version {
+				return fmt.Errorf("%w: expected version %d, current %d", domain.ErrConflict, stored.Version, prev.Version)
+			}
+			nextVersion = prev.Version + 1
+			if string(matchedKey) != canonKey {
+				_ = wsBucket.Delete(matchedKey)
+			}
+		} else if stored.Version > 0 {
+			return fmt.Errorf("%w: expected existing version %d", domain.ErrConflict, stored.Version)
+		}
+
+		stored.Version = nextVersion
+		data, err := json.Marshal(stored)
+		if err != nil {
+			return err
+		}
+		return wsBucket.Put([]byte(canonKey), data)
 	})
 }
 
-// GetConnection retrieves a stored ConnectionProfile.
+// GetConnection retrieves a stored ConnectionProfile (case-insensitive by name).
 func (s *BoltStore) GetConnection(ctx context.Context, workspaceID, name string) (*domain.ConnectionProfile, error) {
 	if err := ctxErr(ctx); err != nil {
 		return nil, err
 	}
+	workspaceID = strings.TrimSpace(workspaceID)
+	name = strings.TrimSpace(name)
+	if workspaceID == "" || name == "" {
+		return nil, domain.ErrNotFound
+	}
 	var out *domain.ConnectionProfile
 	err := s.db.View(func(tx *bolt.Tx) error {
-		if _, err := getStoredWorkspaceTx(tx, workspaceID); err != nil {
+		sw, err := getStoredWorkspaceTx(tx, workspaceID)
+		if err != nil {
 			return err
 		}
-		wsBucket := tx.Bucket(bucketConnections).Bucket([]byte(workspaceID))
+		wsBucket := findWorkspaceSubBucketTx(tx, bucketConnections, sw.ID, workspaceID)
 		if wsBucket == nil {
 			return domain.ErrNotFound
 		}
-		raw := wsBucket.Get([]byte(name))
+		_, raw := findConnectionEntryTx(wsBucket, name)
 		if raw == nil {
 			return domain.ErrNotFound
 		}
@@ -1278,10 +1751,38 @@ func (s *BoltStore) GetConnection(ctx context.Context, workspaceID, name string)
 		if err := json.Unmarshal(raw, &conn); err != nil {
 			return err
 		}
-		out = &conn
+		cp := cloneConnectionProfile(conn)
+		out = &cp
 		return nil
 	})
 	return out, err
+}
+
+// DeleteConnection removes a ConnectionProfile (case-insensitive by name), returning domain.ErrNotFound if absent.
+func (s *BoltStore) DeleteConnection(ctx context.Context, workspaceID, name string) error {
+	if err := ctxErr(ctx); err != nil {
+		return err
+	}
+	workspaceID = strings.TrimSpace(workspaceID)
+	name = strings.TrimSpace(name)
+	if workspaceID == "" || name == "" {
+		return fmt.Errorf("%w: workspace_id and connection name are required", domain.ErrValidation)
+	}
+	return s.db.Update(func(tx *bolt.Tx) error {
+		sw, err := getStoredWorkspaceTx(tx, workspaceID)
+		if err != nil {
+			return err
+		}
+		wsBucket := findWorkspaceSubBucketTx(tx, bucketConnections, sw.ID, workspaceID)
+		if wsBucket == nil {
+			return domain.ErrNotFound
+		}
+		matchedKey, raw := findConnectionEntryTx(wsBucket, name)
+		if raw == nil {
+			return domain.ErrNotFound
+		}
+		return wsBucket.Delete(matchedKey)
+	})
 }
 
 func (s *BoltStore) ListCollections(ctx context.Context, workspaceID string) ([]domain.CollectionSummary, error) {
@@ -1290,10 +1791,11 @@ func (s *BoltStore) ListCollections(ctx context.Context, workspaceID string) ([]
 	}
 	var cols []domain.CollectionSummary
 	err := s.db.View(func(tx *bolt.Tx) error {
-		if _, err := getStoredWorkspaceTx(tx, workspaceID); err != nil {
+		sw, err := getStoredWorkspaceTx(tx, workspaceID)
+		if err != nil {
 			return err
 		}
-		wsBucket := tx.Bucket(bucketCollections).Bucket([]byte(workspaceID))
+		wsBucket := findWorkspaceSubBucketTx(tx, bucketCollections, sw.ID, workspaceID)
 		if wsBucket == nil {
 			return nil
 		}
@@ -1350,12 +1852,15 @@ func (s *BoltStore) GetRequestSummary(ctx context.Context, workspaceID, collecti
 	if err := ctxErr(ctx); err != nil {
 		return nil, err
 	}
+	collectionID = strings.ToLower(strings.TrimSpace(collectionID))
+	requestID = strings.ToLower(strings.TrimSpace(requestID))
 	var out *domain.RequestSummary
 	err := s.db.View(func(tx *bolt.Tx) error {
-		if _, err := getStoredWorkspaceTx(tx, workspaceID); err != nil {
+		sw, err := getStoredWorkspaceTx(tx, workspaceID)
+		if err != nil {
 			return err
 		}
-		wsBucket := tx.Bucket(bucketCollections).Bucket([]byte(workspaceID))
+		wsBucket := findWorkspaceSubBucketTx(tx, bucketCollections, sw.ID, workspaceID)
 		if wsBucket == nil {
 			return domain.ErrNotFound
 		}
@@ -1384,10 +1889,11 @@ func (s *BoltStore) ListConnections(ctx context.Context, workspaceID string) ([]
 	}
 	var list []domain.ConnectionSummary
 	err := s.db.View(func(tx *bolt.Tx) error {
-		if _, err := getStoredWorkspaceTx(tx, workspaceID); err != nil {
+		sw, err := getStoredWorkspaceTx(tx, workspaceID)
+		if err != nil {
 			return err
 		}
-		wsBucket := tx.Bucket(bucketConnections).Bucket([]byte(workspaceID))
+		wsBucket := findWorkspaceSubBucketTx(tx, bucketConnections, sw.ID, workspaceID)
 		if wsBucket == nil {
 			return nil
 		}
@@ -1466,6 +1972,91 @@ func copyStringMap(m map[string]string) map[string]string {
 	cp := make(map[string]string, len(m))
 	for k, v := range m {
 		cp[k] = v
+	}
+	return cp
+}
+
+func findWorkspaceSubBucketTx(tx *bolt.Tx, rootBucket []byte, resolvedID, rawIDOrSlug string) *bolt.Bucket {
+	root := tx.Bucket(rootBucket)
+	if root == nil {
+		return nil
+	}
+	if b := root.Bucket([]byte(resolvedID)); b != nil {
+		return b
+	}
+	if rawIDOrSlug != "" && rawIDOrSlug != resolvedID {
+		return root.Bucket([]byte(rawIDOrSlug))
+	}
+	return nil
+}
+
+func findConnectionEntryTx(wsBucket *bolt.Bucket, name string) (key, val []byte) {
+	canon := strings.ToLower(strings.TrimSpace(name))
+	if canon == "" {
+		return nil, nil
+	}
+	if raw := wsBucket.Get([]byte(canon)); raw != nil {
+		return []byte(canon), raw
+	}
+	if raw := wsBucket.Get([]byte(name)); raw != nil {
+		return []byte(name), raw
+	}
+	var foundKey, foundVal []byte
+	_ = wsBucket.ForEach(func(k, v []byte) error {
+		if v == nil || foundKey != nil {
+			return nil
+		}
+		if strings.EqualFold(string(k), canon) {
+			foundKey = append([]byte(nil), k...)
+			foundVal = v
+		}
+		return nil
+	})
+	return foundKey, foundVal
+}
+
+func cloneRequestData(rd domain.RequestData) domain.RequestData {
+	cp := rd
+	cp.Headers = copyStringMap(rd.Headers)
+	if rd.Assert != nil {
+		cp.Assert = append([]string(nil), rd.Assert...)
+	}
+	if rd.Capture != nil {
+		cp.Capture = append([]string(nil), rd.Capture...)
+	}
+	if rd.Order != nil {
+		v := *rd.Order
+		cp.Order = &v
+	}
+	return cp
+}
+
+func cloneConnectionProfile(prof domain.ConnectionProfile) domain.ConnectionProfile {
+	cp := prof
+	cp.Headers = copyStringMap(prof.Headers)
+	cp.Resolve = copyStringMap(prof.Resolve)
+	if prof.Match.ExactOrigins != nil {
+		cp.Match.ExactOrigins = append([]string(nil), prof.Match.ExactOrigins...)
+	}
+	if prof.Match.Hosts != nil {
+		cp.Match.Hosts = append([]string(nil), prof.Match.Hosts...)
+	}
+	if prof.Match.PathPrefixes != nil {
+		cp.Match.PathPrefixes = append([]string(nil), prof.Match.PathPrefixes...)
+	}
+	if prof.Auth != nil {
+		a := *prof.Auth
+		if prof.Auth.Scopes != nil {
+			a.Scopes = append([]string(nil), prof.Auth.Scopes...)
+		}
+		cp.Auth = &a
+	}
+	if prof.TLS != nil {
+		t := *prof.TLS
+		if prof.TLS.CACertPEM != nil {
+			t.CACertPEM = append([]byte(nil), prof.TLS.CACertPEM...)
+		}
+		cp.TLS = &t
 	}
 	return cp
 }

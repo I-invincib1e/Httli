@@ -192,6 +192,7 @@ func (r *CollectionRunner) execute(
 		}
 	}
 
+	markRequestCredentialPlaceholders(cfg, envScope)
 	extraSecrets := collectRequestLiteralSecrets(cfg)
 	buildScrubber := func() *redact.Scrubber {
 		return redact.NewScrubber(envScope, redact.WithStaticSecrets(extraSecrets...))
@@ -336,9 +337,11 @@ func (r *CollectionRunner) execute(
 		}
 	}
 
+	markRequestCredentialPlaceholders(cfg, envScope)
 	if err := envScope.InterpolateConfig(cfg); err != nil {
 		return nil, scrubber.ScrubError(err)
 	}
+	extraSecrets = appendUniqueSecrets(extraSecrets, collectRequestLiteralSecrets(cfg)...)
 	scrubber = buildScrubber()
 	rtCtx.Scrubber = scrubber
 
@@ -551,6 +554,7 @@ func refreshConnectionWithLoader(
 				return nil, fmt.Errorf("load login_collection %q: %w", loginName, lErr)
 			}
 			lScope := envScope.Clone()
+			markRequestCredentialPlaceholders(lcfg, lScope)
 			var loginTLS = prof.TLS
 			var loginProxy = prof.ProxyURL
 			var loginResolve = prof.Resolve
@@ -589,16 +593,23 @@ func refreshConnectionWithLoader(
 				}
 			}
 
+			markRequestCredentialPlaceholders(lcfg, lScope)
 			if iErr := lScope.InterpolateConfig(lcfg); iErr != nil {
 				return nil, iErr
 			}
+			loginLiteralSecrets := collectRequestLiteralSecrets(lcfg)
+			loginSecrets := appendUniqueSecrets(lScope.SecretValues(), loginLiteralSecrets...)
+			loginScrubber := newCompositeScrubber(
+				redact.NewScrubber(lScope, redact.WithHeuristic(false), redact.WithStaticSecrets(loginLiteralSecrets...)),
+				scrubber,
+			)
 			lcfg.Timeout = clampNonCLITimeout(policy, lcfg.Timeout)
-			lCtx := runtime.NewContext(runtime.WithPolicy(policy), runtime.WithEnv(lScope))
+			lCtx := runtime.NewContext(runtime.WithPolicy(policy), runtime.WithEnv(lScope), runtime.WithScrubber(loginScrubber))
 			if vErr := runtime.ValidateRuntimePolicy(lCtx, lcfg); vErr != nil {
-				return nil, vErr
+				return nil, loginScrubber.ScrubError(vErr)
 			}
 			if vErr := runtime.ValidateProfileTLS(lCtx, lcfg, loginTLS); vErr != nil {
-				return nil, vErr
+				return nil, loginScrubber.ScrubError(vErr)
 			}
 			capBytes := maxBodyBytes
 			if capBytes <= 0 {
@@ -611,14 +622,14 @@ func refreshConnectionWithLoader(
 				TLS:          loginTLS,
 				ProxyURL:     loginProxy,
 				Resolve:      loginResolve,
-				Scrubber:     scrubber,
-				SecretValues: lScope.SecretValues(),
+				Scrubber:     loginScrubber,
+				SecretValues: loginSecrets,
 				MaxBodyBytes: capBytes,
 				AllowedHosts: loginAllowedHosts,
 				Stderr:       io.Discard,
 			})
 			if execErr != nil {
-				return nil, execErr
+				return nil, loginScrubber.ScrubError(execErr)
 			}
 			if lResp.StatusCode >= 400 {
 				return nil, fmt.Errorf("login_collection %q returned HTTP %s", loginName, lResp.Status)
@@ -866,6 +877,29 @@ func buildScrubbedRunResult(resp *client.Response, usage *output.UsageStats, max
 	}
 }
 
+// markRequestCredentialPlaceholders scans {{VAR}} placeholders inside credential-bearing fields
+// of cfg (BearerToken, BasicAuth, sensitive headers, URL password userinfo, and sensitive query params)
+// and marks each referenced variable as secret on scope prior to interpolation.
+func markRequestCredentialPlaceholders(cfg *config.Config, scope *runtime.EnvScope) {
+	if cfg == nil || scope == nil {
+		return
+	}
+	keys := make(map[string]struct{})
+	extractPlaceholders(cfg.BearerToken, keys)
+	extractPlaceholders(cfg.BasicAuth, keys)
+	for k, v := range cfg.Headers {
+		if redact.IsSensitiveHeader(k) || config.IsSensitiveHeader(k) {
+			extractPlaceholders(v, keys)
+		}
+	}
+	for _, val := range collectURLCredentialFields(cfg.URL) {
+		extractPlaceholders(val, keys)
+	}
+	for varName := range keys {
+		scope.MarkSecret(varName)
+	}
+}
+
 func collectRequestLiteralSecrets(cfg *config.Config) []string {
 	if cfg == nil {
 		return nil
@@ -876,27 +910,167 @@ func collectRequestLiteralSecrets(cfg *config.Config) []string {
 	}
 	if strings.TrimSpace(cfg.BasicAuth) != "" && !config.IsPlaceholderOnly(cfg.BasicAuth) {
 		out = append(out, cfg.BasicAuth)
-	}
-	for k, v := range cfg.Headers {
-		if v != "" && redact.IsSensitiveHeader(k) && !config.IsPlaceholderOnly(v) {
-			out = append(out, v)
+		if _, pass, hasColon := strings.Cut(cfg.BasicAuth, ":"); hasColon && strings.TrimSpace(pass) != "" && !config.IsPlaceholderOnly(pass) {
+			out = append(out, pass)
 		}
 	}
-	if u, err := url.Parse(cfg.URL); err == nil {
+	for k, v := range cfg.Headers {
+		if v != "" && (redact.IsSensitiveHeader(k) || config.IsSensitiveHeader(k)) && !config.IsPlaceholderOnly(v) {
+			out = append(out, v)
+			if fields := strings.Fields(v); len(fields) == 2 &&
+				(strings.EqualFold(fields[0], "bearer") || strings.EqualFold(fields[0], "basic")) &&
+				!config.IsPlaceholderOnly(fields[1]) {
+				out = append(out, fields[1])
+			}
+		}
+	}
+	for _, val := range collectURLCredentialFields(cfg.URL) {
+		if val != "" && !config.IsPlaceholderOnly(val) {
+			out = append(out, val)
+		}
+	}
+	return appendUniqueSecrets(nil, out...)
+}
+
+func collectURLCredentialFields(rawURL string) []string {
+	if strings.TrimSpace(rawURL) == "" {
+		return nil
+	}
+	var fields []string
+	if u, err := url.Parse(rawURL); err == nil {
 		if u.User != nil {
-			if p, hasP := u.User.Password(); hasP && p != "" && !config.IsPlaceholderOnly(p) {
-				out = append(out, p)
+			if p, hasP := u.User.Password(); hasP && p != "" {
+				fields = append(fields, p)
 			}
 		}
 		for k, vals := range u.Query() {
-			if redact.IsSensitiveParam(k) {
+			if redact.IsSensitiveParam(k) || config.IsSensitiveParam(k) {
 				for _, val := range vals {
-					if val != "" && !config.IsPlaceholderOnly(val) {
-						out = append(out, val)
+					if val != "" {
+						fields = append(fields, val)
 					}
 				}
 			}
 		}
+		return fields
+	}
+
+	// Fallback when URL contains {{VAR}} placeholders in authority/userinfo that url.Parse rejects.
+	rest := rawURL
+	if fragIdx := strings.IndexByte(rest, '#'); fragIdx >= 0 {
+		rest = rest[:fragIdx]
+	}
+	basePart, rawQuery, hasQuery := strings.Cut(rest, "?")
+	if schemeIdx := strings.Index(basePart, "://"); schemeIdx >= 0 {
+		afterScheme := basePart[schemeIdx+3:]
+		authority := afterScheme
+		if slashIdx := strings.IndexByte(afterScheme, '/'); slashIdx >= 0 {
+			authority = afterScheme[:slashIdx]
+		}
+		if atIdx := strings.LastIndexByte(authority, '@'); atIdx >= 0 {
+			userinfo := authority[:atIdx]
+			if _, pass, hasColon := strings.Cut(userinfo, ":"); hasColon && pass != "" {
+				fields = append(fields, pass)
+			}
+		}
+	}
+	if hasQuery {
+		for _, pair := range strings.Split(rawQuery, "&") {
+			k, v, hasEq := strings.Cut(pair, "=")
+			if !hasEq || v == "" {
+				continue
+			}
+			if decK, err := url.QueryUnescape(k); err == nil {
+				k = decK
+			}
+			if redact.IsSensitiveParam(k) || config.IsSensitiveParam(k) {
+				if decV, err := url.QueryUnescape(v); err == nil && decV != "" {
+					fields = append(fields, decV)
+				} else {
+					fields = append(fields, v)
+				}
+			}
+		}
+	}
+	return fields
+}
+
+func appendUniqueSecrets(dst []string, items ...string) []string {
+	if len(items) == 0 {
+		return dst
+	}
+	seen := make(map[string]struct{}, len(dst)+len(items))
+	out := make([]string, 0, len(dst)+len(items))
+	for _, s := range dst {
+		if s == "" {
+			continue
+		}
+		if _, ok := seen[s]; !ok {
+			seen[s] = struct{}{}
+			out = append(out, s)
+		}
+	}
+	for _, s := range items {
+		if s == "" {
+			continue
+		}
+		if _, ok := seen[s]; !ok {
+			seen[s] = struct{}{}
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+type compositeScrubber struct {
+	scrubbers []domain.SecretScrubber
+}
+
+func newCompositeScrubber(scrubbers ...domain.SecretScrubber) domain.SecretScrubber {
+	var active []domain.SecretScrubber
+	for _, sc := range scrubbers {
+		if sc != nil {
+			active = append(active, sc)
+		}
+	}
+	switch len(active) {
+	case 0:
+		return nil
+	case 1:
+		return active[0]
+	default:
+		return &compositeScrubber{scrubbers: active}
+	}
+}
+
+func (c *compositeScrubber) ScrubString(s string) string {
+	out := s
+	for _, sc := range c.scrubbers {
+		out = sc.ScrubString(out)
+	}
+	return out
+}
+
+func (c *compositeScrubber) ScrubBytes(b []byte) []byte {
+	out := b
+	for _, sc := range c.scrubbers {
+		out = sc.ScrubBytes(out)
+	}
+	return out
+}
+
+func (c *compositeScrubber) ScrubError(err error) error {
+	out := err
+	for _, sc := range c.scrubbers {
+		out = sc.ScrubError(out)
+	}
+	return out
+}
+
+func (c *compositeScrubber) WrapWriter(w io.Writer) io.Writer {
+	out := w
+	for _, sc := range c.scrubbers {
+		out = sc.WrapWriter(out)
 	}
 	return out
 }

@@ -14,12 +14,14 @@ import (
 	"os/signal"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/I-invincib1e/httli/internal/app"
 	"github.com/I-invincib1e/httli/internal/config"
 	"github.com/I-invincib1e/httli/internal/domain"
 	"github.com/I-invincib1e/httli/internal/runtime"
 	"github.com/I-invincib1e/httli/internal/storage"
+	"github.com/I-invincib1e/httli/internal/styles"
 	"github.com/I-invincib1e/httli/internal/workspace"
 )
 
@@ -211,6 +213,9 @@ func runRemoteCollectionRequest(fullName string, runCfg *config.Config, remote r
 	if envName == "" {
 		return fmt.Errorf("-e/--env is required with --remote")
 	}
+	if err := runtime.ValidateEnvName(envName); err != nil {
+		return err
+	}
 
 	safe, mut := runtime.SplitConfigOverrides(runCfg)
 	// -e/--env selects target env_name for /run, not a mutator override.
@@ -275,6 +280,8 @@ func runRemoteCollectionRequest(fullName string, runCfg *config.Config, remote r
 		return fmt.Errorf("remote server returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(errBody)))
 	}
 
+	isTTY := styles.IsWriterTTY(os.Stdout)
+
 	if strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
 		lastStatusCode := 0
 		scanner := bufio.NewScanner(resp.Body)
@@ -283,7 +290,9 @@ func runRemoteCollectionRequest(fullName string, runCfg *config.Config, remote r
 			line := scanner.Text()
 			if strings.HasPrefix(line, "data:") {
 				dataStr := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-				fmt.Println(dataStr)
+				if err := writeRemoteSSEChunk(os.Stdout, dataStr, runCfg, isTTY); err != nil {
+					return err
+				}
 				var chunk domain.StreamChunk
 				if json.Unmarshal([]byte(dataStr), &chunk) == nil && chunk.Summary != nil {
 					lastStatusCode = chunk.Summary.StatusCode
@@ -303,23 +312,207 @@ func runRemoteCollectionRequest(fullName string, runCfg *config.Config, remote r
 	if err != nil {
 		return err
 	}
+	return writeRemoteOutput(os.Stdout, rawResp, runCfg, isTTY)
+}
+
+func shouldSanitizeRemoteTerminal(runCfg *config.Config, isTTY bool) bool {
+	if !isTTY {
+		return false
+	}
+	if runCfg != nil && (runCfg.Raw || runCfg.Format == "json") {
+		return false
+	}
+	return true
+}
+
+func writeRemoteSSEChunk(out io.Writer, dataStr string, runCfg *config.Config, isTTY bool) error {
+	if out == nil {
+		out = os.Stdout
+	}
+	if runCfg != nil && runCfg.Silent {
+		return nil
+	}
+	sanitize := shouldSanitizeRemoteTerminal(runCfg, isTTY)
+	_, err := fmt.Fprintln(out, sanitizeTerminalOutput(dataStr, sanitize))
+	return err
+}
+
+func writeRemoteOutput(out io.Writer, rawResp []byte, runCfg *config.Config, isTTY bool) error {
+	if out == nil {
+		out = os.Stdout
+	}
+	var format string
+	var raw, statusOnly, silent, fail bool
+	if runCfg != nil {
+		format = runCfg.Format
+		raw = runCfg.Raw
+		statusOnly = runCfg.StatusOnly
+		silent = runCfg.Silent
+		fail = runCfg.Fail
+	}
+	sanitize := shouldSanitizeRemoteTerminal(runCfg, isTTY)
+
 	var parsed domain.RunResult
 	if json.Unmarshal(rawResp, &parsed) == nil {
-		if runCfg.Format == "json" {
-			pretty, _ := json.MarshalIndent(parsed, "", "  ")
-			fmt.Println(string(pretty))
-		} else if runCfg.StatusOnly {
-			fmt.Println(parsed.StatusCode)
-		} else if len(parsed.Body) > 0 {
-			fmt.Println(string(parsed.Body))
+		if !silent {
+			switch {
+			case format == "json":
+				pretty, err := json.MarshalIndent(parsed, "", "  ")
+				if err != nil {
+					return err
+				}
+				if _, err := fmt.Fprintln(out, string(pretty)); err != nil {
+					return err
+				}
+			case statusOnly:
+				if _, err := fmt.Fprintln(out, parsed.StatusCode); err != nil {
+					return err
+				}
+			case len(parsed.Body) > 0:
+				bodyStr := sanitizeTerminalOutput(string(parsed.Body), sanitize)
+				if raw {
+					if _, err := io.WriteString(out, bodyStr); err != nil {
+						return err
+					}
+				} else {
+					if _, err := fmt.Fprintln(out, bodyStr); err != nil {
+						return err
+					}
+				}
+			}
 		}
-		if runCfg.Fail && parsed.StatusCode >= 400 {
+		if fail && parsed.StatusCode >= 400 {
 			return runtime.NewExitError(22, nil)
 		}
 		return nil
 	}
-	fmt.Println(string(rawResp))
-	return nil
+
+	if silent {
+		return nil
+	}
+	text := sanitizeTerminalOutput(string(rawResp), sanitize)
+	if raw {
+		_, err := io.WriteString(out, text)
+		return err
+	}
+	_, err := fmt.Fprintln(out, text)
+	return err
+}
+
+// sanitizeTerminalOutput strips ANSI CSI/OSC/ESC escape sequences and ASCII/C1 control characters
+// (normalizing \r\n and \r to \n while keeping \n and \t) when sanitize is true.
+func sanitizeTerminalOutput(s string, sanitize bool) string {
+	if !sanitize || s == "" {
+		return s
+	}
+
+	var b strings.Builder
+	b.Grow(len(s))
+
+	for i := 0; i < len(s); {
+		ch := s[i]
+		if ch == 0x1b {
+			i = skipESCSequence(s, i)
+			continue
+		}
+		if ch == '\r' {
+			if i+1 < len(s) && s[i+1] == '\n' {
+				i += 2
+			} else {
+				i++
+			}
+			b.WriteByte('\n')
+			continue
+		}
+		if ch == '\n' || ch == '\t' {
+			b.WriteByte(ch)
+			i++
+			continue
+		}
+		if ch < 0x20 || ch == 0x7f {
+			i++
+			continue
+		}
+		if ch < 0x80 {
+			b.WriteByte(ch)
+			i++
+			continue
+		}
+
+		if ch == 0x9b {
+			i = skipCSISequence(s, i+1)
+			continue
+		}
+
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && size == 1 {
+			i++
+			continue
+		}
+		if r == 0x009b {
+			i = skipCSISequence(s, i+size)
+			continue
+		}
+		if r >= 0x0080 && r <= 0x009f {
+			i += size
+			continue
+		}
+		b.WriteString(s[i : i+size])
+		i += size
+	}
+
+	return b.String()
+}
+
+func skipESCSequence(s string, escIdx int) int {
+	i := escIdx + 1
+	if i >= len(s) {
+		return i
+	}
+	switch s[i] {
+	case '[':
+		return skipCSISequence(s, i+1)
+	case ']', 'P', 'X', '^', '_':
+		i++
+		for i < len(s) {
+			if s[i] == 0x07 {
+				return i + 1
+			}
+			if s[i] == 0x1b && i+1 < len(s) && s[i+1] == '\\' {
+				return i + 2
+			}
+			if s[i] == '\n' || s[i] == '\r' {
+				return i
+			}
+			i++
+		}
+		return i
+	default:
+		if s[i] >= 0x20 && s[i] <= 0x2f {
+			i++
+			for i < len(s) && s[i] >= 0x20 && s[i] <= 0x2f {
+				i++
+			}
+			if i < len(s) && s[i] >= 0x30 && s[i] <= 0x7e {
+				return i + 1
+			}
+			return i
+		}
+		if s[i] >= 0x30 && s[i] <= 0x7e {
+			return i + 1
+		}
+		return i
+	}
+}
+
+func skipCSISequence(s string, i int) int {
+	for i < len(s) && s[i] >= 0x20 && s[i] <= 0x3f {
+		i++
+	}
+	if i < len(s) && s[i] >= 0x40 && s[i] <= 0x7e {
+		return i + 1
+	}
+	return i
 }
 
 func validateRemoteServerURL(raw string, allowInsecureHTTP bool) error {

@@ -34,6 +34,8 @@ func MergedEnvFromFiles(envName string) (map[string]string, map[string]string) {
 
 // LoadEnv reads .env, .env.local, and .env.<envName> in order so later files override
 // earlier files, while pre-existing shell/CI environment variables are never overwritten.
+//
+// Deprecated: Use runtime.EnvScope.LoadDotEnv instead so host process env is never mutated.
 func LoadEnv(envName string) {
 	external := make(map[string]bool)
 	for _, pair := range os.Environ() {
@@ -84,6 +86,8 @@ func parseEnvFile(filename string) map[string]string {
 // BuildEnvMap builds an isolated environment map for envName by layering
 // .env -> .env.local -> .env.<envName> without mutating process env vars.
 // Genuine external process env vars take precedence over file values.
+//
+// Deprecated: Use runtime.EnvScope instead.
 func BuildEnvMap(envName string) map[string]string {
 	merged, _ := MergedEnvFromFiles(envName)
 	for _, pair := range os.Environ() {

@@ -194,10 +194,6 @@ func ExecuteWithCode(args []string) int {
 		}
 	}
 
-	if err := config.LoadGlobalConfig(); err != nil {
-		// Soft fail
-	}
-
 	if len(cleanArgs) == 0 {
 		return RootCmd.ExecuteWithCode(cleanArgs)
 	}

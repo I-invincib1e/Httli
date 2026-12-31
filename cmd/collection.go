@@ -12,6 +12,7 @@ import (
 	"github.com/I-invincib1e/httli/internal/domain"
 	"github.com/I-invincib1e/httli/internal/output"
 	"github.com/I-invincib1e/httli/internal/runtime"
+	"github.com/I-invincib1e/httli/internal/storage"
 	"github.com/I-invincib1e/httli/internal/styles"
 )
 
@@ -39,8 +40,12 @@ var CollectionSaveCmd = &Command{
 		if err != nil {
 			return err
 		}
+		ws, err := storage.ResolveWorkspace()
+		if err != nil {
+			return err
+		}
 
-		if err := collections.SaveRequest(name, cfg); err != nil {
+		if err := collections.SaveRequestInWorkspace(ws, name, cfg); err != nil {
 			return err
 		}
 		fmt.Printf("Successfully saved request '%s'\n", name)
@@ -65,8 +70,12 @@ var CollectionUpdateCmd = &Command{
 		if err != nil {
 			return err
 		}
+		ws, err := storage.ResolveWorkspace()
+		if err != nil {
+			return err
+		}
 
-		if err := collections.UpdateRequest(name, cfg); err != nil {
+		if err := collections.UpdateRequestInWorkspace(ws, name, cfg); err != nil {
 			return err
 		}
 		fmt.Printf("Successfully updated request '%s'\n", name)
@@ -86,7 +95,11 @@ var CollectionDeleteCmd = &Command{
 			return runtime.NewExitError(1, nil)
 		}
 		name := args[0]
-		if err := collections.DeleteRequest(name); err != nil {
+		ws, err := storage.ResolveWorkspace()
+		if err != nil {
+			return err
+		}
+		if err := collections.DeleteRequestInWorkspace(ws, name); err != nil {
 			return err
 		}
 		fmt.Printf("Successfully deleted request '%s'\n", name)
@@ -103,7 +116,11 @@ var CollectionShowCmd = &Command{
 			return runtime.NewExitError(1, nil)
 		}
 		name := args[0]
-		cfg, err := collections.GetRequest(name)
+		ws, err := storage.ResolveWorkspace()
+		if err != nil {
+			return err
+		}
+		cfg, err := collections.GetRequestInWorkspace(ws, name)
 		if err != nil {
 			return err
 		}
@@ -117,7 +134,11 @@ var CollectionListCmd = &Command{
 	Use:   "list",
 	Short: "List all saved requests",
 	RunE: func(args []string) error {
-		collections.ListCollectionsTo(os.Stdout)
+		ws, err := storage.ResolveWorkspace()
+		if err != nil {
+			return err
+		}
+		collections.ListCollectionsToInWorkspace(ws, os.Stdout)
 		return nil
 	},
 }
@@ -154,17 +175,19 @@ var CollectionRunCmd = &Command{
 		if err != nil {
 			return err
 		}
+		if err := runtime.ValidateEnvName(runCfg.Env); err != nil {
+			return err
+		}
 
 		if remoteOpts.Remote {
 			return runRemoteCollectionRequest(name, runCfg, remoteOpts)
 		}
 
-		cfg, err := collections.GetRequest(name)
+		rtCtx, ws, err := app.NewCLIRuntime(os.Stdout, os.Stderr, os.Stdin, runCfg.Env, policy)
 		if err != nil {
 			return err
 		}
-
-		rtCtx, ws, err := app.NewCLIRuntime(os.Stdout, os.Stderr, os.Stdin, runCfg.Env, policy)
+		cfg, err := collections.GetRequestInWorkspace(ws, name)
 		if err != nil {
 			return err
 		}
@@ -189,7 +212,11 @@ var CollectionExportCmd = &Command{
 			fmt.Fprintf(os.Stderr, "Usage: httli collection export <file.json>\n")
 			return runtime.NewExitError(1, nil)
 		}
-		if err := collections.ExportCollections(args[0]); err != nil {
+		ws, err := storage.ResolveWorkspace()
+		if err != nil {
+			return err
+		}
+		if err := collections.ExportCollectionsInWorkspace(ws, args[0]); err != nil {
 			return err
 		}
 		fmt.Printf("Collections exported to %s\n", args[0])
@@ -223,7 +250,11 @@ Conflict modes:
 				mode = "skip"
 			}
 		}
-		return collections.ImportCollections(args[0], mode)
+		ws, err := storage.ResolveWorkspace()
+		if err != nil {
+			return err
+		}
+		return collections.ImportCollectionsInWorkspace(ws, args[0], mode, os.Stdout)
 	},
 }
 
@@ -286,7 +317,11 @@ func runImportCurlCommand(args []string) error {
 		rawCmd = string(stdinBytes)
 	}
 
-	placeholders, err := collections.ImportCurlCommand(name, rawCmd)
+	ws, err := storage.ResolveWorkspace()
+	if err != nil {
+		return err
+	}
+	placeholders, err := collections.ImportCurlCommandInWorkspace(ws, name, rawCmd)
 	if err != nil {
 		return err
 	}
@@ -313,7 +348,11 @@ so AI coding agents can invoke your APIs cleanly without MCP schema overhead.`,
 		if len(args) > 0 {
 			prefix = args[0]
 		}
-		md, err := collections.BuildSkillMarkdown(prefix)
+		ws, err := storage.ResolveWorkspace()
+		if err != nil {
+			return err
+		}
+		md, err := collections.BuildSkillMarkdownInWorkspace(ws, prefix)
 		if err != nil {
 			return err
 		}
@@ -336,7 +375,11 @@ var CollectionDescribeCmd = &Command{
 		}
 		name := args[0]
 		description := strings.Join(args[1:], " ")
-		if err := collections.DescribeRequest(name, description); err != nil {
+		ws, err := storage.ResolveWorkspace()
+		if err != nil {
+			return err
+		}
+		if err := collections.DescribeRequestInWorkspace(ws, name, description); err != nil {
 			return err
 		}
 		fmt.Printf("Description set for '%s'\n", name)

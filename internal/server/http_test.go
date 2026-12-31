@@ -5,16 +5,25 @@ import (
 	"bytes"
 	"context"
 	"crypto"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
+	"fmt"
 	"io"
 	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -960,5 +969,916 @@ func TestServerRunMutatorsForwardingAndCrossEnvDenied(t *testing.T) {
 	})
 	if crossEnvRec.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 on cross-env mutator override, got %d %s", crossEnvRec.Code, crossEnvRec.Body.String())
+	}
+}
+
+func TestServerAuthRateLimitingAndBoundedIPMap(t *testing.T) {
+	h := newTestHarness(t, &auth.OIDCConfig{
+		Issuer:      "https://idp.example.com",
+		ClientID:    "cli",
+		RedirectURL: "http://localhost/cb",
+	})
+
+	now := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
+	srv, err := NewServer(Config{
+		Store:           h.store,
+		Auth:            h.auth,
+		Runner:          h.runner,
+		Scrubber:        h.scrubber,
+		AuthRateLimit:   2,
+		AuthRateWindow:  time.Minute,
+		MaxRateLimitIPs: 2,
+		Now:             func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	reqFrom := func(method, target, remoteAddr string, body interface{}) *httptest.ResponseRecorder {
+		var rdr io.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			rdr = bytes.NewReader(b)
+		}
+		req := httptest.NewRequest(method, target, rdr)
+		req.RemoteAddr = remoteAddr
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Burst of 2 allowed on /v1/auth/login, 3rd returns 429 with Retry-After.
+	for i := 0; i < 2; i++ {
+		rec := reqFrom(http.MethodPost, "/v1/auth/login", "198.51.100.10:1111", map[string]string{"username": "x", "password": "y"})
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("req %d expected 401, got %d", i, rec.Code)
+		}
+	}
+	rl := reqFrom(http.MethodPost, "/v1/auth/login", "198.51.100.10:2222", map[string]string{"username": "x", "password": "y"})
+	if rl.Code != http.StatusTooManyRequests || rl.Header().Get("Retry-After") == "" || !strings.Contains(rl.Body.String(), "too_many_requests") {
+		t.Fatalf("expected 429 too_many_requests with Retry-After, got %d headers=%v body=%s", rl.Code, rl.Header(), rl.Body.String())
+	}
+
+	// OIDC endpoints share per-IP auth throttling.
+	if rec := reqFrom(http.MethodGet, "/v1/auth/oidc/callback?code=c&state=s", "198.51.100.10:3333", nil); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 on throttled OIDC callback, got %d", rec.Code)
+	}
+
+	// Other IPs are independent, and MaxRateLimitIPs=2 bounds memory on map growth.
+	_ = reqFrom(http.MethodPost, "/v1/auth/login", "198.51.100.20:1111", map[string]string{"username": "x", "password": "y"})
+	_ = reqFrom(http.MethodPost, "/v1/auth/login", "198.51.100.30:1111", map[string]string{"username": "x", "password": "y"})
+	srv.authLimiter.mu.Lock()
+	mapSize := len(srv.authLimiter.entries)
+	srv.authLimiter.mu.Unlock()
+	if mapSize > 2 {
+		t.Fatalf("expected bounded authLimiter map <= 2, got %d", mapSize)
+	}
+
+	// Advance clock by 1 minute -> original IP refills cleanly.
+	now = now.Add(time.Minute)
+	afterReset := reqFrom(http.MethodPost, "/v1/auth/login", "198.51.100.10:4444", map[string]string{"username": "x", "password": "y"})
+	if afterReset.Code != http.StatusUnauthorized {
+		t.Fatalf("expected rate limit reset after window, got %d", afterReset.Code)
+	}
+}
+
+func TestServerLoginArgon2ConcurrencyCap(t *testing.T) {
+	ctx := context.Background()
+	b64Key, _ := store.GenerateMasterKey()
+	masterKey, _ := store.ParseMasterKey(b64Key)
+	vault, _ := store.NewVault(masterKey)
+	dir := t.TempDir()
+	st, err := store.NewBoltStore(filepath.Join(dir, "cap.db"), vault, nil)
+	if err != nil {
+		t.Fatalf("NewBoltStore: %v", err)
+	}
+	defer st.Close()
+	signingKey, _ := vault.DeriveSubkey("cap-test")
+
+	// Heavy Argon2id + 1-slot concurrency + tiny queue timeout guarantees concurrent login saturates semaphore.
+	authSvc, err := auth.NewService(auth.Config{
+		Store:                st,
+		SigningKey:           signingKey,
+		MaxConcurrentAuthOps: 1,
+		AuthQueueTimeout:     15 * time.Millisecond,
+		Argon2: &auth.Argon2Params{
+			Memory:      64 * 1024,
+			Iterations:  8,
+			Parallelism: 1,
+			SaltLength:  16,
+			KeyLength:   32,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	pwHash, err := authSvc.HashPassword("StrongPassword!1")
+	if err != nil {
+		t.Fatalf("HashPassword: %v", err)
+	}
+	_ = st.CreateUser(ctx, domain.User{ID: "usr_a", Username: "alice", PasswordHash: pwHash, SystemRole: domain.RoleViewer})
+
+	srv, err := NewServer(Config{
+		Store:         st,
+		Auth:          authSvc,
+		AuthRateLimit: -1, // disable IP rate limit so Argon2 semaphore is tested directly
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	const workers = 4
+	codes := make(chan int, workers)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			rec := doReq(t, srv, http.MethodPost, "/v1/auth/login", "", map[string]string{
+				"username": "alice",
+				"password": "StrongPassword!1",
+			})
+			codes <- rec.Code
+		}()
+	}
+	wg.Wait()
+	close(codes)
+
+	okCount := 0
+	capCount := 0
+	for c := range codes {
+		switch c {
+		case http.StatusOK:
+			okCount++
+		case http.StatusTooManyRequests:
+			capCount++
+		default:
+			t.Fatalf("unexpected HTTP status during Argon2 concurrency burst: %d", c)
+		}
+	}
+	if okCount == 0 || capCount == 0 {
+		t.Fatalf("expected mix of 200 OK and 429 capacity rejections under concurrency burst, got ok=%d cap=%d", okCount, capCount)
+	}
+}
+
+func TestServerOIDCCookieAndSpamIsolation(t *testing.T) {
+	rsaKey, _ := rsa.GenerateKey(rand.Reader, 2048)
+	var idpURL string
+	var mu sync.Mutex
+	challenges := make(map[string]string)
+	nonces := make(map[string]string)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"issuer":                 idpURL,
+			"authorization_endpoint": idpURL + "/authorize",
+			"token_endpoint":         idpURL + "/token",
+			"jwks_uri":               idpURL + "/jwks.json",
+		})
+	})
+	mux.HandleFunc("/jwks.json", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"keys": []map[string]string{{
+				"kty": "RSA", "use": "sig", "kid": "k1", "alg": "RS256",
+				"n": base64.RawURLEncoding.EncodeToString(rsaKey.N.Bytes()),
+				"e": base64.RawURLEncoding.EncodeToString(big.NewInt(int64(rsaKey.E)).Bytes()),
+			}},
+		})
+	})
+	mux.HandleFunc("/token", func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		code := r.FormValue("code")
+		verifier := r.FormValue("code_verifier")
+		mu.Lock()
+		ch := challenges[code]
+		nonce := nonces[code]
+		mu.Unlock()
+		sum := sha256.Sum256([]byte(verifier))
+		if ch == "" || base64.RawURLEncoding.EncodeToString(sum[:]) != ch {
+			http.Error(w, "invalid pkce", http.StatusBadRequest)
+			return
+		}
+		now := time.Now().UTC().Unix()
+		hdr, _ := json.Marshal(map[string]string{"alg": "RS256", "typ": "JWT", "kid": "k1"})
+		pay, _ := json.Marshal(map[string]interface{}{
+			"iss": idpURL, "sub": "sub-cookie-1", "aud": "cli-cookie", "nonce": nonce,
+			"iat": now, "exp": now + 300, "preferred_username": "oidc_cookie",
+		})
+		inp := base64.RawURLEncoding.EncodeToString(hdr) + "." + base64.RawURLEncoding.EncodeToString(pay)
+		d := sha256.Sum256([]byte(inp))
+		sig, _ := rsa.SignPKCS1v15(rand.Reader, rsaKey, crypto.SHA256, d[:])
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"id_token": inp + "." + base64.RawURLEncoding.EncodeToString(sig),
+		})
+	})
+	idp := httptest.NewServer(mux)
+	defer idp.Close()
+	idpURL = idp.URL
+
+	h := newTestHarness(t, &auth.OIDCConfig{
+		Issuer:                 idp.URL,
+		ClientID:               "cli-cookie",
+		RedirectURL:            "http://localhost/v1/auth/oidc/callback",
+		AutoProvision:          true,
+		MaxOIDCStates:          8,
+		MaxOIDCStatesPerClient: 3,
+	})
+	srv, err := NewServer(Config{
+		Store:         h.store,
+		Auth:          h.auth,
+		AuthRateLimit: -1, // exercise OIDC state isolation directly
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	// 1. Legitimate user initiates OIDC login and captures HttpOnly cookie.
+	reqLegit := httptest.NewRequest(http.MethodGet, "/v1/auth/oidc/login", nil)
+	reqLegit.RemoteAddr = "203.0.113.50:1111"
+	recLegit := httptest.NewRecorder()
+	srv.ServeHTTP(recLegit, reqLegit)
+	if recLegit.Code != http.StatusFound {
+		t.Fatalf("legit OIDC login expected 302, got %d", recLegit.Code)
+	}
+	var stateCookie *http.Cookie
+	for _, c := range recLegit.Result().Cookies() {
+		if c.Name == oidcStateCookieName {
+			stateCookie = c
+		}
+	}
+	if stateCookie == nil || !stateCookie.HttpOnly || stateCookie.SameSite != http.SameSiteLaxMode {
+		t.Fatalf("expected HttpOnly SameSite=Lax %s cookie, got %+v", oidcStateCookieName, stateCookie)
+	}
+	u, _ := url.Parse(recLegit.Header().Get("Location"))
+	legitState := u.Query().Get("state")
+	legitCode := "code-legit"
+	mu.Lock()
+	challenges[legitCode] = u.Query().Get("code_challenge")
+	nonces[legitCode] = u.Query().Get("nonce")
+	mu.Unlock()
+
+	// 2. Attacker IP spams past per-client cap (3), gets 429; distributed bots fill global cap (8) evicting oldest server state!
+	for i := 0; i < 3; i++ {
+		rSpam := httptest.NewRequest(http.MethodGet, "/v1/auth/oidc/login", nil)
+		rSpam.RemoteAddr = "198.51.100.99:1000"
+		recSpam := httptest.NewRecorder()
+		srv.ServeHTTP(recSpam, rSpam)
+		if recSpam.Code != http.StatusFound {
+			t.Fatalf("attacker req %d expected 302, got %d", i, recSpam.Code)
+		}
+	}
+	rAttacker4 := httptest.NewRequest(http.MethodGet, "/v1/auth/oidc/login", nil)
+	rAttacker4.RemoteAddr = "198.51.100.99:1000"
+	recAttacker4 := httptest.NewRecorder()
+	srv.ServeHTTP(recAttacker4, rAttacker4)
+	if recAttacker4.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 when attacker IP exceeds MaxOIDCStatesPerClient, got %d", recAttacker4.Code)
+	}
+
+	for i := 0; i < 12; i++ {
+		rBot := httptest.NewRequest(http.MethodGet, "/v1/auth/oidc/login", nil)
+		rBot.RemoteAddr = fmt.Sprintf("192.0.2.%d:1000", 10+i)
+		recBot := httptest.NewRecorder()
+		srv.ServeHTTP(recBot, rBot)
+		if recBot.Code != http.StatusFound {
+			t.Fatalf("bot %d expected 302 (never globally locked out), got %d", i, recBot.Code)
+		}
+	}
+
+	// 3. Tampered cookie must fail with 401.
+	badCookie := *stateCookie
+	badCookie.Value = stateCookie.Value[:len(stateCookie.Value)-2] + "aa"
+	reqTamper := httptest.NewRequest(http.MethodGet, "/v1/auth/oidc/callback?code="+legitCode+"&state="+url.QueryEscape(legitState), nil)
+	reqTamper.AddCookie(&badCookie)
+	recTamper := httptest.NewRecorder()
+	srv.ServeHTTP(recTamper, reqTamper)
+	if recTamper.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on tampered OIDC cookie, got %d", recTamper.Code)
+	}
+
+	// 4. Legitimate browser echoing its sealed cookie still succeeds even after server-side state eviction!
+	reqCB := httptest.NewRequest(http.MethodGet, "/v1/auth/oidc/callback?code="+legitCode+"&state="+url.QueryEscape(legitState), nil)
+	reqCB.AddCookie(stateCookie)
+	recCB := httptest.NewRecorder()
+	srv.ServeHTTP(recCB, reqCB)
+	if recCB.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK for legit cookie-backed OIDC callback after eviction, got %d (%s)", recCB.Code, recCB.Body.String())
+	}
+
+	// 5. Replaying the same state + cookie MUST fail with 401!
+	reqReplay := httptest.NewRequest(http.MethodGet, "/v1/auth/oidc/callback?code="+legitCode+"&state="+url.QueryEscape(legitState), nil)
+	reqReplay.AddCookie(stateCookie)
+	recReplay := httptest.NewRecorder()
+	srv.ServeHTTP(recReplay, reqReplay)
+	if recReplay.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on OIDC state+cookie replay, got %d", recReplay.Code)
+	}
+}
+
+func TestServerBodyReadTimeoutAndKeepAlive(t *testing.T) {
+	h := newTestHarness(t, nil)
+	srv, err := NewServer(Config{
+		Store:           h.store,
+		Auth:            h.auth,
+		BodyReadTimeout: 80 * time.Millisecond,
+		AuthRateLimit:   -1,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- srv.ServeListener(ctx, ln)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	// 1. Slowloris partial JSON body must time out cleanly rather than hanging.
+	rawConn, err := net.DialTimeout("tcp", ln.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer rawConn.Close()
+	_, _ = io.WriteString(rawConn, "POST /v1/auth/login HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 40\r\n\r\n{\"username\":\"slow")
+
+	_ = rawConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	respBuf := make([]byte, 512)
+	n, readErr := rawConn.Read(respBuf)
+	if n == 0 && readErr == nil {
+		t.Fatal("expected timeout error or 400 response from stalled body")
+	}
+	if n > 0 && !strings.Contains(string(respBuf[:n]), "400 Bad Request") {
+		t.Fatalf("expected 400 Bad Request on slow body timeout, got %q", string(respBuf[:n]))
+	}
+
+	// 2. Keep-alive connection reuse after decodeJSONBody succeeds MUST clear read deadline
+	// so waiting longer than BodyReadTimeout between requests still works!
+	client := &http.Client{
+		Transport: &http.Transport{
+			MaxIdleConns:        1,
+			MaxIdleConnsPerHost: 1,
+		},
+	}
+	defer client.CloseIdleConnections()
+
+	baseURL := "http://" + ln.Addr().String()
+	r1, err := client.Post(baseURL+"/v1/auth/login", "application/json", strings.NewReader(`{"username":"missing","password":"bad"}`))
+	if err != nil {
+		t.Fatalf("first keep-alive POST failed: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, r1.Body)
+	r1.Body.Close()
+
+	time.Sleep(120 * time.Millisecond) // > BodyReadTimeout (80ms)
+
+	r2, err := client.Post(baseURL+"/v1/auth/login", "application/json", strings.NewReader(`{"username":"missing","password":"bad"}`))
+	if err != nil {
+		t.Fatalf("keep-alive second POST failed (read deadline leaked?): %v", err)
+	}
+	_, _ = io.Copy(io.Discard, r2.Body)
+	r2.Body.Close()
+	if r2.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on reused keep-alive connection, got %d", r2.StatusCode)
+	}
+}
+
+func TestServerTrustedProxyCIDRRightmostUntrusted(t *testing.T) {
+	h := newTestHarness(t, nil)
+
+	// 1. TrustedProxyCIDRs configured: 10.0.0.0/8
+	srvCIDR, err := NewServer(Config{
+		Store:             h.store,
+		Auth:              h.auth,
+		TrustedProxyCIDRs: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")},
+	})
+	if err != nil {
+		t.Fatalf("NewServer CIDR: %v", err)
+	}
+
+	makeReq := func(remoteAddr, xff, xri string) *http.Request {
+		r := httptest.NewRequest(http.MethodGet, "/v1/health", nil)
+		r.RemoteAddr = remoteAddr
+		if xff != "" {
+			r.Header.Set("X-Forwarded-For", xff)
+		}
+		if xri != "" {
+			r.Header.Set("X-Real-IP", xri)
+		}
+		return r
+	}
+
+	// Untrusted direct peer -> ignore XFF/XRI completely.
+	if got := srvCIDR.clientIP(makeReq("203.0.113.5:9000", "1.2.3.4", "5.6.7.8")); got != "203.0.113.5" {
+		t.Fatalf("untrusted peer: expected 203.0.113.5, got %q", got)
+	}
+	// Trusted peer with spoofed leftmost + real client + internal trusted proxy -> pick rightmost untrusted!
+	if got := srvCIDR.clientIP(makeReq("10.1.2.3:9000", "1.2.3.4, 198.51.100.77, 10.9.8.7", "")); got != "198.51.100.77" {
+		t.Fatalf("trusted peer XFF: expected rightmost untrusted 198.51.100.77, got %q", got)
+	}
+	// Trusted peer with IPv4-mapped IPv6 address -> still matches 10.0.0.0/8!
+	if got := srvCIDR.clientIP(makeReq("[::ffff:10.1.2.3]:9000", "1.2.3.4, 198.51.100.88", "")); got != "198.51.100.88" {
+		t.Fatalf("v4-mapped trusted peer: expected 198.51.100.88, got %q", got)
+	}
+	// Malformed entry stops walk -> falls back to peer IP instead of trusting anything left of garbage.
+	if got := srvCIDR.clientIP(makeReq("10.1.2.3:9000", "198.51.100.77, not-an-ip, 10.9.8.7", "")); got != "10.1.2.3" {
+		t.Fatalf("malformed XFF entry: expected fallback 10.1.2.3, got %q", got)
+	}
+
+	// 2. TrustProxyHeaders=true without CIDRs -> picks rightmost valid XFF (not spoofable leftmost).
+	srvTrust, err := NewServer(Config{
+		Store:             h.store,
+		Auth:              h.auth,
+		TrustProxyHeaders: true,
+	})
+	if err != nil {
+		t.Fatalf("NewServer TrustProxy: %v", err)
+	}
+	if got := srvTrust.clientIP(makeReq("10.1.2.3:9000", "1.2.3.4, 198.51.100.42", "")); got != "198.51.100.42" {
+		t.Fatalf("trustProxy rightmost XFF: expected 198.51.100.42, got %q", got)
+	}
+}
+
+func TestServerOptionalTLSValidationAndHandshake(t *testing.T) {
+	h := newTestHarness(t, nil)
+
+	// Partial TLS config must fail validation cleanly.
+	if _, err := NewServer(Config{Store: h.store, Auth: h.auth, TLSCertFile: "cert.pem"}); !errors.Is(err, domain.ErrValidation) {
+		t.Fatalf("expected ErrValidation when only TLSCertFile set, got %v", err)
+	}
+	if _, err := NewServer(Config{Store: h.store, Auth: h.auth, TLSKeyFile: "key.pem"}); !errors.Is(err, domain.ErrValidation) {
+		t.Fatalf("expected ErrValidation when only TLSKeyFile set, got %v", err)
+	}
+
+	// Generate self-signed cert+key for 127.0.0.1
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "127.0.0.1"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+	}
+	derBytes, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatalf("CreateCertificate: %v", err)
+	}
+	keyBytes, err := x509.MarshalECPrivateKey(priv)
+	if err != nil {
+		t.Fatalf("MarshalECPrivateKey: %v", err)
+	}
+
+	dir := t.TempDir()
+	certPath := filepath.Join(dir, "cert.pem")
+	keyPath := filepath.Join(dir, "key.pem")
+	_ = os.WriteFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: derBytes}), 0600)
+	_ = os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyBytes}), 0600)
+
+	srv, err := NewServer(Config{
+		Store:       h.store,
+		Auth:        h.auth,
+		TLSCertFile: certPath,
+		TLSKeyFile:  keyPath,
+	})
+	if err != nil {
+		t.Fatalf("NewServer TLS: %v", err)
+	}
+	if !srv.TLSEnabled() {
+		t.Fatal("expected TLSEnabled() == true")
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- srv.ServeListener(ctx, ln)
+	}()
+	defer func() {
+		cancel()
+		<-errCh
+	}()
+
+	pool := x509.NewCertPool()
+	cert, _ := x509.ParseCertificate(derBytes)
+	pool.AddCert(cert)
+
+	// TLS 1.2+ succeeds.
+	tlsClient := &http.Client{
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12},
+		},
+	}
+	resp, err := tlsClient.Get("https://" + ln.Addr().String() + "/v1/health")
+	if err != nil {
+		t.Fatalf("HTTPS GET /v1/health failed: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK over TLS, got %d", resp.StatusCode)
+	}
+
+	// TLS 1.1 MUST be rejected by MinVersion: tls.VersionTLS12.
+	oldClient := &http.Client{
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{RootCAs: pool, MaxVersion: tls.VersionTLS11},
+		},
+	}
+	if _, err := oldClient.Get("https://" + ln.Addr().String() + "/v1/health"); err == nil {
+		t.Fatal("expected TLS 1.1 handshake to be rejected when MinVersion=TLS1.2")
+	}
+}
+
+func TestServerManagementWorkspacesUsersAndAntiEscalation(t *testing.T) {
+	ctx := context.Background()
+	h := newTestHarness(t, nil)
+
+	ownerHash, _ := h.auth.HashPassword("owner-pass-1")
+	adminHash, _ := h.auth.HashPassword("admin-pass-1")
+	viewerHash, _ := h.auth.HashPassword("viewer-pass-1")
+
+	_ = h.store.CreateUser(ctx, domain.User{ID: "usr_owner", Username: "gowner", PasswordHash: ownerHash, SystemRole: domain.RoleOwner})
+	_ = h.store.CreateUser(ctx, domain.User{ID: "usr_admin", Username: "gadmin", PasswordHash: adminHash, SystemRole: domain.RoleAdmin})
+	_ = h.store.CreateUser(ctx, domain.User{ID: "usr_viewer", Username: "gviewer", PasswordHash: viewerHash, SystemRole: domain.RoleViewer})
+	_ = h.store.CreateWorkspace(ctx, domain.Workspace{ID: "ws_existing", Slug: "existing", Name: "Existing"})
+	_ = h.store.SetEnvMembership(ctx, domain.EnvMembership{WorkspaceID: "ws_existing", UserID: "usr_admin", EnvName: "*", Role: domain.RoleAdmin})
+	_ = h.store.SetEnvMembership(ctx, domain.EnvMembership{WorkspaceID: "ws_existing", UserID: "usr_viewer", EnvName: "dev", Role: domain.RoleViewer})
+
+	ownerJWT, _, _ := h.auth.IssueSessionToken(domain.User{ID: "usr_owner", Username: "gowner"})
+	adminJWT, _, _ := h.auth.IssueSessionToken(domain.User{ID: "usr_admin", Username: "gadmin"})
+	viewerJWT, _, _ := h.auth.IssueSessionToken(domain.User{ID: "usr_viewer", Username: "gviewer"})
+
+	// Create PAT for admin -> PAT must be blocked from global user/workspace admin endpoints!
+	patRec := doReq(t, h.srv, http.MethodPost, "/v1/tokens", adminJWT, map[string]interface{}{
+		"workspace_id": "ws_existing",
+		"name":         "admin-pat",
+		"env_roles":    map[string]string{"*": domain.RoleAdmin},
+	})
+	if patRec.Code != http.StatusCreated {
+		t.Fatalf("create admin PAT: %d %s", patRec.Code, patRec.Body.String())
+	}
+	var patOut struct {
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal(patRec.Body.Bytes(), &patOut)
+	adminPAT := patOut.Token
+
+	for _, tc := range []struct {
+		method string
+		path   string
+		token  string
+		body   interface{}
+	}{
+		{http.MethodGet, "/v1/users", viewerJWT, nil},
+		{http.MethodGet, "/v1/users", adminPAT, nil},
+		{http.MethodPost, "/v1/users", viewerJWT, map[string]string{"username": "u1", "password": "p1"}},
+		{http.MethodPost, "/v1/users", adminPAT, map[string]string{"username": "u1", "password": "p1"}},
+		{http.MethodPatch, "/v1/users/usr_viewer", adminPAT, map[string]bool{"disabled": true}},
+		{http.MethodPost, "/v1/workspaces", viewerJWT, map[string]string{"slug": "new-ws"}},
+		{http.MethodPost, "/v1/workspaces", adminPAT, map[string]string{"slug": "new-ws"}},
+	} {
+		rec := doReq(t, h.srv, tc.method, tc.path, tc.token, tc.body)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("%s %s with restricted token: expected 403, got %d (%s)", tc.method, tc.path, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Workspace creation: invalid slugs rejected (400), valid succeeds (201, no wrapped_dek), duplicate 409.
+	for _, badSlug := range []string{"", "UpperCase", "-leading-dash", "has space"} {
+		rec := doReq(t, h.srv, http.MethodPost, "/v1/workspaces", adminJWT, map[string]string{"slug": badSlug})
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("bad slug %q: expected 400, got %d", badSlug, rec.Code)
+		}
+	}
+	wsCreate := doReq(t, h.srv, http.MethodPost, "/v1/workspaces", adminJWT, map[string]string{"slug": "team-alpha", "name": "Team Alpha"})
+	if wsCreate.Code != http.StatusCreated {
+		t.Fatalf("POST /v1/workspaces: expected 201, got %d (%s)", wsCreate.Code, wsCreate.Body.String())
+	}
+	if strings.Contains(wsCreate.Body.String(), "wrapped_dek") {
+		t.Fatal("POST /v1/workspaces response leaked wrapped_dek")
+	}
+	if dup := doReq(t, h.srv, http.MethodPost, "/v1/workspaces", adminJWT, map[string]string{"slug": "team-alpha"}); dup.Code != http.StatusConflict {
+		t.Fatalf("duplicate workspace slug: expected 409, got %d", dup.Code)
+	}
+
+	// GET /v1/workspaces scoping: global admin sees all (2), viewer sees existing (1), PAT sees bound workspace only (1).
+	for _, tc := range []struct {
+		name      string
+		tok       string
+		wantCount int
+	}{
+		{"global_admin", adminJWT, 2},
+		{"viewer", viewerJWT, 1},
+		{"pat_scoped", adminPAT, 1},
+	} {
+		rec := doReq(t, h.srv, http.MethodGet, "/v1/workspaces", tc.tok, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /v1/workspaces (%s): %d %s", tc.name, rec.Code, rec.Body.String())
+		}
+		var out struct {
+			Workspaces []WorkspaceSummary `json:"workspaces"`
+		}
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		if len(out.Workspaces) != tc.wantCount {
+			t.Fatalf("GET /v1/workspaces (%s): got %d, want %d", tc.name, len(out.Workspaces), tc.wantCount)
+		}
+	}
+
+	// User creation anti-escalation & validation
+	if rec := doReq(t, h.srv, http.MethodPost, "/v1/users", adminJWT, map[string]string{"username": "bad user!", "password": "pw"}); rec.Code != http.StatusBadRequest {
+		t.Fatalf("bad username: expected 400, got %d", rec.Code)
+	}
+	if rec := doReq(t, h.srv, http.MethodPost, "/v1/users", adminJWT, map[string]string{"username": "newowner", "password": "pw", "system_role": domain.RoleOwner}); rec.Code != http.StatusForbidden {
+		t.Fatalf("global admin creating owner: expected 403, got %d", rec.Code)
+	}
+
+	uCreate := doReq(t, h.srv, http.MethodPost, "/v1/users", adminJWT, map[string]string{
+		"username": "new.dev_1", "email": "dev1@example.com", "password": "DevPassword!1", "system_role": domain.RoleEditor,
+	})
+	if uCreate.Code != http.StatusCreated {
+		t.Fatalf("POST /v1/users: expected 201, got %d (%s)", uCreate.Code, uCreate.Body.String())
+	}
+	if strings.Contains(uCreate.Body.String(), "password_hash") || strings.Contains(uCreate.Body.String(), "argon2id") {
+		t.Fatal("POST /v1/users response leaked password hash")
+	}
+	var createdUser UserSummary
+	_ = json.Unmarshal(uCreate.Body.Bytes(), &createdUser)
+
+	// New user can log in immediately
+	if rec := doReq(t, h.srv, http.MethodPost, "/v1/auth/login", "", map[string]string{"username": "new.dev_1", "password": "DevPassword!1"}); rec.Code != http.StatusOK {
+		t.Fatalf("new user login failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// PATCH /v1/users/{id}: self-disable blocked, higher role blocked, equal/lower role disable/enable works
+	if rec := doReq(t, h.srv, http.MethodPatch, "/v1/users/usr_admin", adminJWT, map[string]bool{"disabled": true}); rec.Code != http.StatusBadRequest {
+		t.Fatalf("self-disable: expected 400, got %d", rec.Code)
+	}
+	if rec := doReq(t, h.srv, http.MethodPatch, "/v1/users/usr_owner", adminJWT, map[string]bool{"disabled": true}); rec.Code != http.StatusForbidden {
+		t.Fatalf("admin disabling owner: expected 403, got %d", rec.Code)
+	}
+	if rec := doReq(t, h.srv, http.MethodPatch, "/v1/users/"+createdUser.ID, adminJWT, map[string]bool{"disabled": true}); rec.Code != http.StatusOK {
+		t.Fatalf("admin disabling new user: expected 200, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(t, h.srv, http.MethodPost, "/v1/auth/login", "", map[string]string{"username": "new.dev_1", "password": "DevPassword!1"}); rec.Code != http.StatusForbidden {
+		t.Fatalf("disabled user login: expected 403, got %d", rec.Code)
+	}
+	if rec := doReq(t, h.srv, http.MethodPatch, "/v1/users/"+createdUser.ID, ownerJWT, map[string]bool{"disabled": false}); rec.Code != http.StatusOK {
+		t.Fatalf("owner re-enabling user: expected 200, got %d", rec.Code)
+	}
+
+	// GET /v1/users contains no password hashes
+	listUsers := doReq(t, h.srv, http.MethodGet, "/v1/users", ownerJWT, nil)
+	if listUsers.Code != http.StatusOK || strings.Contains(listUsers.Body.String(), "argon2id") {
+		t.Fatalf("GET /v1/users invalid: %d %s", listUsers.Code, listUsers.Body.String())
+	}
+}
+
+func TestServerManagementMembershipsAndLastOwnerGuard(t *testing.T) {
+	ctx := context.Background()
+	h := newTestHarness(t, nil)
+
+	_ = h.store.CreateWorkspace(ctx, domain.Workspace{ID: "ws_mem", Slug: "mem", Name: "Mem"})
+	_ = h.store.CreateUser(ctx, domain.User{ID: "u_own1", Username: "own1", SystemRole: domain.RoleViewer})
+	_ = h.store.CreateUser(ctx, domain.User{ID: "u_own2", Username: "own2", SystemRole: domain.RoleViewer})
+	_ = h.store.CreateUser(ctx, domain.User{ID: "u_adm", Username: "adm", SystemRole: domain.RoleViewer})
+	_ = h.store.CreateUser(ctx, domain.User{ID: "u_devadm", Username: "devadm", SystemRole: domain.RoleViewer})
+	_ = h.store.CreateUser(ctx, domain.User{ID: "u_target", Username: "target", SystemRole: domain.RoleViewer})
+
+	_ = h.store.SetEnvMembership(ctx, domain.EnvMembership{WorkspaceID: "ws_mem", UserID: "u_own1", EnvName: "*", Role: domain.RoleOwner})
+	_ = h.store.SetEnvMembership(ctx, domain.EnvMembership{WorkspaceID: "ws_mem", UserID: "u_adm", EnvName: "*", Role: domain.RoleAdmin})
+	_ = h.store.SetEnvMembership(ctx, domain.EnvMembership{WorkspaceID: "ws_mem", UserID: "u_devadm", EnvName: "dev", Role: domain.RoleAdmin})
+
+	own1JWT, _, _ := h.auth.IssueSessionToken(domain.User{ID: "u_own1", Username: "own1"})
+	admJWT, _, _ := h.auth.IssueSessionToken(domain.User{ID: "u_adm", Username: "adm"})
+	devAdmJWT, _, _ := h.auth.IssueSessionToken(domain.User{ID: "u_devadm", Username: "devadm"})
+
+	// Workspace admin CANNOT grant owner, CANNOT self-escalate to owner, CANNOT overwrite or delete owner!
+	if rec := doReq(t, h.srv, http.MethodPut, "/v1/workspaces/ws_mem/memberships", admJWT, map[string]string{
+		"user": "target", "env_name": "*", "role": domain.RoleOwner,
+	}); rec.Code != http.StatusForbidden {
+		t.Fatalf("admin granting owner: expected 403, got %d", rec.Code)
+	}
+	if rec := doReq(t, h.srv, http.MethodPut, "/v1/workspaces/ws_mem/memberships", admJWT, map[string]string{
+		"user": "u_adm", "env_name": "*", "role": domain.RoleOwner,
+	}); rec.Code != http.StatusForbidden {
+		t.Fatalf("admin self-escalating to owner: expected 403, got %d", rec.Code)
+	}
+	if rec := doReq(t, h.srv, http.MethodPut, "/v1/workspaces/ws_mem/memberships", admJWT, map[string]string{
+		"user": "u_own1", "env_name": "dev", "role": domain.RoleViewer,
+	}); rec.Code != http.StatusForbidden {
+		t.Fatalf("admin modifying owner: expected 403, got %d", rec.Code)
+	}
+	if rec := doReq(t, h.srv, http.MethodDelete, "/v1/workspaces/ws_mem/memberships/u_own1/*", admJWT, nil); rec.Code != http.StatusForbidden {
+		t.Fatalf("admin deleting owner: expected 403, got %d", rec.Code)
+	}
+
+	// dev-only admin can manage dev memberships, blocked from prod or "*"
+	if rec := doReq(t, h.srv, http.MethodPut, "/v1/workspaces/ws_mem/memberships", devAdmJWT, map[string]string{
+		"user": "target", "env_name": "dev", "role": domain.RoleRunner,
+	}); rec.Code != http.StatusOK {
+		t.Fatalf("dev admin setting dev runner: expected 200, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(t, h.srv, http.MethodPut, "/v1/workspaces/ws_mem/memberships", devAdmJWT, map[string]string{
+		"user": "target", "env_name": "prod", "role": domain.RoleRunner,
+	}); rec.Code != http.StatusForbidden {
+		t.Fatalf("dev admin setting prod membership: expected 403, got %d", rec.Code)
+	}
+	if rec := doReq(t, h.srv, http.MethodGet, "/v1/workspaces/ws_mem/memberships", devAdmJWT, nil); rec.Code != http.StatusForbidden {
+		t.Fatalf("dev admin listing workspace memberships: expected 403, got %d", rec.Code)
+	}
+
+	// Last owner protection on both PUT downgrade and DELETE
+	if rec := doReq(t, h.srv, http.MethodPut, "/v1/workspaces/ws_mem/memberships", own1JWT, map[string]string{
+		"user": "u_own1", "env_name": "*", "role": domain.RoleAdmin,
+	}); rec.Code != http.StatusConflict {
+		t.Fatalf("downgrading last owner: expected 409, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(t, h.srv, http.MethodDelete, "/v1/workspaces/ws_mem/memberships/u_own1/*", own1JWT, nil); rec.Code != http.StatusConflict {
+		t.Fatalf("deleting last owner: expected 409, got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	// Add second "*" owner, then first owner CAN be deleted cleanly.
+	if rec := doReq(t, h.srv, http.MethodPut, "/v1/workspaces/ws_mem/memberships", own1JWT, map[string]string{
+		"user": "own2", "env_name": "*", "role": domain.RoleOwner,
+	}); rec.Code != http.StatusOK {
+		t.Fatalf("adding second owner: expected 200, got %d", rec.Code)
+	}
+	if rec := doReq(t, h.srv, http.MethodDelete, "/v1/workspaces/ws_mem/memberships/u_own1/*", own1JWT, nil); rec.Code != http.StatusOK {
+		t.Fatalf("deleting first owner when second exists: expected 200, got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	// Unknown user -> 404
+	if rec := doReq(t, h.srv, http.MethodPut, "/v1/workspaces/ws_mem/memberships", admJWT, map[string]string{
+		"user": "does-not-exist", "env_name": "dev", "role": domain.RoleViewer,
+	}); rec.Code != http.StatusNotFound {
+		t.Fatalf("unknown target user: expected 404, got %d", rec.Code)
+	}
+}
+
+func TestServerManagementCollectionsConnectionsAndRunE2E(t *testing.T) {
+	ctx := context.Background()
+	h := newTestHarness(t, nil)
+
+	_ = h.store.CreateWorkspace(ctx, domain.Workspace{ID: "ws_cc", Slug: "cc", Name: "CC"})
+	_ = h.store.CreateUser(ctx, domain.User{ID: "u_adm", Username: "adm", SystemRole: domain.RoleAdmin})
+	_ = h.store.CreateUser(ctx, domain.User{ID: "u_star_ed", Username: "stared", SystemRole: domain.RoleViewer})
+	_ = h.store.CreateUser(ctx, domain.User{ID: "u_dev_ed", Username: "deved", SystemRole: domain.RoleViewer})
+
+	_ = h.store.SetEnvMembership(ctx, domain.EnvMembership{WorkspaceID: "ws_cc", UserID: "u_adm", EnvName: "*", Role: domain.RoleAdmin})
+	_ = h.store.SetEnvMembership(ctx, domain.EnvMembership{WorkspaceID: "ws_cc", UserID: "u_star_ed", EnvName: "*", Role: domain.RoleEditor})
+	_ = h.store.SetEnvMembership(ctx, domain.EnvMembership{WorkspaceID: "ws_cc", UserID: "u_dev_ed", EnvName: "dev", Role: domain.RoleEditor})
+
+	admJWT, _, _ := h.auth.IssueSessionToken(domain.User{ID: "u_adm", Username: "adm"})
+	starEdJWT, _, _ := h.auth.IssueSessionToken(domain.User{ID: "u_star_ed", Username: "stared"})
+	devEdJWT, _, _ := h.auth.IssueSessionToken(domain.User{ID: "u_dev_ed", Username: "deved"})
+
+	// 1. dev-only editor CANNOT write or delete shared collections or connections (403)
+	if rec := doReq(t, h.srv, http.MethodPut, "/v1/workspaces/ws_cc/collections/openai/chat", devEdJWT, domain.RequestData{
+		Method: "POST", URL: "https://api.openai.com/v1/chat/completions",
+	}); rec.Code != http.StatusForbidden {
+		t.Fatalf("dev-only editor PUT collection: expected 403, got %d", rec.Code)
+	}
+	if rec := doReq(t, h.srv, http.MethodPut, "/v1/workspaces/ws_cc/connections/openai", devEdJWT, domain.ConnectionProfile{
+		Name: "openai", BaseURL: "https://api.openai.com",
+	}); rec.Code != http.StatusForbidden {
+		t.Fatalf("dev-only editor PUT connection: expected 403, got %d", rec.Code)
+	}
+
+	// 2. Collection validation rejections (literal secrets, invalid duration/assert/method)
+	for _, tc := range []struct {
+		name string
+		rd   domain.RequestData
+	}{
+		{"literal_bearer", domain.RequestData{Method: "GET", URL: "https://api.example.com", BearerToken: "sk-live-123"}},
+		{"literal_header", domain.RequestData{Method: "GET", URL: "https://api.example.com", Headers: map[string]string{"Authorization": "Bearer sk-123"}}},
+		{"literal_query_secret", domain.RequestData{Method: "GET", URL: "https://api.example.com?api_key=literal-secret"}},
+		{"literal_json_password", domain.RequestData{Method: "POST", URL: "https://api.example.com", Body: `{"password":"raw"}`}},
+		{"bad_timeout", domain.RequestData{Method: "GET", URL: "https://api.example.com", TimeoutStr: "not-a-dur"}},
+		{"bad_assert", domain.RequestData{Method: "GET", URL: "https://api.example.com", Assert: []string{"bogus_lhs==200"}}},
+		{"bad_method", domain.RequestData{Method: "GET!", URL: "https://api.example.com"}},
+	} {
+		rec := doReq(t, h.srv, http.MethodPut, "/v1/workspaces/ws_cc/collections/openai/chat", starEdJWT, tc.rd)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("collection rejection %s: expected 400, got %d (%s)", tc.name, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 3. Valid collection PUT, version conflict, GET (dev-only editor allowed via HasWorkspacePermission!)
+	putCol := doReq(t, h.srv, http.MethodPut, "/v1/workspaces/ws_cc/collections/openai/chat", starEdJWT, domain.RequestData{
+		Method:      "POST",
+		URL:         "https://api.openai.com/v1/chat/completions",
+		BearerToken: "{{OPENAI_API_KEY}}",
+		Headers:     map[string]string{"Content-Type": "application/json"},
+		Body:        `{"model":"gpt-4o"}`,
+		TimeoutStr:  "15s",
+		Assert:      []string{"status==200"},
+	})
+	if putCol.Code != http.StatusOK {
+		t.Fatalf("PUT collection: expected 200, got %d (%s)", putCol.Code, putCol.Body.String())
+	}
+	var savedCol domain.RequestData
+	_ = json.Unmarshal(putCol.Body.Bytes(), &savedCol)
+	if savedCol.Version != 1 || savedCol.UpdatedBy != "u_star_ed" {
+		t.Fatalf("unexpected saved collection metadata: %+v", savedCol)
+	}
+	if confCol := doReq(t, h.srv, http.MethodPut, "/v1/workspaces/ws_cc/collections/openai/chat", starEdJWT, domain.RequestData{
+		Method: "POST", URL: "https://api.openai.com/v1/chat/completions", Version: 99,
+	}); confCol.Code != http.StatusConflict {
+		t.Fatalf("stale collection version: expected 409, got %d", confCol.Code)
+	}
+	if getCol := doReq(t, h.srv, http.MethodGet, "/v1/workspaces/ws_cc/collections/openai/chat", devEdJWT, nil); getCol.Code != http.StatusOK || !strings.Contains(getCol.Body.String(), "{{OPENAI_API_KEY}}") {
+		t.Fatalf("dev-only editor GET collection failed: %d %s", getCol.Code, getCol.Body.String())
+	}
+	if listCols := doReq(t, h.srv, http.MethodGet, "/v1/workspaces/ws_cc/collections", devEdJWT, nil); listCols.Code != http.StatusOK {
+		t.Fatalf("dev-only editor GET collections list failed: %d", listCols.Code)
+	}
+
+	// 4. Connection validation rejections + AllowLocalDev admin-only + ProxyURL sanitization
+	for _, tc := range []struct {
+		name string
+		prof domain.ConnectionProfile
+	}{
+		{"name_mismatch", domain.ConnectionProfile{Name: "other", BaseURL: "https://api.openai.com"}},
+		{"wildcard_origin", domain.ConnectionProfile{Name: "openai", BaseURL: "https://*.openai.com"}},
+		{"bad_default_env", domain.ConnectionProfile{Name: "openai", BaseURL: "https://api.openai.com", DefaultEnv: "*"}},
+		{"literal_header_secret", domain.ConnectionProfile{Name: "openai", BaseURL: "https://api.openai.com", Headers: map[string]string{"X-Api-Key": "secret123"}}},
+		{"proxy_userinfo", domain.ConnectionProfile{Name: "openai", BaseURL: "https://api.openai.com", ProxyURL: "http://user:pass@proxy.internal:8080"}},
+		{"local_cacert_path", domain.ConnectionProfile{Name: "openai", BaseURL: "https://api.openai.com", TLS: &domain.TLSProfile{CACert: "/etc/ssl/ca.pem"}}},
+		{"local_client_cert", domain.ConnectionProfile{Name: "openai", BaseURL: "https://api.openai.com", TLS: &domain.TLSProfile{ClientCert: "c.pem"}}},
+		{"tls_insecure", domain.ConnectionProfile{Name: "openai", BaseURL: "https://api.openai.com", TLS: &domain.TLSProfile{Insecure: true}}},
+	} {
+		rec := doReq(t, h.srv, http.MethodPut, "/v1/workspaces/ws_cc/connections/openai", starEdJWT, tc.prof)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("connection rejection %s: expected 400, got %d (%s)", tc.name, rec.Code, rec.Body.String())
+		}
+	}
+	// AllowLocalDev restricted to "*" admin/owner
+	if rec := doReq(t, h.srv, http.MethodPut, "/v1/workspaces/ws_cc/connections/openai", starEdJWT, domain.ConnectionProfile{
+		Name: "openai", BaseURL: "https://api.openai.com", AllowLocalDev: true,
+	}); rec.Code != http.StatusForbidden {
+		t.Fatalf("editor setting AllowLocalDev: expected 403, got %d", rec.Code)
+	}
+
+	// Admin writes connection with AllowLocalDev & inline CACertPEM; GET works for dev-only editor.
+	putConn := doReq(t, h.srv, http.MethodPut, "/v1/workspaces/ws_cc/connections/openai", admJWT, domain.ConnectionProfile{
+		Name:          "openai",
+		BaseURL:       "https://api.openai.com",
+		DefaultEnv:    "dev",
+		ProxyURL:      "http://proxy.internal:8080",
+		AllowLocalDev: true,
+		TLS:           &domain.TLSProfile{CACertPEM: []byte("-----BEGIN CERTIFICATE-----\nMII...\n-----END CERTIFICATE-----\n")},
+	})
+	if putConn.Code != http.StatusOK {
+		t.Fatalf("admin PUT connection: expected 200, got %d (%s)", putConn.Code, putConn.Body.String())
+	}
+	if getConn := doReq(t, h.srv, http.MethodGet, "/v1/workspaces/ws_cc/connections/openai", devEdJWT, nil); getConn.Code != http.StatusOK {
+		t.Fatalf("dev-only editor GET connection failed: %d", getConn.Code)
+	}
+	if listConns := doReq(t, h.srv, http.MethodGet, "/v1/workspaces/ws_cc/connections", devEdJWT, nil); listConns.Code != http.StatusOK {
+		t.Fatalf("dev-only editor GET connections list failed: %d", listConns.Code)
+	}
+
+	// 5. Run via API, then DELETE collection & connection, then check synchronous audit trail!
+	if runRec := doReq(t, h.srv, http.MethodPost, "/v1/workspaces/ws_cc/run", devEdJWT, map[string]string{
+		"collection_id": "openai", "request_id": "chat", "env_name": "dev",
+	}); runRec.Code != http.StatusOK {
+		t.Fatalf("POST /run after CRUD: expected 200, got %d (%s)", runRec.Code, runRec.Body.String())
+	}
+	if delCol := doReq(t, h.srv, http.MethodDelete, "/v1/workspaces/ws_cc/collections/openai/chat", starEdJWT, nil); delCol.Code != http.StatusOK {
+		t.Fatalf("DELETE collection: expected 200, got %d", delCol.Code)
+	}
+	if delConn := doReq(t, h.srv, http.MethodDelete, "/v1/workspaces/ws_cc/connections/openai", starEdJWT, nil); delConn.Code != http.StatusOK {
+		t.Fatalf("DELETE connection: expected 200, got %d", delConn.Code)
+	}
+
+	auditRec := doReq(t, h.srv, http.MethodGet, "/v1/workspaces/ws_cc/audit?limit=50", admJWT, nil)
+	if auditRec.Code != http.StatusOK {
+		t.Fatalf("GET /audit: %d", auditRec.Code)
+	}
+	bodyStr := auditRec.Body.String()
+	for _, wantAction := range []string{"collection.put", "collection.delete", "connection.put", "connection.delete", "run.execute"} {
+		if !strings.Contains(bodyStr, wantAction) {
+			t.Fatalf("expected audit action %q in audit log: %s", wantAction, bodyStr)
+		}
 	}
 }

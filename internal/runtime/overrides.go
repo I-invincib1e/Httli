@@ -152,15 +152,13 @@ func ApplyPrivilegedMutators(cfg *config.Config, policy domain.SecurityPolicy, e
 				Err:  fmt.Errorf("--cacert file path %q is blocked when AllowLocalFiles is false", cand.CACert),
 			}
 		}
-		if mutators.Env != nil {
-			envName := strings.TrimSpace(cand.Env)
-			if strings.ContainsAny(envName, "/\\") || strings.HasPrefix(envName, ".") {
-				return &domain.PolicyError{
-					Code: "LOCAL_FILES_BLOCKED",
-					Err:  fmt.Errorf("local .env file reference %q is blocked when AllowLocalFiles is false", cand.Env),
-				}
-			}
+	}
+
+	if mutators.Env != nil {
+		if err := ValidateEnvName(cand.Env); err != nil {
+			return err
 		}
+		cand.Env = strings.TrimSpace(cand.Env)
 	}
 
 	if mutators.Insecure != nil && *mutators.Insecure {
@@ -362,6 +360,14 @@ func ApplyConfigOverrides(ctx *Context, cfg *config.Config, runCfg *config.Confi
 
 	safe, mut := SplitConfigOverrides(runCfg)
 	cand := CloneConfig(cfg)
+
+	if ctx != nil && policy.Mode == domain.ModeCLI && mut.Env != nil {
+		if err := ValidateEnvName(*mut.Env); err != nil {
+			return err
+		}
+		cand.Env = strings.TrimSpace(*mut.Env)
+		mut.Env = nil
+	}
 
 	if err := ApplyPrivilegedMutators(cand, policy, getEnv(ctx), &mut); err != nil {
 		return err
@@ -567,6 +573,48 @@ func ApplyConfigOverrides(ctx *Context, cfg *config.Config, runCfg *config.Confi
 
 	*cfg = *cand
 	return nil
+}
+
+// RequestDataFromConfig converts a config.Config into a domain.RequestData snapshot for persistence.
+func RequestDataFromConfig(cfg *config.Config) domain.RequestData {
+	if cfg == nil {
+		return domain.RequestData{}
+	}
+	var headers map[string]string
+	if cfg.Headers != nil {
+		headers = make(map[string]string, len(cfg.Headers))
+		for k, v := range cfg.Headers {
+			headers[k] = v
+		}
+	}
+	rd := domain.RequestData{
+		Method:          cfg.Method,
+		URL:             cfg.URL,
+		Headers:         headers,
+		Body:            cfg.Body,
+		BearerToken:     cfg.BearerToken,
+		BasicAuth:       cfg.BasicAuth,
+		FollowRedirects: cfg.FollowRedirects,
+		Insecure:        cfg.Insecure,
+		CACert:          cfg.CACert,
+		Retry:           cfg.Retry,
+		RetryDelay:      cfg.RetryDelay,
+		RetryBackoff:    cfg.RetryBackoff,
+		Stream:          cfg.Stream,
+		Extract:         cfg.Extract,
+		Usage:           cfg.Usage,
+		Assert:          append([]string(nil), cfg.Assert...),
+		Capture:         append([]string(nil), cfg.Capture...),
+		Order:           copyIntPtr(cfg.Order),
+		Connection:      cfg.Conn,
+	}
+	if cfg.Timeout > 0 {
+		rd.TimeoutStr = cfg.Timeout.String()
+	}
+	if cfg.IdleTimeout > 0 {
+		rd.IdleTimeoutStr = cfg.IdleTimeout.String()
+	}
+	return rd
 }
 
 // ConfigFromRequestData hydrates an isolated config.Config from a domain.RequestData template.

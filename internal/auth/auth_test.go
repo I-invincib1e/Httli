@@ -646,32 +646,232 @@ func TestOIDCStateCapacityAndEviction(t *testing.T) {
 	idpURL = idp.URL
 
 	_, svc := newTestAuthEnv(t, &OIDCConfig{
-		Issuer:      idp.URL,
-		ClientID:    "httli-cap",
-		RedirectURL: "http://localhost/cb",
+		Issuer:                 idp.URL,
+		ClientID:               "httli-cap",
+		RedirectURL:            "http://localhost/cb",
+		MaxOIDCStates:          24,
+		MaxOIDCStatesPerClient: 4,
 	})
-	if svc.maxOIDCStates != DefaultMaxOIDCStates {
-		t.Fatalf("expected default maxOIDCStates=%d, got %d", DefaultMaxOIDCStates, svc.maxOIDCStates)
-	}
 
 	now := time.Date(2026, 12, 31, 0, 0, 0, 0, time.UTC)
 	svc.now = func() time.Time { return now }
 
-	// Saturate all 2048 pending state slots.
-	for i := 0; i < DefaultMaxOIDCStates; i++ {
-		if _, _, err := svc.StartOIDCLogin(ctx); err != nil {
-			t.Fatalf("StartOIDCLogin %d: %v", i, err)
+	// 1. Single abusive client hits per-client cap while other clients remain unaffected.
+	for i := 0; i < 4; i++ {
+		if _, _, err := svc.StartOIDCLoginForClient(ctx, "198.51.100.1"); err != nil {
+			t.Fatalf("attacker StartOIDCLoginForClient %d: %v", i, err)
+		}
+	}
+	if _, _, err := svc.StartOIDCLoginForClient(ctx, "198.51.100.1"); !errors.Is(err, ErrOIDCStateCapacity) || !errors.Is(err, domain.ErrValidation) {
+		t.Fatalf("expected ErrOIDCStateCapacity for attacker client, got %v", err)
+	}
+	if _, state, err := svc.StartOIDCLoginForClient(ctx, "203.0.113.5"); err != nil || state == "" {
+		t.Fatalf("legitimate client should not be blocked by attacker client cap, got state=%q err=%v", state, err)
+	}
+
+	// 2. Distributed flood across distinct clients fills global capacity; oldest pending state is evicted
+	// rather than globally locking out legitimate users for 10m.
+	var firstEvictable string
+	for i := 0; i < 30; i++ {
+		_, stVal, err := svc.StartOIDCLoginForClient(ctx, "bot-"+string(rune('A'+i/26))+string(rune('a'+i%26)))
+		if err != nil {
+			t.Fatalf("distributed StartOIDCLoginForClient %d failed: %v", i, err)
+		}
+		if i == 0 {
+			firstEvictable = stVal
 		}
 	}
 
-	// Next request MUST fail with capacity error before eviction window passes.
-	if _, _, err := svc.StartOIDCLogin(ctx); !errors.Is(err, ErrOIDCStateCapacity) || !errors.Is(err, domain.ErrValidation) {
-		t.Fatalf("expected ErrOIDCStateCapacity & ErrValidation when full, got %v", err)
+	svc.oidcMu.Lock()
+	count := len(svc.oidcStates)
+	_, firstStillPresent := svc.oidcStates[firstEvictable]
+	svc.oidcMu.Unlock()
+	if count > 24 {
+		t.Fatalf("oidcStates exceeded maxOIDCStates=24: got %d", count)
+	}
+	if firstStillPresent {
+		t.Fatal("expected oldest pending state to be evicted under global capacity pressure")
 	}
 
-	// Advance clock past state TTL; expired entries must be evicted and new logins succeed.
+	// 3. Advance clock past TTL; expired entries are evicted cleanly (including attacker's).
 	now = now.Add(defaultOIDCStateTTL + time.Second)
-	if _, state, err := svc.StartOIDCLogin(ctx); err != nil || state == "" {
-		t.Fatalf("expected StartOIDCLogin to succeed after expired eviction, got state=%q err=%v", state, err)
+	if _, state, err := svc.StartOIDCLoginForClient(ctx, "198.51.100.1"); err != nil || state == "" {
+		t.Fatalf("expected StartOIDCLoginForClient to succeed after expired eviction, got state=%q err=%v", state, err)
+	}
+}
+
+func TestArgon2idConcurrencyCap(t *testing.T) {
+	ctx := context.Background()
+	st, _ := newTestAuthEnv(t, nil)
+	signingKey := make([]byte, 32)
+	for i := range signingKey {
+		signingKey[i] = byte(i + 1)
+	}
+
+	// Use heavy Argon2id params and a 1-slot semaphore with short 20ms wait timeout so
+	// concurrent verification deterministically exceeds capacity.
+	svc, err := NewService(Config{
+		Store:                st,
+		SigningKey:           signingKey,
+		MaxConcurrentAuthOps: 1,
+		AuthQueueTimeout:     20 * time.Millisecond,
+		Argon2: &Argon2Params{
+			Memory:      64 * 1024,
+			Iterations:  6,
+			Parallelism: 1,
+			SaltLength:  16,
+			KeyLength:   32,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	hash, err := svc.HashPassword("StrongPassword!1")
+	if err != nil {
+		t.Fatalf("HashPassword: %v", err)
+	}
+	if err := st.CreateUser(ctx, domain.User{
+		ID: "usr_conc", Username: "conc", PasswordHash: hash, SystemRole: domain.RoleViewer,
+	}); err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+
+	// Hold the single auth slot manually to test deterministic queue timeout & ctx cancellation.
+	release, err := svc.acquireAuthSlot(ctx)
+	if err != nil {
+		t.Fatalf("acquireAuthSlot: %v", err)
+	}
+
+	if _, err := svc.LoginPassword(ctx, "conc", "StrongPassword!1"); !errors.Is(err, ErrAuthCapacity) {
+		release()
+		t.Fatalf("expected ErrAuthCapacity when semaphore saturated, got %v", err)
+	}
+	release()
+
+	// Context timeout/cancellation while waiting on saturated semaphore must also return ErrAuthCapacity.
+	svcLongWait, err := NewService(Config{
+		Store:                st,
+		SigningKey:           signingKey,
+		MaxConcurrentAuthOps: 1,
+		AuthQueueTimeout:     5 * time.Second,
+		Argon2: &Argon2Params{
+			Memory: 8 * 1024, Iterations: 1, Parallelism: 1, SaltLength: 16, KeyLength: 32,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewService long wait: %v", err)
+	}
+	release2, err := svcLongWait.acquireAuthSlot(ctx)
+	if err != nil {
+		t.Fatalf("acquireAuthSlot 2: %v", err)
+	}
+	waitCtx, waitCancel := context.WithTimeout(ctx, 15*time.Millisecond)
+	defer waitCancel()
+	if _, err := svcLongWait.LoginPassword(waitCtx, "conc", "StrongPassword!1"); !errors.Is(err, ErrAuthCapacity) || !errors.Is(err, context.DeadlineExceeded) {
+		release2()
+		t.Fatalf("expected ErrAuthCapacity wrapping DeadlineExceeded on queued ctx timeout, got %v", err)
+	}
+	release2()
+
+	// Once slot is released, login succeeds cleanly.
+	if res, err := svc.LoginPassword(ctx, "conc", "StrongPassword!1"); err != nil || res.AccessToken == "" {
+		t.Fatalf("expected LoginPassword to succeed after slot release, got res=%+v err=%v", res, err)
+	}
+}
+
+func TestHasWorkspacePermissionAndGlobalSystemAdmin(t *testing.T) {
+	ctx := context.Background()
+	st, svc := newTestAuthEnv(t, nil)
+
+	_ = st.CreateWorkspace(ctx, domain.Workspace{ID: "ws_1", Slug: "ws1", Name: "WS1"})
+	_ = st.CreateWorkspace(ctx, domain.Workspace{ID: "ws_2", Slug: "ws2", Name: "WS2"})
+
+	_ = st.CreateUser(ctx, domain.User{ID: "usr_owner", Username: "gowner", SystemRole: domain.RoleOwner})
+	_ = st.CreateUser(ctx, domain.User{ID: "usr_admin", Username: "gadmin", SystemRole: domain.RoleAdmin})
+	_ = st.CreateUser(ctx, domain.User{ID: "usr_editor", Username: "geditor", SystemRole: domain.RoleEditor})
+	_ = st.CreateUser(ctx, domain.User{ID: "usr_dev_viewer", Username: "dviewer", SystemRole: domain.RoleViewer})
+
+	// RequireGlobalSystemAdmin checks
+	for _, tc := range []struct {
+		uid     string
+		wantErr error
+	}{
+		{"usr_owner", nil},
+		{"usr_admin", nil},
+		{"usr_editor", domain.ErrForbidden},
+		{"usr_dev_viewer", domain.ErrForbidden},
+	} {
+		tok, _, _ := svc.IssueSessionToken(domain.User{ID: tc.uid, Username: tc.uid})
+		id, err := svc.AuthenticateBearer(ctx, "Bearer "+tok)
+		if err != nil {
+			t.Fatalf("AuthenticateBearer %s: %v", tc.uid, err)
+		}
+		err = RequireGlobalSystemAdmin(id)
+		if !errors.Is(err, tc.wantErr) {
+			t.Fatalf("RequireGlobalSystemAdmin(%s): got %v, want %v", tc.uid, err, tc.wantErr)
+		}
+	}
+
+	// PAT for global owner MUST still fail RequireGlobalSystemAdmin
+	_ = st.SetEnvMembership(ctx, domain.EnvMembership{WorkspaceID: "ws_1", UserID: "usr_owner", EnvName: "*", Role: domain.RoleOwner})
+	ownerJWT, _, _ := svc.IssueSessionToken(domain.User{ID: "usr_owner", Username: "gowner"})
+	ownerID, _ := svc.AuthenticateBearer(ctx, "Bearer "+ownerJWT)
+	ownerPATRaw, _, err := svc.CreatePAT(ctx, ownerID, CreatePATRequest{
+		WorkspaceID: "ws_1", Name: "p", EnvRoles: map[string]string{"*": domain.RoleOwner},
+	})
+	if err != nil {
+		t.Fatalf("CreatePAT owner: %v", err)
+	}
+	ownerPATID, _ := svc.AuthenticateBearer(ctx, "Bearer "+ownerPATRaw)
+	if err := RequireGlobalSystemAdmin(ownerPATID); !errors.Is(err, domain.ErrForbidden) {
+		t.Fatalf("expected PAT to fail RequireGlobalSystemAdmin with ErrForbidden, got %v", err)
+	}
+
+	// Concrete env viewer can read workspace collections metadata (HasWorkspacePermission), not run/write.
+	_ = st.SetEnvMembership(ctx, domain.EnvMembership{WorkspaceID: "ws_1", UserID: "usr_dev_viewer", EnvName: "dev", Role: domain.RoleViewer})
+	dvJWT, _, _ := svc.IssueSessionToken(domain.User{ID: "usr_dev_viewer", Username: "dviewer"})
+	dvID, _ := svc.AuthenticateBearer(ctx, "Bearer "+dvJWT)
+	if actor, err := svc.HasWorkspacePermission(ctx, dvID, "ws_1", PermCollectionRead); err != nil || actor.Role != domain.RoleViewer {
+		t.Fatalf("dev viewer HasWorkspacePermission(PermCollectionRead) failed: actor=%+v err=%v", actor, err)
+	}
+	if _, err := svc.HasWorkspacePermission(ctx, dvID, "ws_1", PermRun); !errors.Is(err, domain.ErrForbidden) {
+		t.Fatalf("expected ErrForbidden for dev viewer PermRun, got %v", err)
+	}
+	if _, err := svc.HasWorkspacePermission(ctx, dvID, "ws_2", PermCollectionRead); !errors.Is(err, domain.ErrForbidden) {
+		t.Fatalf("expected ErrForbidden for non-member workspace ws_2, got %v", err)
+	}
+
+	// Wildcard membership + concrete PAT intersection
+	_ = st.SetEnvMembership(ctx, domain.EnvMembership{WorkspaceID: "ws_1", UserID: "usr_editor", EnvName: "*", Role: domain.RoleEditor})
+	edJWT, _, _ := svc.IssueSessionToken(domain.User{ID: "usr_editor", Username: "geditor"})
+	edID, _ := svc.AuthenticateBearer(ctx, "Bearer "+edJWT)
+	patRaw, _, err := svc.CreatePAT(ctx, edID, CreatePATRequest{
+		WorkspaceID: "ws_1", Name: "dev-runner", EnvRoles: map[string]string{"dev": domain.RoleRunner},
+	})
+	if err != nil {
+		t.Fatalf("CreatePAT dev-runner: %v", err)
+	}
+	patID, _ := svc.AuthenticateBearer(ctx, "Bearer "+patRaw)
+	if actor, err := svc.HasWorkspacePermission(ctx, patID, "ws_1", PermCollectionRead); err != nil || actor.Role != domain.RoleRunner {
+		t.Fatalf("PAT wildcard-member+dev-pat HasWorkspacePermission failed: actor=%+v err=%v", actor, err)
+	}
+	if _, err := svc.HasWorkspacePermission(ctx, patID, "ws_1", PermCollectionWrite); !errors.Is(err, domain.ErrForbidden) {
+		t.Fatalf("expected ErrForbidden for runner PAT on PermCollectionWrite, got %v", err)
+	}
+	if _, err := svc.HasWorkspacePermission(ctx, patID, "ws_2", PermCollectionRead); !errors.Is(err, domain.ErrForbidden) {
+		t.Fatalf("expected ErrForbidden for cross-workspace PAT, got %v", err)
+	}
+
+	// Disjoint PAT env (user has dev only, PAT injected directly for prod only) fails closed.
+	_ = st.SetEnvMembership(ctx, domain.EnvMembership{WorkspaceID: "ws_2", UserID: "usr_dev_viewer", EnvName: "dev", Role: domain.RoleEditor})
+	disjointRaw, prefix, hash, _ := GeneratePAT()
+	_ = st.CreateToken(ctx, domain.TokenRecord{
+		Prefix: prefix, TokenHash: hash, UserID: "usr_dev_viewer", WorkspaceID: "ws_2",
+		Name: "disjoint", EnvRoles: map[string]string{"prod": domain.RoleRunner},
+	})
+	disjointID, _ := svc.AuthenticateBearer(ctx, "Bearer "+disjointRaw)
+	if _, err := svc.HasWorkspacePermission(ctx, disjointID, "ws_2", PermCollectionRead); !errors.Is(err, domain.ErrForbidden) {
+		t.Fatalf("expected ErrForbidden for disjoint PAT lacking matching env membership, got %v", err)
 	}
 }

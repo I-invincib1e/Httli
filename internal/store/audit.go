@@ -12,27 +12,65 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/I-invincib1e/httli/internal/domain"
 )
 
 const (
-	auditFileMode = 0600
-	auditDirMode  = 0700
-	maxAuditLine  = 4 * 1024 * 1024
+	auditFileMode       = 0600
+	auditDirMode        = 0700
+	maxAuditLine        = 4 * 1024 * 1024
+	auditQueueCap       = 4096
+	auditMaxBatch       = 128
+	auditBufSize        = 64 * 1024
+	auditSyncInterval   = 50 * time.Millisecond
+	auditEnqueueTimeout = 500 * time.Millisecond
 )
 
-// AuditLogger persists immutable AuditEvent records to an append-only 0600 JSONL file.
-type AuditLogger struct {
-	mu       sync.Mutex
-	path     string
-	file     *os.File
-	scrubber domain.SecretScrubber
-	closed   bool
+var (
+	// ErrAuditClosed indicates an operation was attempted after AuditLogger.Close.
+	ErrAuditClosed = errors.New("audit logger is closed")
+	// ErrAuditBackpressure indicates the bounded audit queue remained full past the enqueue timeout.
+	ErrAuditBackpressure = errors.New("audit logger queue full")
+)
+
+type auditReqKind int
+
+const (
+	auditReqEvent auditReqKind = iota
+	auditReqFlush
+	auditReqSync
+)
+
+type auditReq struct {
+	kind     auditReqKind
+	line     []byte
+	needSync bool
+	done     chan error
 }
 
-// NewAuditLogger opens or creates an append-only 0600 JSONL audit log file.
+// AuditLogger persists immutable AuditEvent records to an append-only 0600 JSONL file
+// using a single background writer with two-tier group-commit durability.
+type AuditLogger struct {
+	path string
+
+	scrubberMu sync.RWMutex
+	scrubber   domain.SecretScrubber
+
+	stateMu    sync.RWMutex
+	closed     bool
+	queue      chan auditReq
+	writerDone chan struct{}
+	closeOnce  sync.Once
+	closeErr   error
+
+	file    *os.File
+	dropped atomic.Int64
+}
+
+// NewAuditLogger opens or creates an append-only 0600 JSONL audit log file and starts its background writer.
 func NewAuditLogger(path string) (*AuditLogger, error) {
 	if strings.TrimSpace(path) == "" {
 		return nil, fmt.Errorf("%w: audit log path is required", domain.ErrValidation)
@@ -46,17 +84,32 @@ func NewAuditLogger(path string) (*AuditLogger, error) {
 	}
 	// Tighten permissions if the file already existed with broader mode.
 	_ = os.Chmod(path, auditFileMode)
-	return &AuditLogger{
-		path: path,
-		file: f,
-	}, nil
+
+	al := &AuditLogger{
+		path:       path,
+		file:       f,
+		queue:      make(chan auditReq, auditQueueCap),
+		writerDone: make(chan struct{}),
+	}
+	go al.writerLoop()
+	return al, nil
 }
 
 // SetScrubber attaches an optional SecretScrubber applied to audit metadata before writing.
 func (l *AuditLogger) SetScrubber(scrubber domain.SecretScrubber) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
+	if l == nil {
+		return
+	}
+	l.scrubberMu.Lock()
 	l.scrubber = scrubber
+	l.scrubberMu.Unlock()
+}
+
+func (l *AuditLogger) getScrubber() domain.SecretScrubber {
+	l.scrubberMu.RLock()
+	s := l.scrubber
+	l.scrubberMu.RUnlock()
+	return s
 }
 
 // Path returns the JSONL file path on disk.
@@ -64,8 +117,30 @@ func (l *AuditLogger) Path() string {
 	return l.path
 }
 
-// Append writes a single immutable AuditEvent as one JSONL line and calls Sync() for durability.
+// DroppedCount returns the number of audit events dropped due to queue backpressure.
+func (l *AuditLogger) DroppedCount() int64 {
+	if l == nil {
+		return 0
+	}
+	return l.dropped.Load()
+}
+
+// Append writes an immutable AuditEvent as one JSONL line.
+// Critical security actions (auth.*, token.*, secret.*, user.*, workspace.*, membership.*, vault.*)
+// wait for group-commit fsync durability; routine events flush asynchronously in coalesced batches.
 func (l *AuditLogger) Append(ctx context.Context, ev domain.AuditEvent) error {
+	return l.appendEvent(ctx, ev, false)
+}
+
+// AppendSync writes an immutable AuditEvent and waits for group-commit fsync durability regardless of action type.
+func (l *AuditLogger) AppendSync(ctx context.Context, ev domain.AuditEvent) error {
+	return l.appendEvent(ctx, ev, true)
+}
+
+func (l *AuditLogger) appendEvent(ctx context.Context, ev domain.AuditEvent, forceSync bool) error {
+	if l == nil {
+		return ErrAuditClosed
+	}
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -75,14 +150,7 @@ func (l *AuditLogger) Append(ctx context.Context, ev domain.AuditEvent) error {
 		return fmt.Errorf("%w: audit event action is required", domain.ErrValidation)
 	}
 
-	l.mu.Lock()
-	defer l.mu.Unlock()
-
-	if l.closed || l.file == nil {
-		return errors.New("audit logger is closed")
-	}
-
-	record := sanitizeAuditEvent(ev, l.scrubber)
+	record := sanitizeAuditEvent(ev, l.getScrubber())
 	if record.ID == "" {
 		id, err := newRandomHexID(16)
 		if err != nil {
@@ -100,26 +168,55 @@ func (l *AuditLogger) Append(ctx context.Context, ev domain.AuditEvent) error {
 	}
 	line = append(line, '\n')
 
-	if _, err := l.file.Write(line); err != nil {
-		return fmt.Errorf("write audit event: %w", err)
+	needSync := forceSync || isCriticalAuditAction(record.Action)
+	var done chan error
+	if needSync {
+		done = make(chan error, 1)
 	}
-	if err := l.file.Sync(); err != nil {
-		return fmt.Errorf("sync audit log: %w", err)
+
+	req := auditReq{
+		kind:     auditReqEvent,
+		line:     line,
+		needSync: needSync,
+		done:     done,
 	}
-	return nil
+	if err := l.enqueue(ctx, req); err != nil {
+		return err
+	}
+	if done == nil {
+		return nil
+	}
+	return waitDone(ctx, done)
 }
 
-// List reads persisted AuditEvent records filtered by workspaceID, ordered newest-first.
-// When limit > 0, at most limit records are returned.
+// List flushes any pending buffered writes via a lightweight barrier, then reads AuditEvent records
+// filtered by workspaceID in newest-first order without blocking concurrent enqueues during file scan.
 func (l *AuditLogger) List(ctx context.Context, workspaceID string, limit int) ([]domain.AuditEvent, error) {
+	if l == nil {
+		return []domain.AuditEvent{}, nil
+	}
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 	}
 
-	l.mu.Lock()
-	defer l.mu.Unlock()
+	// Ensure all previously queued events are flushed through bufio to the OS before reading.
+	done := make(chan error, 1)
+	err := l.enqueue(ctx, auditReq{
+		kind: auditReqFlush,
+		done: done,
+	})
+	if err == nil {
+		if wErr := waitDone(ctx, done); wErr != nil {
+			return nil, wErr
+		}
+	} else if !errors.Is(err, ErrAuditClosed) {
+		return nil, err
+	} else {
+		// Wait until Close finishes draining and flushing if logger is closing/closed.
+		<-l.writerDone
+	}
 
 	f, err := os.Open(l.path)
 	if err != nil {
@@ -169,34 +266,237 @@ func (l *AuditLogger) List(ctx context.Context, workspaceID string, limit int) (
 	return matched, nil
 }
 
-// Sync flushes buffered writes to stable storage.
-func (l *AuditLogger) Sync() error {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.closed || l.file == nil {
-		return errors.New("audit logger is closed")
+// Sync issues a durability barrier that flushes and fsyncs all previously queued events.
+func (l *AuditLogger) Sync(ctx context.Context) error {
+	if l == nil {
+		return ErrAuditClosed
 	}
-	return l.file.Sync()
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	done := make(chan error, 1)
+	if err := l.enqueue(ctx, auditReq{
+		kind:     auditReqSync,
+		needSync: true,
+		done:     done,
+	}); err != nil {
+		return err
+	}
+	return waitDone(ctx, done)
 }
 
-// Close flushes and closes the audit log file handle.
+// Close idempotently drains all queued audit events, flushes and fsyncs to disk, and closes the file handle.
 func (l *AuditLogger) Close() error {
 	if l == nil {
 		return nil
 	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
+	l.closeOnce.Do(func() {
+		l.stateMu.Lock()
+		l.closed = true
+		close(l.queue)
+		l.stateMu.Unlock()
+		<-l.writerDone
+	})
+	return l.closeErr
+}
+
+func (l *AuditLogger) enqueue(ctx context.Context, req auditReq) error {
+	l.stateMu.RLock()
 	if l.closed {
+		l.stateMu.RUnlock()
+		return ErrAuditClosed
+	}
+
+	select {
+	case l.queue <- req:
+		l.stateMu.RUnlock()
 		return nil
+	default:
 	}
-	l.closed = true
-	if l.file != nil {
-		_ = l.file.Sync()
-		err := l.file.Close()
-		l.file = nil
+
+	timer := time.NewTimer(auditEnqueueTimeout)
+	defer timer.Stop()
+
+	var ctxDone <-chan struct{}
+	if ctx != nil {
+		ctxDone = ctx.Done()
+	}
+
+	select {
+	case l.queue <- req:
+		l.stateMu.RUnlock()
+		return nil
+	case <-ctxDone:
+		l.stateMu.RUnlock()
+		return ctx.Err()
+	case <-timer.C:
+		l.stateMu.RUnlock()
+		if req.kind == auditReqEvent {
+			l.dropped.Add(1)
+		}
+		return ErrAuditBackpressure
+	}
+}
+
+func waitDone(ctx context.Context, done <-chan error) error {
+	if ctx == nil {
+		return <-done
+	}
+	select {
+	case err := <-done:
 		return err
+	case <-ctx.Done():
+		return ctx.Err()
 	}
-	return nil
+}
+
+func (l *AuditLogger) writerLoop() {
+	defer close(l.writerDone)
+
+	bw := bufio.NewWriterSize(l.file, auditBufSize)
+	ticker := time.NewTicker(auditSyncInterval)
+	defer ticker.Stop()
+
+	dirtyEvents := 0
+	batch := make([]auditReq, 0, auditMaxBatch)
+
+	for {
+		select {
+		case req, ok := <-l.queue:
+			if !ok {
+				l.closeErr = l.shutdownWriter(bw, dirtyEvents)
+				return
+			}
+			batch = append(batch[:0], req)
+			queueClosed := false
+			for len(batch) < auditMaxBatch {
+				select {
+				case next, ok := <-l.queue:
+					if !ok {
+						queueClosed = true
+						break
+					}
+					batch = append(batch, next)
+				default:
+					goto processBatch
+				}
+				if queueClosed {
+					break
+				}
+			}
+
+		processBatch:
+			dirtyEvents = l.processBatch(bw, batch, dirtyEvents)
+			if queueClosed {
+				l.closeErr = l.shutdownWriter(bw, dirtyEvents)
+				return
+			}
+
+		case <-ticker.C:
+			if dirtyEvents > 0 {
+				if err := bw.Flush(); err == nil {
+					if sErr := l.file.Sync(); sErr == nil {
+						dirtyEvents = 0
+					}
+				}
+			}
+		}
+	}
+}
+
+func (l *AuditLogger) processBatch(bw *bufio.Writer, batch []auditReq, dirtyEvents int) int {
+	var firstWriteErr error
+	var batchNeedSync bool
+	var flushWaiters []chan error
+	var syncWaiters []chan error
+
+	for _, item := range batch {
+		switch item.kind {
+		case auditReqEvent:
+			if _, err := bw.Write(item.line); err != nil && firstWriteErr == nil {
+				firstWriteErr = fmt.Errorf("write audit event: %w", err)
+			} else if err == nil {
+				dirtyEvents++
+			}
+			if item.needSync {
+				batchNeedSync = true
+				if item.done != nil {
+					syncWaiters = append(syncWaiters, item.done)
+				}
+			}
+		case auditReqFlush:
+			if item.done != nil {
+				flushWaiters = append(flushWaiters, item.done)
+			}
+		case auditReqSync:
+			batchNeedSync = true
+			if item.done != nil {
+				syncWaiters = append(syncWaiters, item.done)
+			}
+		}
+	}
+
+	flushErr := firstWriteErr
+	if err := bw.Flush(); err != nil && flushErr == nil {
+		flushErr = fmt.Errorf("flush audit log: %w", err)
+	}
+	for _, w := range flushWaiters {
+		w <- flushErr
+	}
+
+	if batchNeedSync || dirtyEvents >= auditMaxBatch {
+		syncErr := flushErr
+		if syncErr == nil {
+			if err := l.file.Sync(); err != nil {
+				syncErr = fmt.Errorf("sync audit log: %w", err)
+			} else {
+				dirtyEvents = 0
+			}
+		}
+		for _, w := range syncWaiters {
+			w <- syncErr
+		}
+	}
+	return dirtyEvents
+}
+
+func (l *AuditLogger) shutdownWriter(bw *bufio.Writer, dirtyEvents int) error {
+	var firstErr error
+	if err := bw.Flush(); err != nil {
+		firstErr = err
+	}
+	if l.file != nil {
+		if dirtyEvents > 0 {
+			if err := l.file.Sync(); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+		if err := l.file.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		l.file = nil
+	}
+	return firstErr
+}
+
+func isCriticalAuditAction(action string) bool {
+	lower := strings.ToLower(strings.TrimSpace(action))
+	for _, prefix := range []string{
+		"auth.",
+		"token.",
+		"secret.",
+		"user.",
+		"workspace.",
+		"membership.",
+		"vault.",
+	} {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 func sanitizeAuditEvent(ev domain.AuditEvent, scrubber domain.SecretScrubber) domain.AuditEvent {

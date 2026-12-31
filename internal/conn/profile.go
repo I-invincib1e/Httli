@@ -16,6 +16,7 @@ import (
 
 	"github.com/I-invincib1e/httli/internal/config"
 	"github.com/I-invincib1e/httli/internal/domain"
+	"github.com/I-invincib1e/httli/internal/runtime"
 	"github.com/I-invincib1e/httli/internal/storage"
 )
 
@@ -154,6 +155,11 @@ func ValidateProfile(prof domain.ConnectionProfile) error {
 		}
 		if strings.Contains(u.Hostname(), "*") {
 			return fmt.Errorf("%w: wildcard host not allowed in base_url for connection %q", domain.ErrValidation, name)
+		}
+	}
+	if strings.TrimSpace(prof.DefaultEnv) != "" {
+		if err := runtime.ValidateEnvName(prof.DefaultEnv); err != nil {
+			return fmt.Errorf("%w: invalid default_env for connection %q: %w", domain.ErrValidation, name, err)
 		}
 	}
 	for _, rawOrigin := range prof.Match.ExactOrigins {

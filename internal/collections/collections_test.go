@@ -1,6 +1,8 @@
 package collections
 
 import (
+	"bytes"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -8,6 +10,8 @@ import (
 	"time"
 
 	"github.com/I-invincib1e/httli/internal/config"
+	"github.com/I-invincib1e/httli/internal/domain"
+	"github.com/I-invincib1e/httli/internal/workspace"
 )
 
 // TestNormalizeName covers edge cases for name normalization
@@ -425,5 +429,147 @@ func TestResolveExecutionOrder_ExplicitOrderAndCaptures(t *testing.T) {
 	}
 	if gotZero.Order == nil || *gotZero.Order != 0 {
 		t.Errorf("expected Order=0 persisted across Save/Get, got %v", gotZero.Order)
+	}
+}
+
+func TestWorkspaceScopedCollections_RoundtripMetadataAndTimeoutFlag(t *testing.T) {
+	root := t.TempDir()
+	proj := filepath.Join(root, "proj")
+	home := filepath.Join(root, "home")
+	if err := os.MkdirAll(filepath.Join(proj, ".httli"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(home, 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	ws, err := workspace.Resolve(workspace.ResolveOptions{
+		WorkspaceFlag: proj,
+		HomeDir:       home,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := InitStorageInWorkspace(ws); err != nil {
+		t.Fatalf("InitStorageInWorkspace: %v", err)
+	}
+
+	// 1. Save with explicit timeout -> SetFlags["timeout"] == true on GetRequestInWorkspace
+	explicitCfg := &config.Config{
+		Method:      "POST",
+		URL:         "https://api.example.com/orders",
+		BearerToken: "{{API_TOKEN}}",
+		Conn:        "orders-api",
+		Timeout:     18 * time.Second,
+	}
+	if err := SaveRequestInWorkspace(ws, "orders/create", explicitCfg); err != nil {
+		t.Fatalf("SaveRequestInWorkspace: %v", err)
+	}
+
+	gotExplicit, err := GetRequestInWorkspace(ws, "orders/create")
+	if err != nil {
+		t.Fatalf("GetRequestInWorkspace: %v", err)
+	}
+	if gotExplicit.Timeout != 18*time.Second || !gotExplicit.HasFlag("timeout") || gotExplicit.Conn != "orders-api" {
+		t.Fatalf("unexpected hydrated explicit config: timeout=%s hasFlag=%v conn=%q",
+			gotExplicit.Timeout, gotExplicit.HasFlag("timeout"), gotExplicit.Conn)
+	}
+
+	// 2. RequestData without TimeoutStr -> defaults to 30s with SetFlags["timeout"] == false
+	noTimeoutHydrated := requestDataToConfig(RequestData{
+		Method: "GET",
+		URL:    "https://api.example.com/health",
+	})
+	if noTimeoutHydrated.Timeout != 30*time.Second || noTimeoutHydrated.HasFlag("timeout") {
+		t.Fatalf("expected 30s default and HasFlag(\"timeout\")=false, got %s / %v",
+			noTimeoutHydrated.Timeout, noTimeoutHydrated.HasFlag("timeout"))
+	}
+
+	// 3. Version, ETag, OwnerID, UpdatedBy survive storage roundtrip & UpdateRequestInWorkspace
+	if err := updateStorageInWorkspace(ws, func(s *Storage) error {
+		rd := s.Requests["orders/create"]
+		rd.Version = 7
+		rd.ETag = `"etag-v7"`
+		rd.OwnerID = "usr-123"
+		rd.UpdatedBy = "alice"
+		s.Requests["orders/create"] = rd
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	patchCfg, err := config.ParseFlagsNoEnv([]string{"-m", "PUT"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := UpdateRequestInWorkspace(ws, "orders/create", patchCfg); err != nil {
+		t.Fatalf("UpdateRequestInWorkspace: %v", err)
+	}
+	if err := DescribeRequestInWorkspace(ws, "orders/create", "Update an order"); err != nil {
+		t.Fatalf("DescribeRequestInWorkspace: %v", err)
+	}
+
+	snap, err := LoadAllInWorkspace(ws)
+	if err != nil {
+		t.Fatalf("LoadAllInWorkspace: %v", err)
+	}
+	persisted := snap.Requests["orders/create"]
+	if persisted.Version != 7 || persisted.ETag != `"etag-v7"` || persisted.OwnerID != "usr-123" || persisted.UpdatedBy != "alice" || persisted.Description != "Update an order" || persisted.Method != "PUT" {
+		t.Fatalf("metadata/method lost across Update/Describe: %+v", persisted)
+	}
+	var _ domain.RequestData = persisted
+
+	// 4. List, BuildSkillMarkdown, ImportCurl, Export, Import, Delete in workspace
+	var listBuf bytes.Buffer
+	ListCollectionsToInWorkspace(ws, &listBuf)
+	if !strings.Contains(listBuf.String(), "orders/") || !strings.Contains(listBuf.String(), "create") {
+		t.Fatalf("ListCollectionsToInWorkspace missing orders/create:\n%s", listBuf.String())
+	}
+
+	skillMD, err := BuildSkillMarkdownInWorkspace(ws, "orders")
+	if err != nil || !strings.Contains(skillMD, "orders/create") {
+		t.Fatalf("BuildSkillMarkdownInWorkspace failed: md=%q err=%v", skillMD, err)
+	}
+
+	if _, err := ImportCurlCommandInWorkspace(ws, "orders/curl", `curl -X GET https://api.example.com/v1/orders -H "Authorization: Bearer raw_tok_99"`); err != nil {
+		t.Fatalf("ImportCurlCommandInWorkspace failed: %v", err)
+	}
+
+	exportFile := filepath.Join(root, "export.json")
+	if err := ExportCollectionsInWorkspace(ws, exportFile); err != nil {
+		t.Fatalf("ExportCollectionsInWorkspace: %v", err)
+	}
+	rawExport, err := os.ReadFile(exportFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded Storage
+	if err := json.Unmarshal(rawExport, &decoded); err != nil || len(decoded.Requests) != 2 {
+		t.Fatalf("unexpected exported JSON: err=%v data=%s", err, rawExport)
+	}
+
+	// Import into a second workspace
+	proj2 := filepath.Join(root, "proj2")
+	if err := os.MkdirAll(filepath.Join(proj2, ".httli"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	ws2, err := workspace.Resolve(workspace.ResolveOptions{WorkspaceFlag: proj2, HomeDir: home})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var impBuf bytes.Buffer
+	if err := ImportCollectionsInWorkspace(ws2, exportFile, "merge", &impBuf); err != nil {
+		t.Fatalf("ImportCollectionsInWorkspace: %v", err)
+	}
+	if !strings.Contains(impBuf.String(), "2 added") {
+		t.Fatalf("unexpected import output: %q", impBuf.String())
+	}
+	if err := DeleteRequestInWorkspace(ws2, "orders/curl"); err != nil {
+		t.Fatalf("DeleteRequestInWorkspace: %v", err)
+	}
+	names2, err := ListAllNamesInWorkspace(ws2)
+	if err != nil || len(names2) != 1 || names2[0] != "orders/create" {
+		t.Fatalf("unexpected remaining requests in ws2: %v err=%v", names2, err)
 	}
 }

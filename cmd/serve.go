@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"net/netip"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -36,14 +37,23 @@ func openServerBoltStore(dbPath, auditPath string) (*store.BoltStore, *store.Vau
 	if err != nil {
 		return nil, nil, err
 	}
+	bs, err := openServerBoltStoreWithVault(dbPath, auditPath, vault)
+	if err != nil {
+		return nil, nil, err
+	}
+	return bs, vault, nil
+}
+
+func openServerBoltStoreWithVault(dbPath, auditPath string, vault *store.Vault) (*store.BoltStore, error) {
 	if strings.TrimSpace(dbPath) == "" {
 		dbPath = defaultServerDBPath()
 	}
 	var al *store.AuditLogger
+	var err error
 	if strings.TrimSpace(auditPath) != "" {
 		al, err = store.NewAuditLogger(auditPath)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 	}
 	bs, err := store.NewBoltStore(dbPath, vault, al)
@@ -51,9 +61,9 @@ func openServerBoltStore(dbPath, auditPath string) (*store.BoltStore, *store.Vau
 		if al != nil {
 			_ = al.Close()
 		}
-		return nil, nil, err
+		return nil, err
 	}
-	return bs, vault, nil
+	return bs, nil
 }
 
 var ServeCmd = &Command{
@@ -68,6 +78,8 @@ Requires HTTLI_MASTER_KEY (32-byte hex or base64 key) on startup.`,
 		dbPath := fs.String("db", "", "Path to bbolt database file")
 		auditPath := fs.String("audit", "", "Path to append-only JSONL audit log")
 		trustProxy := fs.Bool("trust-proxy", false, "Trust X-Forwarded-For / X-Real-IP headers")
+		tlsCert := fs.String("tls-cert", "", "Path to TLS certificate PEM file (requires --tls-key)")
+		tlsKey := fs.String("tls-key", "", "Path to TLS private key PEM file (requires --tls-cert)")
 		allowHosts := fs.String("allow-hosts", "", "Server-wide outbound host allowlist")
 		maxBytes := fs.Int64("max-bytes", 1<<20, "Maximum buffered upstream response bytes")
 		readOnly := fs.Bool("read-only", false, "Restrict executed requests to GET, HEAD, and OPTIONS")
@@ -82,7 +94,23 @@ Requires HTTLI_MASTER_KEY (32-byte hex or base64 key) on startup.`,
 			cidrStrings = append(cidrStrings, v)
 			return nil
 		})
+		var trustedProxyCIDRStrings []string
+		fs.Func("trusted-proxy-cidr", "Trusted reverse-proxy CIDR for X-Forwarded-For / X-Real-IP resolution (repeatable)", func(v string) error {
+			trustedProxyCIDRStrings = append(trustedProxyCIDRStrings, v)
+			return nil
+		})
 		if err := fs.Parse(args); err != nil {
+			return err
+		}
+
+		certPath := strings.TrimSpace(*tlsCert)
+		keyPath := strings.TrimSpace(*tlsKey)
+		if (certPath == "") != (keyPath == "") {
+			return fmt.Errorf("--tls-cert and --tls-key must be provided together")
+		}
+
+		trustedProxyCIDRs, err := parseTrustedProxyCIDRs(trustedProxyCIDRStrings)
+		if err != nil {
 			return err
 		}
 
@@ -144,6 +172,9 @@ Requires HTTLI_MASTER_KEY (32-byte hex or base64 key) on startup.`,
 			Runner:            runner,
 			Scrubber:          scrubber,
 			TrustProxyHeaders: *trustProxy,
+			TrustedProxyCIDRs: trustedProxyCIDRs,
+			TLSCertFile:       certPath,
+			TLSKeyFile:        keyPath,
 			BasePolicy: domain.SecurityPolicy{
 				Mode:                 domain.ModeServer,
 				SSRFMode:             domain.SSRFModeStrict,
@@ -163,6 +194,27 @@ Requires HTTLI_MASTER_KEY (32-byte hex or base64 key) on startup.`,
 		fmt.Fprintf(os.Stderr, "Httli server listening on %s\n", *addr)
 		return srv.ListenAndServe(ctx, *addr)
 	},
+}
+
+func parseTrustedProxyCIDRs(rawCIDRs []string) ([]netip.Prefix, error) {
+	if len(rawCIDRs) == 0 {
+		return nil, nil
+	}
+	prefixes := make([]netip.Prefix, 0, len(rawCIDRs))
+	for _, raw := range rawCIDRs {
+		for _, part := range strings.Split(raw, ",") {
+			trimmed := strings.TrimSpace(part)
+			if trimmed == "" {
+				continue
+			}
+			p, err := netip.ParsePrefix(trimmed)
+			if err != nil {
+				return nil, fmt.Errorf("invalid --trusted-proxy-cidr %q: %w", trimmed, err)
+			}
+			prefixes = append(prefixes, p)
+		}
+	}
+	return prefixes, nil
 }
 
 func maybeBootstrapServer(ctx context.Context, bs *store.BoltStore, authSvc *auth.Service, adminSpec, wsSlug string) error {
@@ -511,6 +563,78 @@ var ServerSecretPutCmd = &Command{
 	},
 }
 
+var ServerRotateKEKCmd = &Command{
+	Use:   "rotate-kek",
+	Short: "Re-wrap all workspace DEKs under a new 32-byte master key",
+	RunE: func(args []string) error {
+		fs := flag.NewFlagSet("httli server rotate-kek", flag.ContinueOnError)
+		dbPath := fs.String("db", "", "Path to bbolt database")
+		auditPath := fs.String("audit", "", "Path to append-only JSONL audit log")
+		oldMasterKey := fs.String("old-master-key", "", "Current 32-byte master key (defaults to HTTLI_MASTER_KEY)")
+		newMasterKey := fs.String("new-master-key", "", "New 32-byte master key (hex or base64)")
+		newMasterKeyEnv := fs.String("new-master-key-env", "HTTLI_NEW_MASTER_KEY", "Environment variable containing the new 32-byte master key")
+		if err := fs.Parse(args); err != nil {
+			return err
+		}
+
+		rawNew := strings.TrimSpace(*newMasterKey)
+		if rawNew == "" {
+			envName := strings.TrimSpace(*newMasterKeyEnv)
+			if envName == "" {
+				envName = "HTTLI_NEW_MASTER_KEY"
+			}
+			rawNew = strings.TrimSpace(os.Getenv(envName))
+		}
+		if rawNew == "" {
+			return fmt.Errorf("--new-master-key or %s is required", *newMasterKeyEnv)
+		}
+		newKeyBytes, err := store.ParseMasterKey(rawNew)
+		if err != nil {
+			return fmt.Errorf("invalid new master key: %w", err)
+		}
+		defer func() {
+			for i := range newKeyBytes {
+				newKeyBytes[i] = 0
+			}
+		}()
+
+		var oldVault *store.Vault
+		if rawOld := strings.TrimSpace(*oldMasterKey); rawOld != "" {
+			oldKeyBytes, kErr := store.ParseMasterKey(rawOld)
+			if kErr != nil {
+				return fmt.Errorf("invalid old master key: %w", kErr)
+			}
+			defer func() {
+				for i := range oldKeyBytes {
+					oldKeyBytes[i] = 0
+				}
+			}()
+			oldVault, err = store.NewVault(oldKeyBytes)
+		} else {
+			oldVault, err = store.NewVaultFromEnv()
+		}
+		if err != nil {
+			return err
+		}
+
+		bs, err := openServerBoltStoreWithVault(*dbPath, *auditPath, oldVault)
+		if err != nil {
+			return err
+		}
+		defer bs.Close()
+		if al := bs.AuditLogger(); al != nil {
+			defer al.Close()
+		}
+
+		rotated, err := bs.RotateKEK(context.Background(), newKeyBytes)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("Rotated master KEK across %d workspace(s)\n", rotated)
+		return nil
+	},
+}
+
 func init() {
 	RootCmd.AddCommand(ServeCmd)
 	ServerAdminCmd.Run = func(args []string) { ServerAdminCmd.PrintHelp() }
@@ -519,6 +643,7 @@ func init() {
 	ServerAdminCmd.AddCommand(ServerMemberCmd)
 	ServerAdminCmd.AddCommand(ServerSyncCmd)
 	ServerAdminCmd.AddCommand(ServerSecretPutCmd)
+	ServerAdminCmd.AddCommand(ServerRotateKEKCmd)
 	RootCmd.AddCommand(ServerAdminCmd)
 }
 

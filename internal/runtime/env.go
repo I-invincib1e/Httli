@@ -20,6 +20,13 @@ type envEntry struct {
 	source   string
 }
 
+// DotEnvEntry describes an entry loaded from a local .env* file alongside its source filename.
+type DotEnvEntry struct {
+	Value    string
+	Source   string
+	IsSecret bool
+}
+
 // EnvOption configures an EnvScope during construction.
 type EnvOption func(*EnvScope)
 
@@ -236,15 +243,10 @@ func (s *EnvScope) LoadDotEnv(envName string) error {
 		}
 	}
 
-	trimmedEnv := strings.TrimSpace(envName)
-	if trimmedEnv != "" {
-		if strings.ContainsAny(trimmedEnv, "/\\") || strings.HasPrefix(trimmedEnv, ".") {
-			return &domain.PolicyError{
-				Code: "INVALID_ENV_NAME",
-				Err:  fmt.Errorf("invalid environment name %q", envName),
-			}
-		}
+	if err := ValidateEnvName(envName); err != nil {
+		return err
 	}
+	trimmedEnv := strings.TrimSpace(envName)
 
 	baseDir := workDir
 	if baseDir == "" {
@@ -422,6 +424,28 @@ func (s *EnvScope) EffectiveAllowedHosts(cfg *config.Config) string {
 		return strings.TrimSpace(val)
 	}
 	return ""
+}
+
+// DotEnvSnapshot returns a copy of all variables loaded from local .env* files
+// (empty when Policy.AllowLocalFiles is false).
+func (s *EnvScope) DotEnvSnapshot() map[string]DotEnvEntry {
+	if s == nil {
+		return map[string]DotEnvEntry{}
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if !s.policy.AllowLocalFiles || len(s.dotEnvVars) == 0 {
+		return map[string]DotEnvEntry{}
+	}
+	out := make(map[string]DotEnvEntry, len(s.dotEnvVars))
+	for k, e := range s.dotEnvVars {
+		out[k] = DotEnvEntry{
+			Value:    e.value,
+			Source:   e.source,
+			IsSecret: e.isSecret,
+		}
+	}
+	return out
 }
 
 // Snapshot returns a merged copy of all non-process layers (plus process env if AllowProcessEnv is true,
