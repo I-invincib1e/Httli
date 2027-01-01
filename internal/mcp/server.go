@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/netip"
 	"strings"
+	"sync/atomic"
 
 	"github.com/I-invincib1e/httli/internal/domain"
 )
@@ -60,7 +61,7 @@ type Server struct {
 	runner      domain.Runner
 	scrubber    domain.SecretScrubber
 	opts        Options
-	initialized bool
+	initialized atomic.Bool
 }
 
 // NewServer constructs an MCP stdio server backed by store, runner, and scrubber.
@@ -207,7 +208,33 @@ func (s *Server) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 	}
 }
 
+// HandleStatelessMessage handles a single JSON-RPC 2.0 MCP request without mutating per-session
+// state on Server, making it safe for concurrent HTTP POST /v1/workspaces/{ws}/mcp invocations.
+// Returns (responseJSON, true) for requests/errors, or (nil, false) for JSON-RPC notifications.
+func (s *Server) HandleStatelessMessage(ctx context.Context, raw []byte) ([]byte, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		resp := s.errorResponse(nil, errCodeInvalidRequest, "invalid request: empty body")
+		payload, _ := json.Marshal(resp)
+		return payload, true
+	}
+	resp := s.handleMessageWithMode(ctx, trimmed, true)
+	if resp == nil {
+		return nil, false
+	}
+	payload, err := json.Marshal(resp)
+	if err != nil {
+		fallback := s.errorResponse(resp.ID, errCodeInternalError, fmt.Sprintf("mcp: marshal response: %v", err))
+		payload, _ = json.Marshal(fallback)
+	}
+	return payload, true
+}
+
 func (s *Server) handleMessage(ctx context.Context, raw []byte) *jsonRPCResponse {
+	return s.handleMessageWithMode(ctx, raw, false)
+}
+
+func (s *Server) handleMessageWithMode(ctx context.Context, raw []byte, stateless bool) *jsonRPCResponse {
 	var req jsonRPCRequest
 	if err := json.Unmarshal(raw, &req); err != nil {
 		return s.errorResponse(nil, errCodeParseError, "parse error: invalid JSON")
@@ -231,7 +258,9 @@ func (s *Server) handleMessage(ctx context.Context, raw []byte) *jsonRPCResponse
 
 	switch req.Method {
 	case "notifications/initialized", "initialized":
-		s.initialized = true
+		if !stateless {
+			s.initialized.Store(true)
+		}
 		if isNotification {
 			return nil
 		}

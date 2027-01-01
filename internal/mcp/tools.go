@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/I-invincib1e/httli/internal/domain"
+	"github.com/I-invincib1e/httli/internal/redact"
 )
 
 const (
@@ -43,17 +44,26 @@ var forbiddenMutatorArgs = map[string]bool{
 	"env":              true,
 	"timeout":          true,
 	"stream":           true,
-	"extract":          true,
 	"assert":           true,
 	"proxy":            true,
 	"resolve":          true,
 }
 
+// ToolAnnotations advertises MCP safety hints for tool consumers.
+type ToolAnnotations struct {
+	Title           string `json:"title,omitempty"`
+	ReadOnlyHint    *bool  `json:"readOnlyHint,omitempty"`
+	DestructiveHint *bool  `json:"destructiveHint,omitempty"`
+	IdempotentHint  *bool  `json:"idempotentHint,omitempty"`
+	OpenWorldHint   *bool  `json:"openWorldHint,omitempty"`
+}
+
 // ToolDefinition describes an MCP tool and its JSON Schema input contract.
 type ToolDefinition struct {
-	Name        string     `json:"name"`
-	Description string     `json:"description"`
-	InputSchema JSONSchema `json:"inputSchema"`
+	Name        string           `json:"name"`
+	Description string           `json:"description"`
+	InputSchema JSONSchema       `json:"inputSchema"`
+	Annotations *ToolAnnotations `json:"annotations,omitempty"`
 }
 
 // JSONSchema represents a strict JSON Schema object definition for MCP tool arguments.
@@ -80,8 +90,9 @@ type ToolContent struct {
 
 // CallToolResult represents an MCP tools/call result payload.
 type CallToolResult struct {
-	Content []ToolContent `json:"content"`
-	IsError bool          `json:"isError,omitempty"`
+	Content           []ToolContent `json:"content"`
+	StructuredContent any           `json:"structuredContent,omitempty"`
+	IsError           bool          `json:"isError,omitempty"`
 }
 
 // UntrustedUpstreamBody isolates untrusted upstream HTTP response bytes with explicit prompt-injection framing.
@@ -151,6 +162,11 @@ func (s *Server) ToolDefinitions() []ToolDefinition {
 	minBytes := int64(1)
 	maxBytes := s.effectivePolicyMaxBytes()
 
+	tVal := true
+	fVal := false
+	runReadOnly := s.opts.ReadOnly
+	runDestructive := !s.opts.ReadOnly
+
 	runRequired := []string{"collection_id", "request_id", "env_name"}
 	if strings.TrimSpace(s.opts.DefaultEnv) != "" {
 		runRequired = []string{"collection_id", "request_id"}
@@ -174,6 +190,13 @@ func (s *Server) ToolDefinitions() []ToolDefinition {
 				},
 				AdditionalProperties: &noExtra,
 			},
+			Annotations: &ToolAnnotations{
+				Title:           "List Httli Collections",
+				ReadOnlyHint:    &tVal,
+				DestructiveHint: &fVal,
+				IdempotentHint:  &tVal,
+				OpenWorldHint:   &fVal,
+			},
 		},
 		{
 			Name:        "inspect_request",
@@ -196,6 +219,13 @@ func (s *Server) ToolDefinitions() []ToolDefinition {
 				},
 				Required:             []string{"collection_id", "request_id"},
 				AdditionalProperties: &noExtra,
+			},
+			Annotations: &ToolAnnotations{
+				Title:           "Inspect Saved Request",
+				ReadOnlyHint:    &tVal,
+				DestructiveHint: &fVal,
+				IdempotentHint:  &tVal,
+				OpenWorldHint:   &fVal,
 			},
 		},
 		{
@@ -222,6 +252,14 @@ func (s *Server) ToolDefinitions() []ToolDefinition {
 						Minimum:     &minBytes,
 						Maximum:     &maxBytes,
 					},
+					"shape": {
+						Type:        "boolean",
+						Description: "Return a compact JSON structural schema summary instead of raw response bytes (post-redaction).",
+					},
+					"extract": {
+						Type:        "string",
+						Description: "Extract a single JSON path using dot notation (for example: .data.id or .items[0].name; post-redaction).",
+					},
 					"workspace_id": {
 						Type:        "string",
 						Description: "Optional workspace identifier (defaults to configured workspace).",
@@ -229,6 +267,13 @@ func (s *Server) ToolDefinitions() []ToolDefinition {
 				},
 				Required:             runRequired,
 				AdditionalProperties: &noExtra,
+			},
+			Annotations: &ToolAnnotations{
+				Title:           "Execute Saved Request",
+				ReadOnlyHint:    &runReadOnly,
+				DestructiveHint: &runDestructive,
+				IdempotentHint:  &fVal,
+				OpenWorldHint:   &tVal,
 			},
 		},
 		{
@@ -243,6 +288,13 @@ func (s *Server) ToolDefinitions() []ToolDefinition {
 					},
 				},
 				AdditionalProperties: &noExtra,
+			},
+			Annotations: &ToolAnnotations{
+				Title:           "List Connection Profiles",
+				ReadOnlyHint:    &tVal,
+				DestructiveHint: &fVal,
+				IdempotentHint:  &tVal,
+				OpenWorldHint:   &fVal,
 			},
 		},
 	}
@@ -377,6 +429,8 @@ func (s *Server) callRunRequest(ctx context.Context, rawArgs json.RawMessage) (*
 		"request_id":    true,
 		"env_name":      true,
 		"max_bytes":     true,
+		"shape":         true,
+		"extract":       true,
 		"workspace_id":  true,
 	})
 	if rpcErr != nil {
@@ -413,16 +467,33 @@ func (s *Server) callRunRequest(ctx context.Context, rawArgs json.RawMessage) (*
 	if rpcErr != nil {
 		return nil, rpcErr
 	}
+	shapeVal, hasShape, rpcErr := parseOptionalBool(argsMap, "shape")
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+	extractVal, rpcErr := parseOptionalString(argsMap, "extract")
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+	extractVal = strings.TrimSpace(extractVal)
+	if hasShape && shapeVal && extractVal != "" {
+		return nil, &jsonRPCError{Code: errCodeInvalidParams, Message: "parameters \"shape\" and \"extract\" cannot be combined"}
+	}
 
 	effectiveMax := clampToInt(policyMax)
 	var overrides *domain.SafeOverrides
-	if hasMaxBytes {
-		if int64(requestedMax) < policyMax {
-			effectiveMax = requestedMax
+	if hasMaxBytes || (hasShape && shapeVal) || extractVal != "" {
+		ov := &domain.SafeOverrides{
+			Shape:   hasShape && shapeVal,
+			Extract: extractVal,
 		}
-		overrides = &domain.SafeOverrides{
-			MaxBytes: effectiveMax,
+		if hasMaxBytes {
+			if int64(requestedMax) < policyMax {
+				effectiveMax = requestedMax
+			}
+			ov.MaxBytes = effectiveMax
 		}
+		overrides = ov
 	}
 
 	if s.runner == nil {
@@ -601,20 +672,23 @@ func (s *Server) resolveWorkspaceArg(argsMap map[string]json.RawMessage) (string
 }
 
 func (s *Server) toolJSONResult(v any) (*CallToolResult, *jsonRPCError) {
-	data, err := json.Marshal(v)
+	scrubbed, err := redact.ScrubMCPPayload(v, s.scrubber)
 	if err != nil {
 		return nil, &jsonRPCError{
 			Code:    errCodeInternalError,
 			Message: fmt.Sprintf("marshal tool output: %v", err),
 		}
 	}
+	var structured any
+	_ = json.Unmarshal(scrubbed.Value(), &structured)
 	return &CallToolResult{
 		Content: []ToolContent{
 			{
 				Type: "text",
-				Text: string(data),
+				Text: string(scrubbed.Value()),
 			},
 		},
+		StructuredContent: structured,
 	}, nil
 }
 
@@ -853,6 +927,25 @@ func parseRequiredIdentifier(argsMap map[string]json.RawMessage, key string) (st
 		}
 	}
 	return val, nil
+}
+
+func parseOptionalBool(argsMap map[string]json.RawMessage, key string) (bool, bool, *jsonRPCError) {
+	raw, ok := argsMap[key]
+	if !ok {
+		return false, false, nil
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return false, false, nil
+	}
+	var val bool
+	if err := json.Unmarshal(trimmed, &val); err != nil {
+		return false, false, &jsonRPCError{
+			Code:    errCodeInvalidParams,
+			Message: fmt.Sprintf("parameter %q must be a boolean", key),
+		}
+	}
+	return val, true, nil
 }
 
 func parseOptionalPositiveInt(argsMap map[string]json.RawMessage, key string) (int, bool, *jsonRPCError) {

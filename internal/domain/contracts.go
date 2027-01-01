@@ -112,6 +112,8 @@ type SafeOverrides struct {
 	Quiet      bool          `json:"quiet,omitempty"`
 	Raw        bool          `json:"raw,omitempty"`
 	StatusOnly bool          `json:"status_only,omitempty"`
+	Shape      bool          `json:"shape,omitempty"`
+	Extract    string        `json:"extract,omitempty"`
 	Timeout    time.Duration `json:"timeout,omitempty"`
 }
 
@@ -325,6 +327,21 @@ type TokenRecord struct {
 	RevokedAt   *time.Time        `json:"revoked_at,omitempty"`
 	LastUsedAt  *time.Time        `json:"last_used_at,omitempty"`
 	CreatedAt   time.Time         `json:"created_at"`
+}
+
+// String implements fmt.Stringer without exposing secret values or ciphertext bytes.
+func (r EnvVarRecord) String() string {
+	val := r.PlainValue
+	if r.IsSecret && val != "" {
+		val = "[REDACTED]"
+	}
+	return fmt.Sprintf("EnvVarRecord{WorkspaceID:%q EnvName:%q Scope:%q OwnerUserID:%q Key:%q IsSecret:%t AdminOnly:%t Value:%q Version:%d}",
+		r.WorkspaceID, r.EnvName, r.Scope, r.OwnerUserID, r.Key, r.IsSecret, r.AdminOnly, val, r.Version)
+}
+
+// GoString implements fmt.GoStringer without exposing secret values or ciphertext bytes.
+func (r EnvVarRecord) GoString() string {
+	return r.String()
 }
 
 // EnvVarRecord stores a workspace or user-override environment variable (encrypted when IsSecret is true).

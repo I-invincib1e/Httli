@@ -5,12 +5,15 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"os"
 	"regexp"
 	"sort"
 	"strings"
 	"unicode"
 
 	"github.com/I-invincib1e/httli/internal/config"
+	"github.com/I-invincib1e/httli/internal/domain"
+	"github.com/I-invincib1e/httli/internal/storage"
 	"github.com/I-invincib1e/httli/internal/workspace"
 )
 
@@ -689,58 +692,137 @@ func BuildSkillMarkdown(prefix string) (string, error) {
 	return BuildSkillMarkdownInWorkspace(nil, prefix)
 }
 
-// BuildSkillMarkdownInWorkspace emits a compact markdown reference of saved collections inside ws.
+// BuildSkillMarkdownInWorkspace emits a compact YAML-frontmatter SKILL.md reference
+// of saved collections and connection profiles inside ws.
 func BuildSkillMarkdownInWorkspace(ws *workspace.Workspace, prefix string) (string, error) {
-	s, err := loadStorageFromWorkspace(ws)
-	if err != nil {
-		return "", fmt.Errorf("no collections found: %w", err)
-	}
+	s, colErr := loadStorageFromWorkspace(ws)
 	var names []string
-	for name := range s.Requests {
-		if prefix == "" || strings.HasPrefix(name, prefix) {
-			names = append(names, name)
+	if colErr == nil && len(s.Requests) > 0 {
+		for name := range s.Requests {
+			if prefix == "" || strings.HasPrefix(name, prefix) {
+				names = append(names, name)
+			}
+		}
+		if len(names) > 0 {
+			if ordered, oErr := resolveStorageExecutionOrder(s, names); oErr == nil {
+				names = ordered
+			} else {
+				sort.Strings(names)
+			}
 		}
 	}
-	if len(names) == 0 {
+
+	conns := loadSkillConnections(ws)
+	if len(names) == 0 && (prefix != "" || len(conns) == 0) {
+		if colErr != nil {
+			return "", fmt.Errorf("no collections found: %w", colErr)
+		}
 		return "", fmt.Errorf("no saved requests found matching %q", prefix)
-	}
-	if ordered, oErr := resolveStorageExecutionOrder(s, names); oErr == nil {
-		names = ordered
-	} else {
-		sort.Strings(names)
 	}
 
 	var b strings.Builder
-	b.WriteString("# Httli Collection Skill\n\n")
-	b.WriteString("Use `httli` instead of raw curl; secrets resolve from `.env` automatically:\n")
+	b.WriteString("---\n")
+	b.WriteString("name: httli\n")
+	b.WriteString("description: Execute and inspect saved API workflows and origin-locked connections via Httli CLI or MCP without leaking credentials.\n")
+	b.WriteString("---\n\n")
+	b.WriteString("# Httli Workspace Skill\n\n")
+	b.WriteString("Use `httli` instead of raw `curl`; secrets resolve automatically and remain redacted from output:\n")
 	b.WriteString("- Preview JSON schema first: `httli col run <name> --shape -q`\n")
 	b.WriteString("- Extract fields cleanly: `httli col run <name> -x .path.to.field`\n")
 	b.WriteString("- Bound large payloads: `httli col run <name> --max-bytes 2000 --format json`\n")
-	b.WriteString("- Safe read-only check: `httli col run <name> --read-only`\n\n")
-	b.WriteString("## Endpoints\n")
+	b.WriteString("- Safe read-only check & diagnostics: `httli col run <name> --read-only --diag --usage`\n")
+	b.WriteString("- Preview URL/headers without network call: `httli col run <name> --dry-run`\n")
+	b.WriteString("- Compare environments: `httli diff <name> --envs dev,staging`\n")
+	b.WriteString("- Invoke origin-locked profiles: `httli req @<conn>/path` or `--conn <name>`\n")
+	b.WriteString("- Runner-locked MCP: `httli mcp` (stdio) or `POST /v1/workspaces/<ws>/mcp` (Bearer/PAT)\n\n")
 
-	for _, name := range names {
-		rd := s.Requests[name]
-		vars := collectRequestPlaceholders(rd)
-		var meta []string
-		if rd.Stream {
-			meta = append(meta, "stream")
+	if len(names) > 0 {
+		b.WriteString("## Endpoints\n")
+		for _, name := range names {
+			rd := s.Requests[name]
+			vars := collectRequestPlaceholders(rd)
+			var meta []string
+			if rd.Connection != "" {
+				meta = append(meta, "conn: "+rd.Connection)
+			}
+			if rd.Stream {
+				meta = append(meta, "stream")
+			}
+			if len(vars) > 0 {
+				meta = append(meta, "vars: "+strings.Join(vars, ", "))
+			}
+			metaStr := ""
+			if len(meta) > 0 {
+				metaStr = " (" + strings.Join(meta, "; ") + ")"
+			}
+			desc := ""
+			if rd.Description != "" {
+				desc = " — " + rd.Description
+			}
+			fmt.Fprintf(&b, "- `%s`: `%s %s`%s%s\n", name, rd.Method, config.MaskURLForDisplay(rd.URL), metaStr, desc)
 		}
-		if len(vars) > 0 {
-			meta = append(meta, "vars: "+strings.Join(vars, ", "))
+		b.WriteByte('\n')
+	}
+
+	if len(conns) > 0 {
+		b.WriteString("## Connections\n")
+		for _, prof := range conns {
+			var parts []string
+			if prof.BaseURL != "" {
+				parts = append(parts, config.MaskURLForDisplay(prof.BaseURL))
+			}
+			if prof.DefaultEnv != "" {
+				parts = append(parts, "env: "+prof.DefaultEnv)
+			}
+			if prof.ReadOnly {
+				parts = append(parts, "read-only")
+			}
+			detail := strings.Join(parts, "; ")
+			if detail != "" {
+				detail = " (" + detail + ")"
+			}
+			usage := ""
+			if prof.Usage != "" {
+				usage = " — " + prof.Usage
+			}
+			fmt.Fprintf(&b, "- `%s` (`@%s/<path>`)%s%s\n", prof.Name, prof.Name, detail, usage)
 		}
-		metaStr := ""
-		if len(meta) > 0 {
-			metaStr = " (" + strings.Join(meta, "; ") + ")"
-		}
-		desc := ""
-		if rd.Description != "" {
-			desc = " — " + rd.Description
-		}
-		fmt.Fprintf(&b, "- `%s`: `%s %s`%s%s\n", name, rd.Method, config.MaskURLForDisplay(rd.URL), metaStr, desc)
+		b.WriteByte('\n')
 	}
 
 	return b.String(), nil
+}
+
+func loadSkillConnections(ws *workspace.Workspace) []domain.ConnectionProfile {
+	path := storage.ConnectionsPath()
+	if ws != nil {
+		path = ws.ConnectionsPath()
+	}
+	if strings.TrimSpace(path) == "" {
+		return nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	var cf domain.ConnectionsFile
+	if err := json.Unmarshal(data, &cf); err != nil || len(cf.Connections) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(cf.Connections))
+	for k := range cf.Connections {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	out := make([]domain.ConnectionProfile, 0, len(names))
+	for _, k := range names {
+		prof := cf.Connections[k]
+		if prof.Name == "" {
+			prof.Name = k
+		}
+		out = append(out, prof)
+	}
+	return out
 }
 
 func collectRequestPlaceholders(rd RequestData) []string {

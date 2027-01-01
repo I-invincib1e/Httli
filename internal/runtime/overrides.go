@@ -32,6 +32,9 @@ func ApplySafeOverrides(cfg *config.Config, safe *domain.SafeOverrides) error {
 			Err:  fmt.Errorf("timeout override %s exceeds configured timeout %s; only tighter timeouts are permitted", safe.Timeout, cfg.Timeout),
 		}
 	}
+	if safe.Shape && strings.TrimSpace(safe.Extract) != "" {
+		return fmt.Errorf("%w: --shape and --extract cannot be combined", domain.ErrValidation)
+	}
 
 	if safe.Format != "" {
 		cfg.Format = safe.Format
@@ -50,6 +53,14 @@ func ApplySafeOverrides(cfg *config.Config, safe *domain.SafeOverrides) error {
 	}
 	if safe.StatusOnly {
 		cfg.StatusOnly = true
+	}
+	if safe.Shape {
+		cfg.Shape = true
+		setConfigFlag(cfg, "shape")
+	}
+	if ext := strings.TrimSpace(safe.Extract); ext != "" {
+		cfg.Extract = ext
+		setConfigFlag(cfg, "extract")
 	}
 	if safe.Timeout > 0 {
 		cfg.Timeout = safe.Timeout
@@ -243,6 +254,12 @@ func SplitConfigOverrides(runCfg *config.Config) (domain.SafeOverrides, domain.P
 		if runCfg.HasFlag("status-only") {
 			safe.StatusOnly = runCfg.StatusOnly
 		}
+		if runCfg.HasFlag("shape") {
+			safe.Shape = runCfg.Shape
+		}
+		if runCfg.HasFlag("extract") {
+			safe.Extract = runCfg.Extract
+		}
 		if runCfg.HasFlag("timeout") {
 			safe.Timeout = runCfg.Timeout
 		}
@@ -385,7 +402,6 @@ func ApplyConfigOverrides(ctx *Context, cfg *config.Config, runCfg *config.Confi
 			runCfg.HasFlag("output") ||
 			runCfg.HasFlag("assert") ||
 			runCfg.HasFlag("order") ||
-			runCfg.HasFlag("extract") ||
 			runCfg.HasFlag("usage") ||
 			runCfg.HasFlag("stream") ||
 			runCfg.HasFlag("idle-timeout") ||

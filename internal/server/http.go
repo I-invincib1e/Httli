@@ -26,6 +26,7 @@ import (
 	"github.com/I-invincib1e/httli/internal/config"
 	"github.com/I-invincib1e/httli/internal/conn"
 	"github.com/I-invincib1e/httli/internal/domain"
+	"github.com/I-invincib1e/httli/internal/mcp"
 	"github.com/I-invincib1e/httli/internal/redact"
 	"github.com/I-invincib1e/httli/internal/store"
 )
@@ -550,6 +551,16 @@ func (s *Server) dispatchWorkspaceRoute(w http.ResponseWriter, r *http.Request, 
 				return
 			}
 			s.handleRunAll(w, r, wsID)
+			return
+		}
+
+	case "mcp":
+		if len(parts) == 2 {
+			if r.Method != http.MethodPost {
+				s.methodNotAllowed(w, http.MethodPost)
+				return
+			}
+			s.handleWorkspaceMCP(w, r, wsID)
 			return
 		}
 
@@ -2070,6 +2081,140 @@ func (s *Server) handleAudit(w http.ResponseWriter, r *http.Request, wsIDOrSlug 
 	})
 }
 
+func (s *Server) handleWorkspaceMCP(w http.ResponseWriter, r *http.Request, wsIDOrSlug string) {
+	// MCP HTTP endpoint is strictly Bearer/PAT authenticated (never BFF cookies).
+	id, err := s.auth.AuthenticateBearer(r.Context(), r.Header.Get("Authorization"))
+	if err != nil {
+		status, code := mapDomainError(err)
+		s.writeError(w, status, code, s.scrubErrMsg(err))
+		return
+	}
+
+	ws, err := s.store.GetWorkspace(r.Context(), wsIDOrSlug)
+	if err != nil {
+		status, code := mapDomainError(err)
+		s.writeError(w, status, code, s.scrubErrMsg(err))
+		return
+	}
+
+	if _, err := s.auth.HasWorkspacePermission(r.Context(), id, ws.ID, auth.PermCollectionRead); err != nil {
+		status, code := mapDomainError(err)
+		s.emitAudit(r.Context(), domain.AuditEvent{
+			WorkspaceID:  ws.ID,
+			ActorUserID:  id.User.ID,
+			ActorTokenID: actorTokenID(id),
+			Action:       "mcp.access",
+			StatusCode:   status,
+			RemoteIP:     s.clientIP(r),
+			Outcome:      "denied",
+		})
+		s.writeError(w, status, code, s.scrubErrMsg(err))
+		return
+	}
+
+	if r.Body == nil {
+		s.writeError(w, http.StatusBadRequest, "bad_request", "request body is required")
+		return
+	}
+	if s.bodyReadTimeout > 0 {
+		rc := http.NewResponseController(w)
+		if err := rc.SetReadDeadline(time.Now().Add(s.bodyReadTimeout)); err == nil {
+			defer func() {
+				_ = rc.SetReadDeadline(time.Time{})
+			}()
+		}
+	}
+	const maxMCPRPCBytes = 4 << 20
+	r.Body = http.MaxBytesReader(w, r.Body, maxMCPRPCBytes)
+	rawBody, err := io.ReadAll(r.Body)
+	if err != nil {
+		s.writeError(w, http.StatusBadRequest, "bad_request", "failed to read MCP JSON-RPC body")
+		return
+	}
+
+	var envelope struct {
+		Method string `json:"method"`
+		Params struct {
+			Name      string `json:"name"`
+			Arguments struct {
+				EnvName      string `json:"env_name"`
+				CollectionID string `json:"collection_id"`
+				RequestID    string `json:"request_id"`
+			} `json:"arguments"`
+		} `json:"params"`
+	}
+	_ = json.Unmarshal(rawBody, &envelope)
+
+	opts := mcp.Options{
+		WorkspaceID:          ws.ID,
+		AllowCrossWorkspace:  false,
+		UserID:               id.User.ID,
+		MaxBufferedBodyBytes: s.basePolicy.MaxBufferedBodyBytes,
+		AllowedHosts:         s.basePolicy.AllowedHosts,
+		AllowedCIDRs:         s.basePolicy.AllowedCIDRs,
+		ReadOnly:             s.basePolicy.ReadOnly,
+	}
+
+	isRunCall := strings.TrimSpace(envelope.Method) == "tools/call" && strings.TrimSpace(envelope.Params.Name) == "run_request"
+	var runTarget, runEnv string
+	if isRunCall {
+		if s.runner == nil {
+			s.writeError(w, http.StatusServiceUnavailable, "runner_unavailable", "request runner is not configured")
+			return
+		}
+		runEnv = strings.TrimSpace(envelope.Params.Arguments.EnvName)
+		if runEnv == "" {
+			runEnv = strings.TrimSpace(r.URL.Query().Get("env"))
+		}
+		if runEnv == "" || runEnv == "*" || !validEnvNameRe.MatchString(runEnv) {
+			s.writeError(w, http.StatusBadRequest, "bad_request", "concrete env_name is required for mcp run_request")
+			return
+		}
+		runTarget = strings.TrimSpace(envelope.Params.Arguments.CollectionID) + "/" + strings.TrimSpace(envelope.Params.Arguments.RequestID)
+		vp, ok := s.authorizeEnvWithAudit(w, r, id, ws.ID, runEnv, auth.PermRun, "mcp.run_request", "request", runTarget)
+		if !ok {
+			return
+		}
+		opts.UserID = vp.Actor().UserID
+		opts.DefaultEnv = runEnv
+	}
+
+	// mcp.NewServer locks SecurityPolicy to RoleRunner + ModeMCP even for admins.
+	mcpSrv := mcp.NewServer(s.store, s.runner, s.scrubber, opts)
+	respPayload, hasResp := mcpSrv.HandleStatelessMessage(r.Context(), rawBody)
+
+	if isRunCall {
+		outcome := "success"
+		auditStatus := http.StatusOK
+		if !hasResp || bytes.Contains(respPayload, []byte(`"isError":true`)) || bytes.Contains(respPayload, []byte(`"error":{`)) {
+			outcome = "error"
+		}
+		s.emitAudit(r.Context(), domain.AuditEvent{
+			WorkspaceID:  ws.ID,
+			EnvName:      runEnv,
+			ActorUserID:  id.User.ID,
+			ActorTokenID: actorTokenID(id),
+			Action:       "mcp.run_request",
+			TargetType:   "request",
+			TargetID:     runTarget,
+			StatusCode:   auditStatus,
+			RemoteIP:     s.clientIP(r),
+			Outcome:      outcome,
+		})
+	}
+
+	if !hasResp {
+		w.WriteHeader(http.StatusAccepted)
+		return
+	}
+	if s.scrubber != nil {
+		respPayload = s.scrubber.ScrubBytes(respPayload)
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(respPayload)
+}
+
 // --- Helpers ---
 
 func (s *Server) decodeJSONBody(w http.ResponseWriter, r *http.Request, dst interface{}) error {
@@ -2155,6 +2300,7 @@ func isCriticalServerAuditAction(action string) bool {
 		"membership.",
 		"collection.",
 		"connection.",
+		"mcp.",
 		"vault.",
 	} {
 		if strings.HasPrefix(lower, prefix) {

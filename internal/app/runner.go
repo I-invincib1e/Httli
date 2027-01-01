@@ -411,6 +411,10 @@ func (r *CollectionRunner) executeWithBatch(
 	if cfg.MaxBytes > 0 && (maxBytes <= 0 || int64(cfg.MaxBytes) < maxBytes) {
 		maxBytes = int64(cfg.MaxBytes)
 	}
+	readCap := maxBytes
+	if cfg.Shape || strings.TrimSpace(cfg.Extract) != "" {
+		readCap = policy.MaxBufferedBodyBytes
+	}
 
 	executeAttempt := func(attemptScrubber *redact.Scrubber, authOverride string) (*client.Response, *output.UsageStats, bool, error) {
 		attemptCfg := runtime.CloneConfig(cfg)
@@ -438,7 +442,7 @@ func (r *CollectionRunner) executeWithBatch(
 			Resolve:      connResolve,
 			Scrubber:     attemptScrubber,
 			SecretValues: append(envScope.SecretValues(), extraSecrets...),
-			MaxBodyBytes: maxBytes,
+			MaxBodyBytes: readCap,
 			AllowedHosts: connAllowedHosts,
 			Stderr:       io.Discard,
 			OnCrossOriginRedirect: func(_, _ *url.URL) {
@@ -520,7 +524,10 @@ func (r *CollectionRunner) executeWithBatch(
 		return nil, fmt.Errorf("request returned empty response")
 	}
 
-	result := buildScrubbedRunResult(resp, usageStats, maxBytes, scrubber)
+	result, resErr := buildScrubbedRunResult(resp, usageStats, cfg, maxBytes, scrubber)
+	if resErr != nil {
+		return nil, scrubber.ScrubError(resErr)
+	}
 	if emit != nil {
 		_ = emit(domain.StreamChunk{
 			Type:    "summary",
@@ -924,15 +931,33 @@ func (r *CollectionRunner) loadConnectionResolver(ctx context.Context, wsID stri
 	return conn.NewConnectionResolver(cf), nil
 }
 
-func buildScrubbedRunResult(resp *client.Response, usage *output.UsageStats, maxBytes int64, scrubber *redact.Scrubber) *domain.RunResult {
+func buildScrubbedRunResult(resp *client.Response, usage *output.UsageStats, cfg *config.Config, maxBytes int64, scrubber *redact.Scrubber) (*domain.RunResult, error) {
 	body := scrubber.ScrubBytes(resp.Body)
+	headers := scrubber.ScrubHeaders(resp.Headers)
 	truncated := resp.Truncated
+
+	if cfg != nil {
+		switch {
+		case cfg.Shape:
+			shaped := output.SummarizeShape(http.Header(headers), body)
+			body = scrubber.ScrubBytes([]byte(shaped))
+		case strings.TrimSpace(cfg.Extract) != "":
+			val, err := output.ExtractValue(body, strings.TrimSpace(cfg.Extract))
+			if err != nil {
+				return nil, fmt.Errorf("%w: %v", domain.ErrValidation, err)
+			}
+			formatted, err := output.FormatExtractedValue(val)
+			if err != nil {
+				return nil, fmt.Errorf("%w: %v", domain.ErrValidation, err)
+			}
+			body = scrubber.ScrubBytes([]byte(formatted))
+		}
+	}
+
 	if maxBytes > 0 && int64(len(body)) > maxBytes {
 		body = body[:maxBytes]
 		truncated = true
 	}
-
-	headers := scrubber.ScrubHeaders(resp.Headers)
 	metrics := domain.ExecutionMetrics{
 		DurationMs: resp.Duration.Milliseconds(),
 		ReusedConn: resp.ReusedConn,
@@ -971,7 +996,7 @@ func buildScrubbedRunResult(resp *client.Response, usage *output.UsageStats, max
 		Body:       body,
 		Truncated:  truncated,
 		Metrics:    metrics,
-	}
+	}, nil
 }
 
 // markRequestCredentialPlaceholders scans {{VAR}} placeholders inside credential-bearing fields
