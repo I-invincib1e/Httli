@@ -32,19 +32,21 @@
           </datalist>
         </label>
         <div id="identity-pill" class="identity-pill"></div>
+        <span id="role-badge" class="role-badge" title="Resolved permission for active workspace & env">role: —</span>
+        <button id="pat-mint-btn" type="button" class="btn btn-secondary btn-sm" hidden>New PAT</button>
         <button id="signout-btn" type="button" class="btn btn-ghost">Sign out</button>
       </div>
     </header>
 
     <main id="auth-view" class="auth-stage">
       <section class="auth-card" aria-labelledby="auth-heading">
-        <p class="eyebrow">ZERO-INFRA TEAM SERVER · SSRF-GUARDED</p>
+        <p class="eyebrow">ZERO-INFRA TEAM SERVER · SSRF-GUARDED · BFF COOKIE</p>
         <h1 id="auth-heading">Sign in to Httli</h1>
-        <p class="muted">Inspect shared Git-synced collections, masked workspace variables, and run SSE/API checks using your server RBAC credentials.</p>
+        <p class="muted">Inspect shared collections, write encrypted workspace secrets cleanly, and execute API or LLM streams under strict RBAC.</p>
 
         <div class="auth-tabs" role="tablist" aria-label="Authentication method">
           <button id="tab-password-btn" type="button" class="tab-btn active" role="tab" aria-selected="true">Username &amp; Password</button>
-          <button id="tab-pat-btn" type="button" class="tab-btn" role="tab" aria-selected="false">Personal Access Token</button>
+          <button id="tab-pat-btn" type="button" class="tab-btn" role="tab" aria-selected="false">Bearer / PAT (Memory)</button>
         </div>
 
         <form id="password-login-form" class="auth-form">
@@ -56,7 +58,7 @@
             <span>Password</span>
             <input id="login-password" type="password" class="input-text" autocomplete="current-password" required placeholder="••••••••••••">
           </label>
-          <button type="submit" class="btn btn-primary">Sign in</button>
+          <button type="submit" class="btn btn-primary">Sign in (HttpOnly Session)</button>
         </form>
 
         <form id="pat-login-form" class="auth-form" hidden>
@@ -64,13 +66,13 @@
             <span>Scoped PAT or Bearer JWT</span>
             <input id="login-pat" type="password" class="input-text mono" required placeholder="httli_pat_...">
           </label>
-          <button type="submit" class="btn btn-primary">Connect with Token</button>
+          <p class="muted small">Held in page memory only (never stored in Web Storage).</p>
+          <button type="submit" class="btn btn-primary">Connect</button>
         </form>
 
         <div id="oidc-panel" class="oidc-panel" hidden>
           <div class="divider"><span>or</span></div>
-          <button id="oidc-login-btn" type="button" class="btn btn-secondary">Get OIDC SSO Authorization Link</button>
-          <p id="oidc-hint" class="muted small" hidden></p>
+          <button id="oidc-login-btn" type="button" class="btn btn-secondary">Sign in with OIDC SSO</button>
         </div>
 
         <p id="auth-error" class="alert alert-error" role="alert" hidden></p>
@@ -82,6 +84,7 @@
         <button type="button" class="nav-tab active" data-tab="explorer">Collections &amp; Runner</button>
         <button type="button" class="nav-tab" data-tab="connections">Connections &amp; Vars</button>
         <button type="button" class="nav-tab" data-tab="audit">Audit Trail</button>
+        <span class="shortcut-hint muted small">Shortcuts: <code>/</code> filter · <code>j/k</code> select · <code>⌘/Ctrl+Enter</code> run · <code>Esc</code> cancel</span>
       </nav>
 
       <section id="panel-explorer" class="workspace-grid">
@@ -91,7 +94,7 @@
             <button id="refresh-collections-btn" type="button" class="btn btn-ghost btn-sm">Refresh</button>
           </div>
           <div class="filter-bar">
-            <input id="collection-filter" type="search" class="input-text" placeholder="Filter prefix or name (e.g. auth/)" aria-label="Filter saved requests">
+            <input id="collection-filter" type="search" class="input-text" placeholder="Filter (/) e.g. auth/" aria-label="Filter saved requests">
           </div>
           <div class="batch-bar">
             <label class="checkbox-inline">
@@ -115,8 +118,11 @@
                   <span class="field-label">Max bytes</span>
                   <input id="max-bytes-input" type="number" min="1024" step="1024" class="input-text input-sm mono" value="262144">
                 </label>
+                <button id="copy-httli-btn" type="button" class="btn btn-ghost btn-sm" disabled title="Copy secret-safe CLI command">Copy httli</button>
+                <button id="copy-curl-btn" type="button" class="btn btn-ghost btn-sm" disabled title="Copy template curl with placeholders only">Copy curl</button>
                 <button id="run-buffered-btn" type="button" class="btn btn-primary" disabled>Run</button>
                 <button id="run-stream-btn" type="button" class="btn btn-secondary" disabled>Stream SSE</button>
+                <button id="cancel-run-btn" type="button" class="btn btn-danger btn-sm" hidden>Cancel</button>
               </div>
             </div>
 
@@ -141,8 +147,15 @@
                 <h2>Execution Result</h2>
                 <span id="resp-status-badge" class="status-pill" hidden></span>
                 <span id="resp-truncated-badge" class="badge-warn" hidden>Truncated</span>
+                <span id="run-live-status" class="live-status mono" hidden></span>
               </div>
-              <span class="trust-pill">UNTRUSTED UPSTREAM RESPONSE · SECRET-SCRUBBED</span>
+              <div class="action-row">
+                <div id="stream-view-toggle" class="segmented" hidden>
+                  <button id="mode-parsed-btn" type="button" class="seg-btn active">Parsed</button>
+                  <button id="mode-raw-btn" type="button" class="seg-btn">Raw SSE</button>
+                </div>
+                <span class="trust-pill">UNTRUSTED UPSTREAM RESPONSE · SECRET-SCRUBBED</span>
+              </div>
             </div>
 
             <div id="telemetry-strip" class="telemetry-strip" hidden></div>
@@ -181,7 +194,31 @@
             <h2>Masked Environment Variables (<span id="vars-env-label" class="mono">dev</span>)</h2>
             <button id="refresh-vars-btn" type="button" class="btn btn-ghost btn-sm">Refresh</button>
           </div>
-          <p class="muted small">Plaintext secret reveal is intentionally disabled in the Web UI to preserve zero-trust client isolation.</p>
+          <p class="muted small">Write-only secret management: plaintext reveal stays disabled in the Web UI to preserve zero-trust client isolation.</p>
+
+          <form id="secret-setter-form" class="secret-form" hidden>
+            <div class="secret-form-grid">
+              <input id="sec-key-input" type="text" class="input-text mono" required placeholder="KEY_NAME" aria-label="Variable key">
+              <input id="sec-val-input" type="password" class="input-text mono" autocomplete="new-password" required placeholder="Secret or config value" aria-label="Variable value">
+              <select id="sec-scope-select" class="input-select" aria-label="Variable scope">
+                <option value="shared">shared</option>
+                <option value="user_override">user_override</option>
+              </select>
+            </div>
+            <div class="secret-form-actions">
+              <label class="checkbox-inline">
+                <input id="sec-is-secret" type="checkbox" checked>
+                <span>Encrypt as secret</span>
+              </label>
+              <label id="sec-admin-only-wrap" class="checkbox-inline" hidden>
+                <input id="sec-admin-only" type="checkbox">
+                <span>Admin only</span>
+              </label>
+              <button type="submit" class="btn btn-primary btn-sm">Save Variable</button>
+            </div>
+            <p id="secret-form-status" class="small muted" hidden></p>
+          </form>
+
           <div class="table-wrap">
             <table class="data-table">
               <thead>
@@ -191,6 +228,7 @@
                   <th>Secret</th>
                   <th>Value</th>
                   <th>Version</th>
+                  <th id="vars-actions-col" hidden>Actions</th>
                 </tr>
               </thead>
               <tbody id="vars-table-body"></tbody>
@@ -226,6 +264,52 @@
           </table>
         </div>
       </section>
+    </div>
+
+    <div id="pat-modal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="pat-modal-title">
+      <div class="modal-card">
+        <div class="panel-header">
+          <h2 id="pat-modal-title">Mint Personal Access Token</h2>
+          <button id="pat-modal-close" type="button" class="btn btn-ghost btn-sm">Close</button>
+        </div>
+        <form id="pat-mint-form" class="auth-form">
+          <label class="field-block">
+            <span>Token Name</span>
+            <input id="pat-name-input" type="text" class="input-text mono" required placeholder="agent-dev-runner">
+          </label>
+          <div class="meta-split">
+            <label class="field-block">
+              <span>Environment</span>
+              <input id="pat-env-input" type="text" class="input-text mono" required value="dev">
+            </label>
+            <label class="field-block">
+              <span>Role Cap</span>
+              <select id="pat-role-select" class="input-select"></select>
+            </label>
+          </div>
+          <label class="field-block">
+            <span>Expires In</span>
+            <select id="pat-expiry-select" class="input-select">
+              <option value="24h">24 hours</option>
+              <option value="168h" selected>7 days</option>
+              <option value="720h">30 days</option>
+              <option value="2160h">90 days</option>
+            </select>
+          </label>
+          <button type="submit" class="btn btn-primary">Mint Scoped PAT</button>
+        </form>
+
+        <div id="pat-minted-result" class="minted-box" hidden>
+          <p class="eyebrow">SHOWN ONCE — COPY NOW</p>
+          <pre id="pat-minted-value" class="code-box mono"></pre>
+          <div class="action-row">
+            <button id="pat-copy-btn" type="button" class="btn btn-secondary btn-sm">Copy Token</button>
+            <button id="pat-copy-cli-btn" type="button" class="btn btn-ghost btn-sm">Copy httli login</button>
+            <button id="pat-revoke-btn" type="button" class="btn btn-danger btn-sm">Revoke</button>
+          </div>
+        </div>
+        <p id="pat-modal-error" class="alert alert-error" role="alert" hidden></p>
+      </div>
     </div>
   </div>
   <script src="/ui/app.js"></script>

@@ -1,19 +1,33 @@
 "use strict";
 
 (function () {
-  const TOKEN_KEY = "httli_session_token";
   const WS_KEY = "httli_active_ws";
   const ENV_KEY = "httli_active_env";
 
+  const ROLE_RANK = {
+    viewer: 1,
+    runner: 2,
+    editor: 3,
+    admin: 4,
+    owner: 5,
+  };
+
   const state = {
-    token: sessionStorage.getItem(TOKEN_KEY) || "",
+    memToken: "", // Memory-only override when user explicitly connects with a PAT
     me: null,
     workspace: sessionStorage.getItem(WS_KEY) || "",
     env: sessionStorage.getItem(ENV_KEY) || "dev",
     collections: [],
     selected: null,
     selectedDetail: null,
-    lastBodyText: "",
+    parsedBodyText: "",
+    rawSSEText: "",
+    streamViewMode: "parsed",
+    streamEventCount: 0,
+    activeAbort: null,
+    liveTimerID: null,
+    rafPending: false,
+    lastMintedPAT: null,
     activeTab: "explorer",
   };
 
@@ -38,6 +52,69 @@
     node.hidden = false;
   }
 
+  function roleRank(role) {
+    return ROLE_RANK[String(role || "").toLowerCase()] || 0;
+  }
+
+  function minRole(a, b) {
+    return roleRank(a) <= roleRank(b) ? String(a).toLowerCase() : String(b).toLowerCase();
+  }
+
+  function resolveActiveEnvRole() {
+    const me = state.me;
+    if (!me) {
+      return "";
+    }
+    const envName = (state.env || "dev").trim();
+    const user = me.user || {};
+    const sysRole = String(user.system_role || "").toLowerCase();
+    let baseRole = "";
+    if (sysRole === "owner" || sysRole === "admin") {
+      baseRole = sysRole;
+    }
+    const memberships = Array.isArray(me.memberships) ? me.memberships : [];
+    for (let i = 0; i < memberships.length; i++) {
+      const m = memberships[i];
+      if (!m || m.workspace_id !== state.workspace) {
+        continue;
+      }
+      if (m.env_name === envName || m.env_name === "*") {
+        const mr = String(m.role || "").toLowerCase();
+        if (roleRank(mr) > roleRank(baseRole)) {
+          baseRole = mr;
+        }
+      }
+    }
+    if (me.auth_type === "pat" && me.token_env_roles) {
+      if (me.token_workspace_id && me.token_workspace_id !== state.workspace) {
+        return "";
+      }
+      const cap = me.token_env_roles[envName] || me.token_env_roles["*"] || "";
+      if (!cap) {
+        return "";
+      }
+      return minRole(baseRole, cap);
+    }
+    return baseRole || sysRole || "viewer";
+  }
+
+  function applyRolePermissionsUI() {
+    const role = resolveActiveEnvRole() || "viewer";
+    const badge = el("role-badge");
+    badge.textContent = "role: " + role + " (" + (state.env || "dev") + ")";
+    badge.className = "role-badge" + (role ? " role-" + role : "");
+
+    const rank = roleRank(role);
+    const isEditor = rank >= ROLE_RANK.editor;
+    const isRunner = rank >= ROLE_RANK.runner;
+    const isAdmin = rank >= ROLE_RANK.admin;
+
+    el("secret-setter-form").hidden = !isEditor;
+    el("vars-actions-col").hidden = !isEditor;
+    el("sec-admin-only-wrap").hidden = !isAdmin;
+    el("pat-mint-btn").hidden = !isRunner || !state.workspace;
+  }
+
   function getEnvName() {
     const val = (el("env-input").value || "").trim() || "dev";
     state.env = val;
@@ -46,9 +123,9 @@
   }
 
   async function apiFetch(path, opts) {
-    const options = Object.assign({ method: "GET", headers: {} }, opts || {});
-    if (state.token) {
-      options.headers["Authorization"] = "Bearer " + state.token;
+    const options = Object.assign({ method: "GET", credentials: "same-origin", headers: {} }, opts || {});
+    if (state.memToken) {
+      options.headers["Authorization"] = "Bearer " + state.memToken;
     }
     const resp = await fetch(path, options);
     const text = await resp.text();
@@ -94,6 +171,66 @@
     }
   }
 
+  function methodClassName(method) {
+    const m = String(method || "GET").trim().toLowerCase();
+    return "method-badge method-" + m;
+  }
+
+  function shellSingleQuote(str) {
+    return "'" + String(str).replace(/'/g, "'\\''") + "'";
+  }
+
+  function isTemplateSafe(val) {
+    const s = String(val || "").trim();
+    return s === "" || /^\{\{[A-Za-z0-9_]+\}\}$/.test(s);
+  }
+
+  function isSensitiveHeaderName(name) {
+    const low = String(name || "").trim().toLowerCase();
+    return low === "authorization" || low === "proxy-authorization" ||
+      low === "x-api-key" || low === "api-key" || low === "x-auth-token" ||
+      low === "x-amz-signature" || low === "cookie" || low === "set-cookie";
+  }
+
+  function buildHttliSnippet() {
+    if (!state.selected) {
+      return "";
+    }
+    const envName = getEnvName();
+    const parts = ["httli", "col", "run", state.selected.col + "/" + state.selected.req, "-e", envName];
+    if (state.selectedDetail && state.selectedDetail.connection) {
+      parts.push("--conn", state.selectedDetail.connection);
+    }
+    if (state.selectedDetail && state.selectedDetail.stream) {
+      parts.push("--stream");
+    }
+    return parts.join(" ");
+  }
+
+  function buildCurlSnippet() {
+    const d = state.selectedDetail;
+    if (!d) {
+      return "";
+    }
+    const parts = ["curl", "-X", (d.method || "GET"), shellSingleQuote(d.url || "")];
+    const headers = d.headers || {};
+    Object.keys(headers).sort().forEach(function (k) {
+      let v = headers[k];
+      if (isSensitiveHeaderName(k) && !isTemplateSafe(v)) {
+        v = "{{API_SECRET}}";
+      }
+      parts.push("-H", shellSingleQuote(k + ": " + v));
+    });
+    if (d.bearer_token) {
+      const tok = isTemplateSafe(d.bearer_token) ? d.bearer_token : "{{API_TOKEN}}";
+      parts.push("-H", shellSingleQuote("Authorization: Bearer " + tok));
+    }
+    if (d.body) {
+      parts.push("--data-raw", shellSingleQuote(d.body));
+    }
+    return parts.join(" ");
+  }
+
   async function checkHealth() {
     try {
       const health = await apiFetch("/v1/health");
@@ -118,11 +255,7 @@
     el("session-controls").hidden = false;
   }
 
-  async function bootstrapSession() {
-    if (!state.token) {
-      showAuth("");
-      return;
-    }
+  async function bootstrapSession(showErrOnUnauthorized) {
     try {
       const me = await apiFetch("/v1/auth/me");
       state.me = me;
@@ -130,16 +263,16 @@
       showWorkbench();
       await loadActiveWorkspaceData();
     } catch (err) {
-      sessionStorage.removeItem(TOKEN_KEY);
-      state.token = "";
-      showAuth("Session expired or invalid: " + err.message);
+      state.memToken = "";
+      state.me = null;
+      showAuth(showErrOnUnauthorized ? ("Session expired or unauthorized: " + err.message) : "");
     }
   }
 
   function renderIdentityAndWorkspaces(me) {
     const user = me && me.user ? me.user : {};
-    const authLabel = me && me.auth_type === "pat" ? "PAT" : "JWT";
-    el("identity-pill").textContent = (user.username || "user") + " · " + (user.system_role || "member") + " (" + authLabel + ")";
+    const authLabel = me && me.auth_type === "pat" ? "PAT" : "BFF";
+    el("identity-pill").textContent = (user.username || "user") + " (" + authLabel + ")";
 
     const wsSel = el("workspace-select");
     clearNode(wsSel);
@@ -162,6 +295,7 @@
     }
 
     syncEnvSuggestions();
+    applyRolePermissionsUI();
   }
 
   function syncEnvSuggestions() {
@@ -182,6 +316,7 @@
     });
     if (wsEnvs.length > 0 && !wsEnvs.includes(state.env)) {
       state.env = wsEnvs[0];
+      sessionStorage.setItem(ENV_KEY, state.env);
     }
     el("env-input").value = state.env;
   }
@@ -203,6 +338,25 @@
     const res = await apiFetch("/v1/workspaces/" + ws + "/collections");
     state.collections = (res && Array.isArray(res.collections)) ? res.collections : [];
     renderCollectionTree();
+  }
+
+  function visibleFlatRequests() {
+    const filter = (el("collection-filter").value || "").trim().toLowerCase();
+    const out = [];
+    state.collections.forEach(function (col) {
+      const reqs = Array.isArray(col.requests) ? col.requests : [];
+      reqs.forEach(function (r) {
+        if (!filter) {
+          out.push({ col: col.id, req: r.request_id, item: r });
+          return;
+        }
+        const full = (col.id + "/" + r.request_id).toLowerCase();
+        if (full.includes(filter) || (r.url_template || "").toLowerCase().includes(filter)) {
+          out.push({ col: col.id, req: r.request_id, item: r });
+        }
+      });
+    });
+    return out;
   }
 
   function renderCollectionTree() {
@@ -237,7 +391,7 @@
           btn.classList.add("active");
         }
         const badge = document.createElement("span");
-        badge.className = "method-badge";
+        badge.className = methodClassName(r.method || "GET");
         badge.textContent = r.method || "GET";
         const label = document.createElement("span");
         label.className = "mono";
@@ -269,7 +423,9 @@
     try {
       const detail = await apiFetch(url);
       state.selectedDetail = detail;
-      el("req-method-badge").textContent = detail.method || "GET";
+      const m = detail.method || "GET";
+      el("req-method-badge").className = methodClassName(m);
+      el("req-method-badge").textContent = m;
       el("req-name-label").textContent = colId + "/" + reqId;
       el("req-url-bar").textContent = detail.url || "";
       if (detail.description) {
@@ -290,8 +446,11 @@
         body: detail.body || undefined,
       };
       el("req-body-view").textContent = JSON.stringify(extraMeta, null, 2);
-      el("run-buffered-btn").disabled = false;
-      el("run-stream-btn").disabled = false;
+      const canRun = roleRank(resolveActiveEnvRole()) >= ROLE_RANK.runner;
+      el("run-buffered-btn").disabled = !canRun;
+      el("run-stream-btn").disabled = !canRun;
+      el("copy-httli-btn").disabled = false;
+      el("copy-curl-btn").disabled = false;
     } catch (err) {
       setError("run-error-banner", "Failed to load request details: " + err.message);
     }
@@ -330,9 +489,33 @@
     strip.hidden = false;
   }
 
+  function activeDisplayedBody() {
+    return state.streamViewMode === "raw" ? state.rawSSEText : state.parsedBodyText;
+  }
+
+  function scheduleStreamRender() {
+    if (state.rafPending) {
+      return;
+    }
+    state.rafPending = true;
+    const raf = window.requestAnimationFrame || function (cb) { return setTimeout(cb, 16); };
+    raf(function () {
+      state.rafPending = false;
+      el("resp-body-view").textContent = activeDisplayedBody();
+    });
+  }
+
+  function setStreamViewMode(mode) {
+    state.streamViewMode = mode === "raw" ? "raw" : "parsed";
+    el("mode-parsed-btn").classList.toggle("active", state.streamViewMode === "parsed");
+    el("mode-raw-btn").classList.toggle("active", state.streamViewMode === "raw");
+    el("resp-body-view").textContent = activeDisplayedBody();
+  }
+
   function renderSingleResult(result) {
     el("batch-summary-wrap").hidden = true;
     el("single-result-wrap").hidden = false;
+    el("stream-view-toggle").hidden = true;
 
     const pill = el("resp-status-badge");
     pill.textContent = result.status || String(result.status_code || "");
@@ -344,20 +527,54 @@
 
     const decoded = decodeBodyBytes(result.body);
     const pretty = formatBodyPretty(decoded);
-    state.lastBodyText = pretty;
+    state.parsedBodyText = pretty;
+    state.rawSSEText = pretty;
+    state.streamViewMode = "parsed";
     el("resp-body-view").textContent = pretty;
     el("resp-headers-view").textContent = JSON.stringify(result.headers || {}, null, 2);
+  }
+
+  function stopLiveStatusTimer() {
+    if (state.liveTimerID !== null) {
+      clearInterval(state.liveTimerID);
+      state.liveTimerID = null;
+    }
+  }
+
+  function extractDeltaText(decoded) {
+    const trimmed = String(decoded || "").trim();
+    if (!trimmed) {
+      return "";
+    }
+    try {
+      const obj = JSON.parse(trimmed);
+      if (obj && Array.isArray(obj.choices) && obj.choices[0] && obj.choices[0].delta && typeof obj.choices[0].delta.content === "string") {
+        return obj.choices[0].delta.content;
+      }
+      if (obj && obj.delta && typeof obj.delta.text === "string") {
+        return obj.delta.text;
+      }
+    } catch (_e) {}
+    return decoded + "\n";
   }
 
   async function runSingle(streamMode) {
     if (!state.selected || !state.workspace) {
       return;
     }
+    if (state.activeAbort) {
+      state.activeAbort.abort();
+    }
+    const abortCtrl = new AbortController();
+    state.activeAbort = abortCtrl;
+
     setError("run-error-banner", "");
     el("batch-summary-wrap").hidden = true;
     el("single-result-wrap").hidden = true;
     el("resp-status-badge").hidden = true;
+    el("resp-truncated-badge").hidden = true;
     el("telemetry-strip").hidden = true;
+    el("stream-view-toggle").hidden = !streamMode;
 
     const envName = getEnvName();
     const maxBytes = parseInt(el("max-bytes-input").value, 10) || 262144;
@@ -372,25 +589,46 @@
     const endpoint = "/v1/workspaces/" + encodeURIComponent(state.workspace) + "/run";
     el("run-buffered-btn").disabled = true;
     el("run-stream-btn").disabled = true;
+    el("cancel-run-btn").hidden = false;
+
+    const startMS = Date.now();
+    state.streamEventCount = 0;
+    const liveStatus = el("run-live-status");
+    liveStatus.hidden = false;
+    const updateLiveStatus = function () {
+      const secs = ((Date.now() - startMS) / 1000).toFixed(1);
+      liveStatus.textContent = streamMode
+        ? ("Streaming... " + state.streamEventCount + " events · " + secs + "s")
+        : ("Running... " + secs + "s");
+    };
+    updateLiveStatus();
+    state.liveTimerID = setInterval(updateLiveStatus, 100);
 
     try {
       if (!streamMode) {
         const result = await apiFetch(endpoint, {
           method: "POST",
+          signal: abortCtrl.signal,
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(payload),
         });
         renderSingleResult(result);
+        liveStatus.textContent = "Completed in " + ((Date.now() - startMS) / 1000).toFixed(2) + "s";
         return;
       }
 
+      const hdrs = {
+        "Content-Type": "application/json",
+        "Accept": "text/event-stream",
+      };
+      if (state.memToken) {
+        hdrs["Authorization"] = "Bearer " + state.memToken;
+      }
       const resp = await fetch(endpoint, {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "Accept": "text/event-stream",
-          "Authorization": "Bearer " + state.token,
-        },
+        credentials: "same-origin",
+        signal: abortCtrl.signal,
+        headers: hdrs,
         body: JSON.stringify(payload),
       });
       if (!resp.ok) {
@@ -407,9 +645,10 @@
 
       el("single-result-wrap").hidden = false;
       el("resp-headers-view").textContent = "(streaming SSE chunks...)";
-      const bodyView = el("resp-body-view");
-      bodyView.textContent = "";
-      state.lastBodyText = "";
+      el("resp-body-view").textContent = "";
+      state.parsedBodyText = "";
+      state.rawSSEText = "";
+      setStreamViewMode("parsed");
 
       const reader = resp.body.getReader();
       const decoder = new TextDecoder();
@@ -422,18 +661,24 @@
         buf += decoder.decode(next.value, { stream: true });
         const lines = buf.split("\n");
         buf = lines.pop() || "";
+        let updated = false;
         for (let i = 0; i < lines.length; i++) {
-          const line = lines[i].trim();
-          if (!line.startsWith("data:")) {
+          const rawLine = lines[i];
+          const trimmed = rawLine.trim();
+          if (trimmed.length > 0) {
+            state.rawSSEText += rawLine + "\n";
+          }
+          if (!trimmed.startsWith("data:")) {
             continue;
           }
-          const rawData = line.slice(5).trim();
+          const rawData = trimmed.slice(5).trim();
           try {
             const chunk = JSON.parse(rawData);
             if (chunk.type === "event") {
+              state.streamEventCount++;
               const eventText = decodeBodyBytes(chunk.data);
-              state.lastBodyText += eventText + "\n";
-              bodyView.textContent = state.lastBodyText;
+              state.parsedBodyText += extractDeltaText(eventText);
+              updated = true;
             } else if (chunk.type === "summary" && chunk.summary) {
               const pill = el("resp-status-badge");
               pill.textContent = chunk.summary.status || String(chunk.summary.status_code || 200);
@@ -445,15 +690,29 @@
               setError("run-error-banner", chunk.err || "Stream failed");
             }
           } catch (_e) {
-            state.lastBodyText += rawData + "\n";
-            bodyView.textContent = state.lastBodyText;
+            state.streamEventCount++;
+            state.parsedBodyText += rawData + "\n";
+            updated = true;
           }
         }
+        if (updated) {
+          scheduleStreamRender();
+        }
       }
+      el("resp-body-view").textContent = activeDisplayedBody();
+      liveStatus.textContent = "Streamed " + state.streamEventCount + " events · " + ((Date.now() - startMS) / 1000).toFixed(2) + "s";
     } catch (err) {
-      setError("run-error-banner", err.message);
+      if (err && err.name === "AbortError") {
+        liveStatus.textContent = "Cancelled after " + ((Date.now() - startMS) / 1000).toFixed(1) + "s";
+      } else {
+        liveStatus.hidden = true;
+        setError("run-error-banner", err.message);
+      }
     } finally {
-      if (state.selected) {
+      stopLiveStatusTimer();
+      state.activeAbort = null;
+      el("cancel-run-btn").hidden = true;
+      if (state.selected && roleRank(resolveActiveEnvRole()) >= ROLE_RANK.runner) {
         el("run-buffered-btn").disabled = false;
         el("run-stream-btn").disabled = false;
       }
@@ -544,6 +803,7 @@
     const ws = encodeURIComponent(state.workspace);
     const envName = getEnvName();
     el("vars-env-label").textContent = envName;
+    applyRolePermissionsUI();
 
     try {
       const connRes = await apiFetch("/v1/workspaces/" + ws + "/connections");
@@ -588,6 +848,7 @@
       list.appendChild(p);
     }
 
+    const canWriteSecrets = roleRank(resolveActiveEnvRole()) >= ROLE_RANK.editor;
     const tbody = el("vars-table-body");
     clearNode(tbody);
     try {
@@ -603,16 +864,181 @@
           td.textContent = txt || "";
           tr.appendChild(td);
         });
+        if (canWriteSecrets) {
+          const actTD = document.createElement("td");
+          const delBtn = document.createElement("button");
+          delBtn.type = "button";
+          delBtn.className = "btn btn-danger btn-sm";
+          delBtn.textContent = "Delete";
+          delBtn.addEventListener("click", async function () {
+            await deleteSecretVar(v);
+          });
+          actTD.appendChild(delBtn);
+          tr.appendChild(actTD);
+        }
         tbody.appendChild(tr);
       });
     } catch (err) {
       const tr = document.createElement("tr");
       const td = document.createElement("td");
-      td.colSpan = 5;
+      td.colSpan = canWriteSecrets ? 6 : 5;
       td.className = "muted";
       td.textContent = "Masked variable view unavailable for " + envName + ": " + err.message;
       tr.appendChild(td);
       tbody.appendChild(tr);
+    }
+  }
+
+  async function saveSecretVar(e) {
+    e.preventDefault();
+    if (!state.workspace) {
+      return;
+    }
+    const status = el("secret-form-status");
+    status.hidden = true;
+    const ws = encodeURIComponent(state.workspace);
+    const envName = encodeURIComponent(getEnvName());
+    const key = el("sec-key-input").value.trim();
+    const value = el("sec-val-input").value;
+    const scope = el("sec-scope-select").value || "shared";
+    const isSecret = el("sec-is-secret").checked;
+    const adminOnly = el("sec-admin-only").checked && roleRank(resolveActiveEnvRole()) >= ROLE_RANK.admin;
+
+    try {
+      await apiFetch("/v1/workspaces/" + ws + "/secrets/" + envName, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          key: key,
+          value: value,
+          is_secret: isSecret,
+          scope: scope,
+          admin_only: adminOnly,
+        }),
+      });
+      el("sec-key-input").value = "";
+      el("sec-val-input").value = "";
+      status.textContent = "Saved encrypted variable " + key + ".";
+      status.hidden = false;
+      await loadConnectionsAndVars();
+    } catch (err) {
+      status.textContent = "Save failed: " + err.message;
+      status.hidden = false;
+    }
+  }
+
+  async function deleteSecretVar(v) {
+    if (!state.workspace || !v || !v.key) {
+      return;
+    }
+    const status = el("secret-form-status");
+    const ws = encodeURIComponent(state.workspace);
+    const envName = encodeURIComponent(getEnvName());
+    const key = encodeURIComponent(v.key);
+    const qs = "?scope=" + encodeURIComponent(v.scope || "shared") + "&version=" + encodeURIComponent(String(v.version || 0));
+    try {
+      await apiFetch("/v1/workspaces/" + ws + "/secrets/" + envName + "/" + key + qs, {
+        method: "DELETE",
+      });
+      status.textContent = "Deleted " + v.key + ".";
+      status.hidden = false;
+      await loadConnectionsAndVars();
+    } catch (err) {
+      status.textContent = "Delete failed: " + err.message;
+      status.hidden = false;
+    }
+  }
+
+  function openPATModal() {
+    setError("pat-modal-error", "");
+    el("pat-minted-result").hidden = true;
+    el("pat-minted-value").textContent = "";
+    state.lastMintedPAT = null;
+
+    const envName = getEnvName();
+    el("pat-env-input").value = envName;
+    el("pat-name-input").value = "cli-" + envName;
+
+    const sel = el("pat-role-select");
+    clearNode(sel);
+    const activeRole = resolveActiveEnvRole() || "runner";
+    const activeRank = roleRank(activeRole);
+    ["viewer", "runner", "editor", "admin", "owner"].forEach(function (r) {
+      if (roleRank(r) <= activeRank) {
+        const opt = document.createElement("option");
+        opt.value = r;
+        opt.textContent = r;
+        if (r === minRole(activeRole, "runner") && r === "runner") {
+          opt.selected = true;
+        }
+        sel.appendChild(opt);
+      }
+    });
+    if (activeRole === "runner") {
+      sel.value = "runner";
+    }
+    el("pat-modal").hidden = false;
+  }
+
+  function closePATModal() {
+    el("pat-modal").hidden = true;
+    el("pat-minted-value").textContent = "";
+    state.lastMintedPAT = null;
+  }
+
+  async function mintPAT(e) {
+    e.preventDefault();
+    setError("pat-modal-error", "");
+    if (!state.workspace) {
+      return;
+    }
+    const envName = el("pat-env-input").value.trim() || getEnvName();
+    const role = el("pat-role-select").value || "runner";
+    const expiresIn = el("pat-expiry-select").value || "168h";
+    const name = el("pat-name-input").value.trim();
+    const envRoles = {};
+    envRoles[envName] = role;
+
+    try {
+      const res = await apiFetch("/v1/tokens", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          workspace_id: state.workspace,
+          name: name,
+          env_roles: envRoles,
+          expires_in: expiresIn,
+        }),
+      });
+      if (!res || !res.token) {
+        throw new Error("Server returned no token");
+      }
+      state.lastMintedPAT = {
+        id: res.record ? res.record.id : "",
+        token: res.token,
+      };
+      el("pat-minted-value").textContent = res.token;
+      el("pat-revoke-btn").disabled = !state.lastMintedPAT.id;
+      el("pat-minted-result").hidden = false;
+    } catch (err) {
+      setError("pat-modal-error", err.message);
+    }
+  }
+
+  async function revokeLastMintedPAT() {
+    if (!state.lastMintedPAT || !state.lastMintedPAT.id) {
+      return;
+    }
+    setError("pat-modal-error", "");
+    try {
+      await apiFetch("/v1/tokens/" + encodeURIComponent(state.lastMintedPAT.id), {
+        method: "DELETE",
+      });
+      el("pat-minted-value").textContent = "(revoked)";
+      el("pat-revoke-btn").disabled = true;
+      state.lastMintedPAT = null;
+    } catch (err) {
+      setError("pat-modal-error", err.message);
     }
   }
 
@@ -658,6 +1084,40 @@
     }
   }
 
+  function stepRequestSelection(delta) {
+    const items = visibleFlatRequests();
+    if (items.length === 0) {
+      return;
+    }
+    let idx = -1;
+    if (state.selected) {
+      idx = items.findIndex(function (it) { return it.col === state.selected.col && it.req === state.selected.req; });
+    }
+    let nextIdx = idx + delta;
+    if (nextIdx < 0) {
+      nextIdx = 0;
+    }
+    if (nextIdx >= items.length) {
+      nextIdx = items.length - 1;
+    }
+    const chosen = items[nextIdx];
+    selectRequest(chosen.col, chosen.req);
+  }
+
+  function isEditableTarget(target) {
+    if (!target || !target.tagName) {
+      return false;
+    }
+    const tag = target.tagName.toLowerCase();
+    return tag === "input" || tag === "textarea" || tag === "select" || target.isContentEditable;
+  }
+
+  function copyText(text) {
+    if (navigator.clipboard && text) {
+      navigator.clipboard.writeText(text).catch(function () {});
+    }
+  }
+
   function wireEvents() {
     el("tab-password-btn").addEventListener("click", function () {
       el("tab-password-btn").classList.add("active");
@@ -676,7 +1136,7 @@
       e.preventDefault();
       setError("auth-error", "");
       try {
-        const res = await apiFetch("/v1/auth/login", {
+        await apiFetch("/v1/auth/session", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -684,13 +1144,9 @@
             password: el("login-password").value,
           }),
         });
-        if (!res || !res.access_token) {
-          throw new Error("Server returned no access token");
-        }
-        state.token = res.access_token;
-        sessionStorage.setItem(TOKEN_KEY, state.token);
+        state.memToken = "";
         el("login-password").value = "";
-        await bootstrapSession();
+        await bootstrapSession(true);
       } catch (err) {
         setError("auth-error", err.message);
       }
@@ -703,38 +1159,24 @@
       if (!pat) {
         return;
       }
-      state.token = pat;
-      sessionStorage.setItem(TOKEN_KEY, state.token);
+      state.memToken = pat;
       el("login-pat").value = "";
-      await bootstrapSession();
+      await bootstrapSession(true);
     });
 
-    el("oidc-login-btn").addEventListener("click", async function () {
+    el("oidc-login-btn").addEventListener("click", function () {
+      window.location.assign("/v1/auth/oidc/login?flow=browser");
+    });
+
+    el("signout-btn").addEventListener("click", async function () {
       try {
-        const res = await apiFetch("/v1/auth/oidc/login?mode=json", {
-          headers: { "Accept": "application/json" },
-        });
-        const hint = el("oidc-hint");
-        clearNode(hint);
-        if (res && res.authorization_url) {
-          const link = document.createElement("a");
-          link.href = res.authorization_url;
-          link.target = "_blank";
-          link.rel = "noopener noreferrer";
-          link.textContent = "Open IdP login -> paste returned access_token into Personal Access Token tab";
-          hint.appendChild(link);
-          hint.hidden = false;
-        }
-      } catch (err) {
-        setError("auth-error", err.message);
-      }
-    });
-
-    el("signout-btn").addEventListener("click", function () {
-      sessionStorage.removeItem(TOKEN_KEY);
-      state.token = "";
+        await apiFetch("/v1/auth/logout", { method: "POST" });
+      } catch (_e) {}
+      state.memToken = "";
       state.me = null;
       state.selected = null;
+      state.selectedDetail = null;
+      closePATModal();
       showAuth("");
     });
 
@@ -743,11 +1185,13 @@
       sessionStorage.setItem(WS_KEY, state.workspace);
       state.selected = null;
       syncEnvSuggestions();
+      applyRolePermissionsUI();
       await loadActiveWorkspaceData();
     });
 
     el("env-input").addEventListener("change", function () {
       getEnvName();
+      applyRolePermissionsUI();
       if (state.activeTab === "connections") {
         loadConnectionsAndVars();
       }
@@ -775,18 +1219,80 @@
     el("refresh-collections-btn").addEventListener("click", loadCollections);
     el("run-buffered-btn").addEventListener("click", function () { runSingle(false); });
     el("run-stream-btn").addEventListener("click", function () { runSingle(true); });
+    el("cancel-run-btn").addEventListener("click", function () {
+      if (state.activeAbort) {
+        state.activeAbort.abort();
+      }
+    });
+    el("mode-parsed-btn").addEventListener("click", function () { setStreamViewMode("parsed"); });
+    el("mode-raw-btn").addEventListener("click", function () { setStreamViewMode("raw"); });
     el("run-all-btn").addEventListener("click", runBatch);
     el("refresh-conns-btn").addEventListener("click", loadConnectionsAndVars);
     el("refresh-vars-btn").addEventListener("click", loadConnectionsAndVars);
+    el("secret-setter-form").addEventListener("submit", saveSecretVar);
     el("refresh-audit-btn").addEventListener("click", loadAudit);
+    el("pat-mint-btn").addEventListener("click", openPATModal);
+    el("pat-modal-close").addEventListener("click", closePATModal);
+    el("pat-mint-form").addEventListener("submit", mintPAT);
+    el("pat-revoke-btn").addEventListener("click", revokeLastMintedPAT);
+    el("pat-copy-btn").addEventListener("click", function () {
+      if (state.lastMintedPAT && state.lastMintedPAT.token) {
+        copyText(state.lastMintedPAT.token);
+      }
+    });
+    el("pat-copy-cli-btn").addEventListener("click", function () {
+      if (state.lastMintedPAT && state.lastMintedPAT.token) {
+        copyText("httli login --token " + state.lastMintedPAT.token);
+      }
+    });
     el("copy-body-btn").addEventListener("click", function () {
-      if (navigator.clipboard && state.lastBodyText) {
-        navigator.clipboard.writeText(state.lastBodyText).catch(function () {});
+      copyText(activeDisplayedBody());
+    });
+    el("copy-httli-btn").addEventListener("click", function () {
+      copyText(buildHttliSnippet());
+    });
+    el("copy-curl-btn").addEventListener("click", function () {
+      copyText(buildCurlSnippet());
+    });
+
+    document.addEventListener("keydown", function (e) {
+      if (!state.me || el("workbench-view").hidden) {
+        return;
+      }
+      if (e.key === "Escape") {
+        if (!el("pat-modal").hidden) {
+          closePATModal();
+          return;
+        }
+        if (state.activeAbort) {
+          state.activeAbort.abort();
+        }
+        return;
+      }
+      if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+        if (state.selected) {
+          e.preventDefault();
+          runSingle(Boolean(state.selectedDetail && state.selectedDetail.stream));
+        }
+        return;
+      }
+      if (isEditableTarget(e.target)) {
+        return;
+      }
+      if (e.key === "/") {
+        e.preventDefault();
+        el("collection-filter").focus();
+      } else if (e.key === "j" || e.key === "ArrowDown") {
+        e.preventDefault();
+        stepRequestSelection(1);
+      } else if (e.key === "k" || e.key === "ArrowUp") {
+        e.preventDefault();
+        stepRequestSelection(-1);
       }
     });
   }
 
   wireEvents();
   checkHealth();
-  bootstrapSession();
+  bootstrapSession(false);
 })();
