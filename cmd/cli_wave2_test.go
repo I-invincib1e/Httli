@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -846,6 +847,7 @@ func TestCLI_CollectionRunAllRemote(t *testing.T) {
 	workDir, tmpRoot := setupCLIWorkspace(t)
 	_ = workDir
 
+	var mu sync.Mutex
 	var gotAuth, gotPath string
 	var gotReq struct {
 		Prefix   string `json:"prefix"`
@@ -855,17 +857,27 @@ func TestCLI_CollectionRunAllRemote(t *testing.T) {
 	srvStatus := http.StatusOK
 
 	mockSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var req struct {
+			Prefix   string `json:"prefix"`
+			EnvName  string `json:"env_name"`
+			FailFast bool   `json:"fail_fast"`
+		}
+		_ = json.Unmarshal(raw, &req)
+
+		mu.Lock()
 		gotAuth = r.Header.Get("Authorization")
 		gotPath = r.URL.Path
-		raw, _ := io.ReadAll(r.Body)
-		_ = json.Unmarshal(raw, &gotReq)
+		gotReq = req
+		status := srvStatus
+		mu.Unlock()
 
 		w.Header().Set("Content-Type", "application/json")
-		if srvStatus == 500 {
+		if status == 500 {
 			_ = json.NewEncoder(w).Encode(domain.RunAllResult{
 				WorkspaceID:      "ws_acme",
-				EnvName:          gotReq.EnvName,
-				StoppedOnFailure: gotReq.FailFast,
+				EnvName:          req.EnvName,
+				StoppedOnFailure: req.FailFast,
 				Total:            2,
 				Passed:           1,
 				Failed:           1,
@@ -879,7 +891,7 @@ func TestCLI_CollectionRunAllRemote(t *testing.T) {
 		}
 		_ = json.NewEncoder(w).Encode(domain.RunAllResult{
 			WorkspaceID: "ws_acme",
-			EnvName:     gotReq.EnvName,
+			EnvName:     req.EnvName,
 			Total:       2,
 			Passed:      2,
 			Failed:      0,
@@ -909,8 +921,11 @@ func TestCLI_CollectionRunAllRemote(t *testing.T) {
 	if okRes.ExitCode != 0 {
 		t.Fatalf("expected exit 0 from col run-all --remote, got %d stderr=%s stdout=%s", okRes.ExitCode, okRes.Stderr, okRes.Stdout)
 	}
-	if gotAuth != "Bearer pat_secret_1" || gotPath != "/v1/workspaces/acme/run-all" || gotReq.Prefix != "wf/" || gotReq.EnvName != "prod" || !gotReq.FailFast {
-		t.Fatalf("unexpected remote run-all request: auth=%q path=%q req=%+v", gotAuth, gotPath, gotReq)
+	mu.Lock()
+	auth, path, req := gotAuth, gotPath, gotReq
+	mu.Unlock()
+	if auth != "Bearer pat_secret_1" || path != "/v1/workspaces/acme/run-all" || req.Prefix != "wf/" || req.EnvName != "prod" || !req.FailFast {
+		t.Fatalf("unexpected remote run-all request: auth=%q path=%q req=%+v", auth, path, req)
 	}
 	var parsed []domain.RunAllStepResult
 	if err := json.Unmarshal([]byte(okRes.Stdout), &parsed); err != nil || len(parsed) != 2 {
@@ -918,7 +933,9 @@ func TestCLI_CollectionRunAllRemote(t *testing.T) {
 	}
 
 	// 3. --fail returns exit 22 on remote HTTP >= 400.
+	mu.Lock()
 	srvStatus = 500
+	mu.Unlock()
 	failRes := runCLI(t, workDir, tmpRoot, nil,
 		"col", "run-all", "wf/", "--remote", "--server", mockSrv.URL, "--token", "pat_secret_1",
 		"--remote-workspace", "acme", "-e", "prod", "--fail-fast", "--fail",
