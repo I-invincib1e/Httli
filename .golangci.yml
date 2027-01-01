@@ -1,0 +1,62 @@
+run:
+  timeout: 5m
+
+linters:
+  enable:
+    - bodyclose
+    - errcheck
+    - nilerr
+    - exhaustive
+    - forbidigo
+
+linters-settings:
+  exhaustive:
+    default-signifies-exhaustive: true
+  errcheck:
+    exclude-functions:
+      - fmt.Fprint
+      - fmt.Fprintf
+      - fmt.Fprintln
+      - fmt.Print
+      - fmt.Printf
+      - fmt.Println
+      - (io.Closer).Close
+      - (io.ReadCloser).Close
+      - (*os.File).Close
+      - (*compress/gzip.Reader).Close
+      - (*github.com/I-invincib1e/httli/internal/store.BoltStore).Close
+      - (*github.com/I-invincib1e/httli/internal/store.AuditLogger).Close
+      - (*github.com/I-invincib1e/httli/internal/output.StreamRenderer).Close
+      - (net/http.ResponseWriter).Write
+      - (*bytes.Buffer).Write
+      - (*bytes.Buffer).WriteByte
+      - (*bytes.Buffer).WriteString
+      - (*strings.Builder).Write
+      - (*strings.Builder).WriteByte
+      - (*strings.Builder).WriteString
+      - os.Remove
+      - os.RemoveAll
+  forbidigo:
+    forbid:
+      - p: '^http\.(DefaultClient|Get|Post|PostForm|Head)$'
+        msg: "use client.SafeClientBuilder or TransportPool instead of default net/http globals"
+      - p: '^net\.(Dial|DialContext|DialTimeout)$'
+        msg: "outbound dials must pass through internal/netguard SSRF controls"
+      - p: '^os\.(Setenv|Unsetenv)$'
+        msg: "never mutate process environment globals; use runtime.EnvScope"
+
+issues:
+  exclude-rules:
+    - path: '_test\.go$'
+      linters:
+        - forbidigo
+        - errcheck
+        - bodyclose
+    - path: '^internal/netguard/'
+      linters:
+        - forbidigo
+      text: "net\\.Dial"
+    - path: '^internal/config/env\.go$'
+      linters:
+        - forbidigo
+      text: "os\\.(Setenv|Unsetenv)"

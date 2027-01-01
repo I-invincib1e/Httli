@@ -524,23 +524,20 @@ func (s *BoltStore) CreateWorkspace(ctx context.Context, w domain.Workspace) err
 		w.KEKVersion = vlt.KEKVersion()
 	}
 	if len(w.WrappedDEK) == 0 {
-		dek, err := vlt.GenerateDEK()
-		if err != nil {
-			return err
-		}
-		defer wipeBytes(dek)
-		wrapped, err := vlt.WrapDEK(w.ID, dek, w.KEKVersion)
-		if err != nil {
+		var wrapped []byte
+		if err := vlt.WithNewDEK(func(dek *[MasterKeySize]byte) error {
+			var wErr error
+			wrapped, wErr = vlt.WrapDEK(w.ID, dek[:], w.KEKVersion)
+			return wErr
+		}); err != nil {
 			return err
 		}
 		w.WrappedDEK = wrapped
 	} else {
 		// Validate caller-provided wrapped DEK can actually be unwrapped with our master KEK.
-		dek, err := vlt.UnwrapDEK(w.ID, w.WrappedDEK, w.KEKVersion)
-		if err != nil {
+		if err := vlt.WithDEK(w.ID, w.WrappedDEK, w.KEKVersion, func(*[MasterKeySize]byte) error { return nil }); err != nil {
 			return err
 		}
-		wipeBytes(dek)
 	}
 
 	now := time.Now().UTC()
@@ -766,18 +763,23 @@ func (s *BoltStore) RotateKEK(ctx context.Context, newMasterKey []byte) (int, er
 				if curVer < 1 {
 					curVer = oldVault.KEKVersion()
 				}
-				dek, uErr := oldVault.UnwrapDEK(sw.ID, sw.WrappedDEK, curVer)
-				if uErr != nil {
-					return fmt.Errorf("unwrap dek for workspace %s: %w", sw.ID, uErr)
-				}
 				nextVer := curVer + 1
 				if nextVer < 2 {
 					nextVer = 2
 				}
-				rewrapped, wErr := newVault.WrapDEKWithVersion(sw.ID, dek, nextVer)
-				wipeBytes(dek)
-				if wErr != nil {
-					return fmt.Errorf("rewrap dek for workspace %s: %w", sw.ID, wErr)
+				var rewrapped []byte
+				if uErr := oldVault.WithDEK(sw.ID, sw.WrappedDEK, curVer, func(dek *[MasterKeySize]byte) error {
+					var wErr error
+					rewrapped, wErr = newVault.WrapDEKWithVersion(sw.ID, dek[:], nextVer)
+					if wErr != nil {
+						return fmt.Errorf("rewrap dek for workspace %s: %w", sw.ID, wErr)
+					}
+					return nil
+				}); uErr != nil {
+					if strings.HasPrefix(uErr.Error(), "rewrap dek") {
+						return uErr
+					}
+					return fmt.Errorf("unwrap dek for workspace %s: %w", sw.ID, uErr)
 				}
 
 				sw.WrappedDEK = rewrapped

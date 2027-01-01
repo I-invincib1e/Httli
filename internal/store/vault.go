@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 
@@ -161,13 +162,21 @@ func (v *Vault) DeriveSubkey(purpose string) ([]byte, error) {
 	return mac.Sum(nil), nil
 }
 
-// GenerateDEK creates a new random 256-bit workspace data-encryption key.
-func (v *Vault) GenerateDEK() ([]byte, error) {
-	dek := make([]byte, MasterKeySize)
-	if _, err := io.ReadFull(rand.Reader, dek); err != nil {
-		return nil, fmt.Errorf("generate dek: %w", err)
+// WithNewDEK generates an ephemeral 256-bit workspace DEK inside a fixed stack/heap array,
+// invokes fn, and zeroes the DEK bytes before returning.
+func (v *Vault) WithNewDEK(fn func(dek *[MasterKeySize]byte) error) error {
+	if fn == nil {
+		return fmt.Errorf("%w: DEK callback is required", domain.ErrValidation)
 	}
-	return dek, nil
+	var dek [MasterKeySize]byte
+	defer func() {
+		wipeBytes(dek[:])
+		runtime.KeepAlive(&dek)
+	}()
+	if _, err := io.ReadFull(rand.Reader, dek[:]); err != nil {
+		return fmt.Errorf("generate dek: %w", err)
+	}
+	return fn(&dek)
 }
 
 // WrapDEK encrypts a workspace DEK using the master KEK with AAD bound to workspaceID and kekVersion.
@@ -207,32 +216,45 @@ func (v *Vault) WrapDEKWithVersion(workspaceID string, dek []byte, kekVersion in
 	return out, nil
 }
 
-// UnwrapDEK decrypts a workspace's wrapped DEK using the master KEK and verifies its workspace/version AAD.
-func (v *Vault) UnwrapDEK(workspaceID string, wrappedDEK []byte, kekVersion int) ([]byte, error) {
+// WithDEK decrypts a workspace's wrapped DEK directly into a fixed array, invokes fn with a
+// borrow-scoped pointer to that DEK, and unconditionally zeroes the array on return.
+func (v *Vault) WithDEK(workspaceID string, wrappedDEK []byte, kekVersion int, fn func(dek *[MasterKeySize]byte) error) error {
 	if v == nil || v.masterAEAD == nil {
-		return nil, ErrInvalidMasterKey
+		return ErrInvalidMasterKey
+	}
+	if fn == nil {
+		return fmt.Errorf("%w: DEK callback is required", domain.ErrValidation)
 	}
 	if strings.TrimSpace(workspaceID) == "" {
-		return nil, fmt.Errorf("%w: workspace_id is required", domain.ErrValidation)
+		return fmt.Errorf("%w: workspace_id is required", domain.ErrValidation)
 	}
 	if kekVersion < 1 {
 		kekVersion = v.kekVersion
 	}
 	if len(wrappedDEK) <= chacha20poly1305.NonceSizeX {
-		return nil, fmt.Errorf("%w: malformed wrapped DEK", ErrDecryptionFailed)
+		return fmt.Errorf("%w: malformed wrapped DEK", ErrDecryptionFailed)
 	}
 
 	nonce := wrappedDEK[:chacha20poly1305.NonceSizeX]
 	ct := wrappedDEK[chacha20poly1305.NonceSizeX:]
-	dek, err := v.masterAEAD.Open(nil, nonce, ct, dekWrapAAD(workspaceID, kekVersion))
+
+	var dek [MasterKeySize]byte
+	var opened []byte
+	defer func() {
+		wipeBytes(opened)
+		wipeBytes(dek[:])
+		runtime.KeepAlive(&dek)
+	}()
+
+	var err error
+	opened, err = v.masterAEAD.Open(dek[:0], nonce, ct, dekWrapAAD(workspaceID, kekVersion))
 	if err != nil {
-		return nil, fmt.Errorf("%w: unwrap DEK: %v", ErrDecryptionFailed, err)
+		return fmt.Errorf("%w: unwrap DEK: %v", ErrDecryptionFailed, err)
 	}
-	if len(dek) != MasterKeySize {
-		wipeBytes(dek)
-		return nil, fmt.Errorf("%w: unwrapped DEK invalid size", ErrDecryptionFailed)
+	if len(opened) != MasterKeySize {
+		return fmt.Errorf("%w: unwrapped DEK invalid size", ErrDecryptionFailed)
 	}
-	return dek, nil
+	return fn(&dek)
 }
 
 // SecretAAD builds the strict XChaCha20-Poly1305 AAD binding ciphertext to its exact slot.
@@ -292,14 +314,12 @@ func (v *Vault) EncryptEnvVar(ws domain.Workspace, rec domain.EnvVarRecord) (dom
 	if kekVer < 1 {
 		kekVer = v.kekVersion
 	}
-	dek, err := v.UnwrapDEK(ws.ID, ws.WrappedDEK, kekVer)
-	if err != nil {
-		return domain.EnvVarRecord{}, err
-	}
-	defer wipeBytes(dek)
-
-	ct, nonce, err := EncryptWithDEK(dek, out.WorkspaceID, out.Scope, out.OwnerUserID, out.EnvName, out.Key, out.PlainValue)
-	if err != nil {
+	var ct, nonce []byte
+	if err := v.WithDEK(ws.ID, ws.WrappedDEK, kekVer, func(dek *[MasterKeySize]byte) error {
+		var eErr error
+		ct, nonce, eErr = EncryptWithDEK(dek[:], out.WorkspaceID, out.Scope, out.OwnerUserID, out.EnvName, out.Key, out.PlainValue)
+		return eErr
+	}); err != nil {
 		return domain.EnvVarRecord{}, err
 	}
 	out.Ciphertext = ct
@@ -324,14 +344,12 @@ func (v *Vault) DecryptEnvVar(ws domain.Workspace, rec domain.EnvVarRecord) (dom
 	if kekVer < 1 {
 		kekVer = v.kekVersion
 	}
-	dek, err := v.UnwrapDEK(ws.ID, ws.WrappedDEK, kekVer)
-	if err != nil {
-		return domain.EnvVarRecord{}, err
-	}
-	defer wipeBytes(dek)
-
-	pt, err := DecryptWithDEK(dek, out.WorkspaceID, out.Scope, out.OwnerUserID, out.EnvName, out.Key, out.Ciphertext, out.Nonce)
-	if err != nil {
+	var pt string
+	if err := v.WithDEK(ws.ID, ws.WrappedDEK, kekVer, func(dek *[MasterKeySize]byte) error {
+		var dErr error
+		pt, dErr = DecryptWithDEK(dek[:], out.WorkspaceID, out.Scope, out.OwnerUserID, out.EnvName, out.Key, out.Ciphertext, out.Nonce)
+		return dErr
+	}); err != nil {
 		return domain.EnvVarRecord{}, err
 	}
 	out.PlainValue = pt
@@ -391,7 +409,5 @@ func isHexString(s string) bool {
 }
 
 func wipeBytes(b []byte) {
-	for i := range b {
-		b[i] = 0
-	}
+	clear(b)
 }

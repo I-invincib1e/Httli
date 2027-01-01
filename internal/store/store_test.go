@@ -133,32 +133,52 @@ func TestEnvelopeEncryptionAndAADTampering(t *testing.T) {
 		t.Fatalf("NewVault: %v", err)
 	}
 
-	dek1, err := v.GenerateDEK()
-	if err != nil {
-		t.Fatalf("GenerateDEK: %v", err)
+	var wrapped1 []byte
+	var capturedDEK *[MasterKeySize]byte
+	if err := v.WithNewDEK(func(dek *[MasterKeySize]byte) error {
+		capturedDEK = dek
+		var wErr error
+		wrapped1, wErr = v.WrapDEK("ws1", dek[:], 1)
+		return wErr
+	}); err != nil {
+		t.Fatalf("WithNewDEK/WrapDEK: %v", err)
 	}
-	wrapped1, err := v.WrapDEK("ws1", dek1, 1)
-	if err != nil {
-		t.Fatalf("WrapDEK: %v", err)
+	for _, b := range capturedDEK {
+		if b != 0 {
+			t.Fatalf("expected WithNewDEK to zero buffer on return")
+		}
 	}
 	ws1 := domain.Workspace{ID: "ws1", Slug: "ws1", Name: "WS1", WrappedDEK: wrapped1, KEKVersion: 1}
 
+	var unwrappedRef *[MasterKeySize]byte
+	if err := v.WithDEK("ws1", wrapped1, 1, func(dek *[MasterKeySize]byte) error {
+		unwrappedRef = dek
+		return nil
+	}); err != nil {
+		t.Fatalf("valid WithDEK failed: %v", err)
+	}
+	for _, b := range unwrappedRef {
+		if b != 0 {
+			t.Fatalf("expected WithDEK to zero buffer on return")
+		}
+	}
+
 	// Wrong workspace ID fails DEK unwrap.
-	if _, err := v.UnwrapDEK("ws2", wrapped1, 1); !errors.Is(err, ErrDecryptionFailed) {
+	if err := v.WithDEK("ws2", wrapped1, 1, func(*[MasterKeySize]byte) error { return nil }); !errors.Is(err, ErrDecryptionFailed) {
 		t.Fatalf("expected ErrDecryptionFailed on wrong workspace DEK unwrap, got %v", err)
 	}
 	// Wrong KEK version fails DEK unwrap.
-	if _, err := v.UnwrapDEK("ws1", wrapped1, 2); !errors.Is(err, ErrDecryptionFailed) {
+	if err := v.WithDEK("ws1", wrapped1, 2, func(*[MasterKeySize]byte) error { return nil }); !errors.Is(err, ErrDecryptionFailed) {
 		t.Fatalf("expected ErrDecryptionFailed on wrong kek version DEK unwrap, got %v", err)
 	}
 
-	dek2, err := v.GenerateDEK()
-	if err != nil {
-		t.Fatalf("GenerateDEK 2: %v", err)
-	}
-	wrapped2, err := v.WrapDEK("ws2", dek2, 1)
-	if err != nil {
-		t.Fatalf("WrapDEK 2: %v", err)
+	var wrapped2 []byte
+	if err := v.WithNewDEK(func(dek *[MasterKeySize]byte) error {
+		var wErr error
+		wrapped2, wErr = v.WrapDEK("ws2", dek[:], 1)
+		return wErr
+	}); err != nil {
+		t.Fatalf("WithNewDEK/WrapDEK 2: %v", err)
 	}
 	ws2 := domain.Workspace{ID: "ws2", Slug: "ws2", Name: "WS2", WrappedDEK: wrapped2, KEKVersion: 1}
 

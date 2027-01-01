@@ -26,6 +26,7 @@ import (
 	"github.com/I-invincib1e/httli/internal/config"
 	"github.com/I-invincib1e/httli/internal/conn"
 	"github.com/I-invincib1e/httli/internal/domain"
+	"github.com/I-invincib1e/httli/internal/redact"
 	"github.com/I-invincib1e/httli/internal/store"
 )
 
@@ -45,6 +46,7 @@ const (
 	defaultAuthRateWindow  = 1 * time.Minute
 	defaultMaxRateLimitIPs = 4096
 	oidcStateCookieName    = "httli_oidc_state"
+	sessionCookieName      = "httli_session"
 )
 
 // Config configures a Server with explicitly injected dependencies.
@@ -62,8 +64,9 @@ type Config struct {
 	AuthRateLimit     int // 0 uses default (20); <0 disables per-IP auth rate limiting
 	AuthRateWindow    time.Duration
 	MaxRateLimitIPs   int
-	DisableWebUI      bool
-	Now               func() time.Time
+	DisableWebUI       bool
+	ForceSecureCookies bool
+	Now                func() time.Time
 }
 
 // EnvConfig configures NewServerFromEnv for httli serve startup.
@@ -82,7 +85,8 @@ type EnvConfig struct {
 	AuthRateLimit     int
 	AuthRateWindow    time.Duration
 	MaxRateLimitIPs   int
-	DisableWebUI      bool
+	DisableWebUI       bool
+	ForceSecureCookies bool
 }
 
 // Server serves the /v1 HTTP and SSE API and optional embedded Workbench UI.
@@ -97,8 +101,9 @@ type Server struct {
 	bodyReadTimeout   time.Duration
 	tlsCertFile       string
 	tlsKeyFile        string
-	disableWebUI      bool
-	authLimiter       *ipRateLimiter
+	disableWebUI       bool
+	forceSecureCookies bool
+	authLimiter        *ipRateLimiter
 	now               func() time.Time
 	closer            io.Closer
 }
@@ -168,8 +173,9 @@ func NewServer(cfg Config) (*Server, error) {
 		bodyReadTimeout:   readTimeout,
 		tlsCertFile:       certFile,
 		tlsKeyFile:        keyFile,
-		disableWebUI:      cfg.DisableWebUI,
-		authLimiter:       limiter,
+		disableWebUI:       cfg.DisableWebUI,
+		forceSecureCookies: cfg.ForceSecureCookies,
+		authLimiter:        limiter,
 		now:               nowFn,
 	}, nil
 }
@@ -244,7 +250,8 @@ func NewServerFromEnv(cfg EnvConfig) (*Server, error) {
 		AuthRateLimit:     cfg.AuthRateLimit,
 		AuthRateWindow:    cfg.AuthRateWindow,
 		MaxRateLimitIPs:   cfg.MaxRateLimitIPs,
-		DisableWebUI:      cfg.DisableWebUI,
+		DisableWebUI:       cfg.DisableWebUI,
+		ForceSecureCookies: cfg.ForceSecureCookies,
 	})
 	if err != nil {
 		_ = boltStore.Close()
@@ -371,6 +378,22 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.handleLogin(w, r)
+		return
+
+	case "/v1/auth/session":
+		if r.Method != http.MethodPost {
+			s.methodNotAllowed(w, http.MethodPost)
+			return
+		}
+		s.handleCreateSession(w, r)
+		return
+
+	case "/v1/auth/logout":
+		if r.Method != http.MethodPost {
+			s.methodNotAllowed(w, http.MethodPost)
+			return
+		}
+		s.handleLogout(w, r)
 		return
 
 	case "/v1/auth/me":
@@ -675,6 +698,95 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	s.writeJSONRaw(w, http.StatusOK, res)
 }
 
+func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
+	if !s.allowAuthRequest(w, r, "auth.session") {
+		return
+	}
+	if strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")) != "" {
+		if err := validateSameOriginCSRF(r); err != nil {
+			s.writeError(w, http.StatusForbidden, "policy_violation", err.Error())
+			return
+		}
+	}
+	var req loginRequest
+	if err := s.decodeJSONBody(w, r, &req); err != nil {
+		s.writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+
+	res, err := s.auth.LoginPassword(r.Context(), req.Username, req.Password)
+	if err != nil {
+		status, code := mapDomainError(err)
+		if status == http.StatusTooManyRequests {
+			w.Header().Set("Retry-After", "1")
+		}
+		s.emitAudit(r.Context(), domain.AuditEvent{
+			Action:     "auth.session",
+			TargetType: "user",
+			TargetID:   strings.TrimSpace(req.Username),
+			StatusCode: status,
+			RemoteIP:   s.clientIP(r),
+			Outcome:    "denied",
+		})
+		s.writeError(w, status, code, s.scrubErrMsg(err))
+		return
+	}
+
+	sealed, err := s.auth.SealSessionCookie(res.AccessToken, res.ExpiresAt)
+	if err != nil {
+		s.writeError(w, http.StatusInternalServerError, "internal_error", "failed to create session cookie")
+		return
+	}
+	maxAge := int(res.ExpiresAt.Sub(s.now()).Seconds())
+	if maxAge < 0 {
+		maxAge = 0
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    sealed,
+		Path:     "/",
+		HttpOnly: true,
+		Secure:   s.isHTTPS(r),
+		SameSite: http.SameSiteLaxMode,
+		Expires:  res.ExpiresAt,
+		MaxAge:   maxAge,
+	})
+
+	s.emitAudit(r.Context(), domain.AuditEvent{
+		ActorUserID: res.User.ID,
+		Action:      "auth.session",
+		TargetType:  "user",
+		TargetID:    res.User.ID,
+		StatusCode:  http.StatusOK,
+		RemoteIP:    s.clientIP(r),
+		Outcome:     "success",
+	})
+	s.writeJSON(w, http.StatusOK, map[string]interface{}{
+		"user":       toUserSummary(res.User),
+		"expires_at": res.ExpiresAt,
+	})
+}
+
+func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
+	if c, err := r.Cookie(sessionCookieName); err == nil && strings.TrimSpace(c.Value) != "" {
+		if csrfErr := validateSameOriginCSRF(r); csrfErr != nil {
+			s.writeError(w, http.StatusForbidden, "policy_violation", csrfErr.Error())
+			return
+		}
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    "",
+		Path:     "/",
+		HttpOnly: true,
+		Secure:   s.isHTTPS(r),
+		SameSite: http.SameSiteLaxMode,
+		Expires:  time.Unix(0, 0).UTC(),
+		MaxAge:   -1,
+	})
+	s.writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
 func (s *Server) handleOIDCLogin(w http.ResponseWriter, r *http.Request) {
 	if !s.allowAuthRequest(w, r, "auth.oidc_login") {
 		return
@@ -683,7 +795,11 @@ func (s *Server) handleOIDCLogin(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusNotImplemented, "oidc_disabled", "OIDC is not configured")
 		return
 	}
-	authURL, state, sealedCookie, err := s.auth.StartOIDCLoginForClientWithToken(r.Context(), s.clientIP(r))
+	flow := strings.TrimSpace(strings.ToLower(r.URL.Query().Get("flow")))
+	if flow == "" && (r.URL.Query().Get("mode") == "json" || strings.Contains(strings.ToLower(r.Header.Get("Accept")), "application/json")) {
+		flow = "json"
+	}
+	authURL, state, sealedCookie, err := s.auth.StartOIDCLoginForClientWithFlow(r.Context(), s.clientIP(r), flow)
 	if err != nil {
 		status, code := mapDomainError(err)
 		if status == http.StatusTooManyRequests {
@@ -697,7 +813,7 @@ func (s *Server) handleOIDCLogin(w http.ResponseWriter, r *http.Request) {
 		Value:    sealedCookie,
 		Path:     "/v1/auth/oidc",
 		HttpOnly: true,
-		Secure:   r.TLS != nil || s.TLSEnabled(),
+		Secure:   s.isHTTPS(r),
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   600,
 	})
@@ -727,7 +843,7 @@ func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 			Value:    "",
 			Path:     "/v1/auth/oidc",
 			HttpOnly: true,
-			Secure:   r.TLS != nil || s.TLSEnabled(),
+			Secure:   s.isHTTPS(r),
 			SameSite: http.SameSiteLaxMode,
 			MaxAge:   -1,
 		})
@@ -745,7 +861,7 @@ func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	res, err := s.auth.CompleteOIDCCallbackWithToken(r.Context(), q.Get("code"), q.Get("state"), sealedCookie)
+	res, flow, err := s.auth.CompleteOIDCCallbackWithFlow(r.Context(), q.Get("code"), q.Get("state"), sealedCookie)
 	if err != nil {
 		status, code := mapDomainError(err)
 		s.emitAudit(r.Context(), domain.AuditEvent{
@@ -755,6 +871,40 @@ func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 			Outcome:    "denied",
 		})
 		s.writeError(w, status, code, s.scrubErrMsg(err))
+		return
+	}
+
+	if flow == "browser" {
+		sealed, err := s.auth.SealSessionCookie(res.AccessToken, res.ExpiresAt)
+		if err != nil {
+			s.writeError(w, http.StatusInternalServerError, "internal_error", "failed to seal session cookie")
+			return
+		}
+		maxAge := int(res.ExpiresAt.Sub(s.now()).Seconds())
+		if maxAge < 0 {
+			maxAge = 0
+		}
+		http.SetCookie(w, &http.Cookie{
+			Name:     sessionCookieName,
+			Value:    sealed,
+			Path:     "/",
+			HttpOnly: true,
+			Secure:   s.isHTTPS(r),
+			SameSite: http.SameSiteLaxMode,
+			Expires:  res.ExpiresAt,
+			MaxAge:   maxAge,
+		})
+		s.emitAudit(r.Context(), domain.AuditEvent{
+			ActorUserID: res.User.ID,
+			Action:      "auth.oidc_callback",
+			TargetType:  "user",
+			TargetID:    res.User.ID,
+			StatusCode:  http.StatusFound,
+			RemoteIP:    s.clientIP(r),
+			Outcome:     "success",
+			Summary:     map[string]string{"flow": "browser"},
+		})
+		http.Redirect(w, r, "/ui/", http.StatusFound)
 		return
 	}
 
@@ -779,7 +929,7 @@ type createTokenHTTPRequest struct {
 }
 
 func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
-	id, err := s.auth.AuthenticateBearer(r.Context(), r.Header.Get("Authorization"))
+	id, err := s.authenticateRequest(r)
 	if err != nil {
 		status, code := mapDomainError(err)
 		s.writeError(w, status, code, s.scrubErrMsg(err))
@@ -864,7 +1014,7 @@ type tokenByIDLookup interface {
 }
 
 func (s *Server) handleRevokeToken(w http.ResponseWriter, r *http.Request, tokenID string) {
-	id, err := s.auth.AuthenticateBearer(r.Context(), r.Header.Get("Authorization"))
+	id, err := s.authenticateRequest(r)
 	if err != nil {
 		status, code := mapDomainError(err)
 		s.writeError(w, status, code, s.scrubErrMsg(err))
@@ -948,7 +1098,7 @@ func (s *Server) handleGetSecrets(w http.ResponseWriter, r *http.Request, wsIDOr
 		s.writeError(w, http.StatusBadRequest, "bad_request", "wildcard environment is not valid for secrets")
 		return
 	}
-	id, err := s.auth.AuthenticateBearer(r.Context(), r.Header.Get("Authorization"))
+	id, err := s.authenticateRequest(r)
 	if err != nil {
 		status, code := mapDomainError(err)
 		s.writeError(w, status, code, s.scrubErrMsg(err))
@@ -1038,7 +1188,7 @@ func (s *Server) handleGetSecrets(w http.ResponseWriter, r *http.Request, wsIDOr
 		return
 	}
 
-	revealed := make([]domain.EnvVarRecord, 0, len(visible))
+	revealed := make([]revealedEnvVarResponse, 0, len(visible))
 	for _, v := range visible {
 		if v.AdminOnly && !auth.Allows(actor.Role, auth.PermAdminSecret) {
 			s.emitAudit(r.Context(), domain.AuditEvent{
@@ -1057,6 +1207,7 @@ func (s *Server) handleGetSecrets(w http.ResponseWriter, r *http.Request, wsIDOr
 			s.writeError(w, http.StatusForbidden, "forbidden", "admin role required to reveal admin_only secret")
 			return
 		}
+		plain := v
 		if v.IsSecret {
 			dec, err := s.store.GetEnvVar(r.Context(), ws.ID, envName, v.Scope, v.OwnerUserID, v.Key)
 			if err != nil {
@@ -1064,10 +1215,21 @@ func (s *Server) handleGetSecrets(w http.ResponseWriter, r *http.Request, wsIDOr
 				s.writeError(w, status, code, s.scrubErrMsg(err))
 				return
 			}
-			revealed = append(revealed, *dec)
-		} else {
-			revealed = append(revealed, v)
+			plain = *dec
 		}
+		revealed = append(revealed, revealedEnvVarResponse{
+			WorkspaceID: plain.WorkspaceID,
+			EnvName:     plain.EnvName,
+			Scope:       plain.Scope,
+			OwnerUserID: plain.OwnerUserID,
+			Key:         plain.Key,
+			IsSecret:    plain.IsSecret,
+			AdminOnly:   plain.AdminOnly,
+			Value:       plain.PlainValue,
+			Version:     plain.Version,
+			UpdatedBy:   plain.UpdatedBy,
+			UpdatedAt:   plain.UpdatedAt,
+		})
 	}
 
 	s.emitAudit(r.Context(), domain.AuditEvent{
@@ -1088,6 +1250,20 @@ func (s *Server) handleGetSecrets(w http.ResponseWriter, r *http.Request, wsIDOr
 		"env_name":     envName,
 		"vars":         revealed,
 	})
+}
+
+type revealedEnvVarResponse struct {
+	WorkspaceID string    `json:"workspace_id"`
+	EnvName     string    `json:"env_name"`
+	Scope       string    `json:"scope"`
+	OwnerUserID string    `json:"owner_user_id,omitempty"`
+	Key         string    `json:"key"`
+	IsSecret    bool      `json:"is_secret"`
+	AdminOnly   bool      `json:"admin_only,omitempty"`
+	Value       string    `json:"value,omitempty"`
+	Version     int64     `json:"version"`
+	UpdatedBy   string    `json:"updated_by,omitempty"`
+	UpdatedAt   time.Time `json:"updated_at,omitempty"`
 }
 
 type putSecretItem struct {
@@ -1120,7 +1296,7 @@ func (s *Server) handlePutSecrets(w http.ResponseWriter, r *http.Request, wsIDOr
 		s.writeError(w, http.StatusBadRequest, "bad_request", "wildcard environment is not valid for secrets")
 		return
 	}
-	id, err := s.auth.AuthenticateBearer(r.Context(), r.Header.Get("Authorization"))
+	id, err := s.authenticateRequest(r)
 	if err != nil {
 		status, code := mapDomainError(err)
 		s.writeError(w, status, code, s.scrubErrMsg(err))
@@ -1330,7 +1506,7 @@ func (s *Server) handleDeleteSecret(w http.ResponseWriter, r *http.Request, wsID
 		s.writeError(w, http.StatusBadRequest, "bad_request", "wildcard environment is not valid for secrets")
 		return
 	}
-	id, err := s.auth.AuthenticateBearer(r.Context(), r.Header.Get("Authorization"))
+	id, err := s.authenticateRequest(r)
 	if err != nil {
 		status, code := mapDomainError(err)
 		s.writeError(w, status, code, s.scrubErrMsg(err))
@@ -1531,7 +1707,7 @@ func (r runHTTPRequest) requestsForbiddenServerFlag() bool {
 }
 
 func (s *Server) handleRun(w http.ResponseWriter, r *http.Request, wsIDOrSlug string) {
-	id, err := s.auth.AuthenticateBearer(r.Context(), r.Header.Get("Authorization"))
+	id, err := s.authenticateRequest(r)
 	if err != nil {
 		status, code := mapDomainError(err)
 		s.writeError(w, status, code, s.scrubErrMsg(err))
@@ -1557,26 +1733,12 @@ func (s *Server) handleRun(w http.ResponseWriter, r *http.Request, wsIDOrSlug st
 		return
 	}
 
-	actor, err := s.auth.AuthorizeEnv(r.Context(), id, ws.ID, req.EnvName, auth.PermRun)
-	if err != nil {
-		status, code := mapDomainError(err)
-		s.emitAudit(r.Context(), domain.AuditEvent{
-			WorkspaceID:  ws.ID,
-			EnvName:      req.EnvName,
-			ActorUserID:  id.User.ID,
-			ActorTokenID: actorTokenID(id),
-			Action:       "run.execute",
-			TargetType:   "request",
-			TargetID:     req.CollectionID + "/" + req.RequestID,
-			StatusCode:   status,
-			RemoteIP:     s.clientIP(r),
-			Outcome:      "denied",
-		})
-		s.writeError(w, status, code, s.scrubErrMsg(err))
+	vp, ok := s.authorizeEnvWithAudit(w, r, id, ws.ID, req.EnvName, auth.PermRun, "run.execute", "request", req.CollectionID+"/"+req.RequestID)
+	if !ok {
 		return
 	}
-
-	policy := auth.SecurityPolicyForRole(actor.Role, s.basePolicy)
+	actor := vp.Actor()
+	policy := vp.Policy()
 	if req.hasPrivilegedMutators() && !policy.AllowPrivilegedMutators {
 		s.emitAudit(r.Context(), domain.AuditEvent{
 			WorkspaceID:  ws.ID,
@@ -1668,10 +1830,10 @@ func (s *Server) handleRun(w http.ResponseWriter, r *http.Request, wsIDOrSlug st
 			s.writeError(w, status, code, s.scrubErrMsg(err))
 			return
 		}
-		scrubbed := scrubRunResult(res, s.scrubber)
+		scrubbed := redact.ScrubRunResult(res, s.scrubber)
 		upstreamStatus := 0
-		if scrubbed != nil {
-			upstreamStatus = scrubbed.StatusCode
+		if scrubbed.Value() != nil {
+			upstreamStatus = scrubbed.Value().StatusCode
 		}
 		s.emitAudit(r.Context(), domain.AuditEvent{
 			WorkspaceID:  ws.ID,
@@ -1718,8 +1880,8 @@ func (s *Server) handleRunStream(
 
 	emit := func(chunk domain.StreamChunk) error {
 		startStream()
-		scrubbed := scrubStreamChunk(chunk, s.scrubber)
-		if scrubbed.Type == "summary" {
+		scrubbed := redact.ScrubStreamChunk(chunk, s.scrubber)
+		if scrubbed.Value().Type == "summary" {
 			emittedSummary = true
 		}
 		if err := writeSSEChunk(w, scrubbed); err != nil {
@@ -1751,11 +1913,11 @@ func (s *Server) handleRunStream(
 			s.writeError(w, status, code, s.scrubErrMsg(err))
 			return
 		}
-		_ = writeSSEChunk(w, domain.StreamChunk{
+		_ = writeSSEChunk(w, redact.ScrubStreamChunk(domain.StreamChunk{
 			Type:  "error",
 			Event: "error",
 			Err:   s.scrubErrMsg(err),
-		})
+		}, s.scrubber))
 		if flusher != nil {
 			flusher.Flush()
 		}
@@ -1776,21 +1938,21 @@ func (s *Server) handleRunStream(
 	}
 
 	startStream()
-	scrubbedRes := scrubRunResult(res, s.scrubber)
-	if !emittedSummary && scrubbedRes != nil {
-		_ = writeSSEChunk(w, domain.StreamChunk{
+	scrubbedRes := redact.ScrubRunResult(res, s.scrubber)
+	if !emittedSummary && scrubbedRes.Value() != nil {
+		_ = writeSSEChunk(w, redact.ScrubStreamChunk(domain.StreamChunk{
 			Type:    "summary",
 			Event:   "summary",
-			Summary: scrubbedRes,
-		})
+			Summary: scrubbedRes.Value(),
+		}, s.scrubber))
 		if flusher != nil {
 			flusher.Flush()
 		}
 	}
 
 	upstreamStatus := http.StatusOK
-	if scrubbedRes != nil && scrubbedRes.StatusCode > 0 {
-		upstreamStatus = scrubbedRes.StatusCode
+	if scrubbedRes.Value() != nil && scrubbedRes.Value().StatusCode > 0 {
+		upstreamStatus = scrubbedRes.Value().StatusCode
 	}
 	s.emitAudit(r.Context(), domain.AuditEvent{
 		WorkspaceID:  ws.ID,
@@ -1810,7 +1972,7 @@ func (s *Server) handleRunStream(
 // --- Audit Handler ---
 
 func (s *Server) handleAudit(w http.ResponseWriter, r *http.Request, wsIDOrSlug string) {
-	id, err := s.auth.AuthenticateBearer(r.Context(), r.Header.Get("Authorization"))
+	id, err := s.authenticateRequest(r)
 	if err != nil {
 		status, code := mapDomainError(err)
 		s.writeError(w, status, code, s.scrubErrMsg(err))
@@ -1887,7 +2049,7 @@ func (s *Server) handleAudit(w http.ResponseWriter, r *http.Request, wsIDOrSlug 
 	}
 	if s.scrubber != nil {
 		for i := range events {
-			events[i] = scrubAuditEvent(events[i], s.scrubber)
+			events[i] = redact.ScrubAuditEvent(events[i], s.scrubber).Value()
 		}
 	}
 
@@ -1928,17 +2090,14 @@ func (s *Server) decodeJSONBody(w http.ResponseWriter, r *http.Request, dst inte
 }
 
 func (s *Server) writeJSON(w http.ResponseWriter, status int, payload interface{}) {
-	data, err := json.Marshal(payload)
+	scrubbed, err := redact.ScrubJSONPayload(payload, s.scrubber)
 	if err != nil {
 		http.Error(w, `{"error":"internal marshal error","code":"internal_error"}`, http.StatusInternalServerError)
 		return
 	}
-	if s.scrubber != nil {
-		data = s.scrubber.ScrubBytes(data)
-	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
-	_, _ = w.Write(data)
+	_, _ = w.Write(scrubbed.Value())
 }
 
 func (s *Server) writeJSONRaw(w http.ResponseWriter, status int, payload interface{}) {
@@ -2010,7 +2169,7 @@ func (s *Server) emitAudit(ctx context.Context, ev domain.AuditEvent) {
 		return
 	}
 	if s.scrubber != nil {
-		ev = scrubAuditEvent(ev, s.scrubber)
+		ev = redact.ScrubAuditEvent(ev, s.scrubber).Value()
 	}
 	if isCriticalServerAuditAction(ev.Action) {
 		if p, ok := s.store.(auditLoggerProvider); ok {
@@ -2048,6 +2207,154 @@ func (s *Server) allowAuthRequest(w http.ResponseWriter, r *http.Request, action
 		Summary:    map[string]string{"reason": "rate_limited"},
 	})
 	s.writeError(w, http.StatusTooManyRequests, "too_many_requests", "rate limit exceeded")
+	return false
+}
+
+func (s *Server) authenticateRequest(r *http.Request) (*auth.AuthIdentity, error) {
+	if authHdr := strings.TrimSpace(r.Header.Get("Authorization")); authHdr != "" {
+		return s.auth.AuthenticateBearer(r.Context(), authHdr)
+	}
+	c, err := r.Cookie(sessionCookieName)
+	if err != nil || strings.TrimSpace(c.Value) == "" {
+		return nil, domain.ErrUnauthorized
+	}
+	if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
+		if csrfErr := validateSameOriginCSRF(r); csrfErr != nil {
+			return nil, csrfErr
+		}
+	}
+	tok, err := s.auth.OpenSessionCookie(c.Value)
+	if err != nil {
+		return nil, domain.ErrUnauthorized
+	}
+	return s.auth.AuthenticateBearer(r.Context(), "Bearer "+tok)
+}
+
+func validateSameOriginCSRF(r *http.Request) error {
+	secFetch := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")))
+	if secFetch != "" && secFetch != "same-origin" {
+		return &domain.PolicyError{
+			Code: "CSRF_REJECTED",
+			Err:  fmt.Errorf("cross-site cookie request rejected (Sec-Fetch-Site=%s)", secFetch),
+		}
+	}
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin != "" {
+		if strings.EqualFold(origin, "null") {
+			return &domain.PolicyError{
+				Code: "CSRF_REJECTED",
+				Err:  errors.New("null Origin cookie request rejected"),
+			}
+		}
+		u, err := url.Parse(origin)
+		if err != nil || u.Host == "" || (r.Host != "" && !strings.EqualFold(u.Host, r.Host)) {
+			return &domain.PolicyError{
+				Code: "CSRF_REJECTED",
+				Err:  errors.New("mismatched Origin cookie request rejected"),
+			}
+		}
+		return nil
+	}
+	if secFetch == "same-origin" {
+		return nil
+	}
+	referer := strings.TrimSpace(r.Header.Get("Referer"))
+	if referer != "" {
+		u, err := url.Parse(referer)
+		if err == nil && u.Host != "" && r.Host != "" && strings.EqualFold(u.Host, r.Host) {
+			return nil
+		}
+	}
+	return &domain.PolicyError{
+		Code: "CSRF_REJECTED",
+		Err:  errors.New("missing same-origin header for cookie-authenticated unsafe request"),
+	}
+}
+
+func (s *Server) authorizeEnvWithAudit(
+	w http.ResponseWriter,
+	r *http.Request,
+	id *auth.AuthIdentity,
+	wsID, envName string,
+	perm auth.Permission,
+	auditAction, auditTargetType, auditTargetID string,
+) (auth.VerifiedPolicy, bool) {
+	vp, err := s.auth.AuthorizeEnvPolicy(r.Context(), id, wsID, envName, perm, s.basePolicy)
+	if err != nil {
+		status, code := mapDomainError(err)
+		s.emitAudit(r.Context(), domain.AuditEvent{
+			WorkspaceID:  wsID,
+			EnvName:      envName,
+			ActorUserID:  id.User.ID,
+			ActorTokenID: actorTokenID(id),
+			Action:       auditAction,
+			TargetType:   auditTargetType,
+			TargetID:     auditTargetID,
+			StatusCode:   status,
+			RemoteIP:     s.clientIP(r),
+			Outcome:      "denied",
+		})
+		s.writeError(w, status, code, s.scrubErrMsg(err))
+		return auth.VerifiedPolicy{}, false
+	}
+	return vp, true
+}
+
+func (s *Server) withEnvAuth(
+	w http.ResponseWriter,
+	r *http.Request,
+	wsIDOrSlug, envName string,
+	perm auth.Permission,
+	auditAction, auditTargetType, auditTargetID string,
+	fn func(ws *domain.Workspace, vp auth.VerifiedPolicy, id *auth.AuthIdentity),
+) {
+	id, err := s.authenticateRequest(r)
+	if err != nil {
+		status, code := mapDomainError(err)
+		s.writeError(w, status, code, s.scrubErrMsg(err))
+		return
+	}
+	ws, err := s.store.GetWorkspace(r.Context(), wsIDOrSlug)
+	if err != nil {
+		status, code := mapDomainError(err)
+		s.writeError(w, status, code, s.scrubErrMsg(err))
+		return
+	}
+	vp, ok := s.authorizeEnvWithAudit(w, r, id, ws.ID, envName, perm, auditAction, auditTargetType, auditTargetID)
+	if !ok {
+		return
+	}
+	fn(ws, vp, id)
+}
+
+func (s *Server) isPeerTrustedProxy(r *http.Request) bool {
+	if !s.trustProxy && len(s.trustedProxyCIDRs) == 0 {
+		return false
+	}
+	if len(s.trustedProxyCIDRs) == 0 {
+		return true
+	}
+	peerRaw := strings.TrimSpace(r.RemoteAddr)
+	if host, _, err := net.SplitHostPort(peerRaw); err == nil && host != "" {
+		peerRaw = host
+	}
+	peerAddr, peerOK := parseIPAddr(peerRaw)
+	return peerOK && ipInPrefixes(peerAddr, s.trustedProxyCIDRs)
+}
+
+func (s *Server) isHTTPS(r *http.Request) bool {
+	if s.TLSEnabled() || s.forceSecureCookies || r.TLS != nil {
+		return true
+	}
+	if !s.isPeerTrustedProxy(r) {
+		return false
+	}
+	if xfp := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")); xfp != "" {
+		first, _, _ := strings.Cut(xfp, ",")
+		if strings.EqualFold(strings.TrimSpace(first), "https") {
+			return true
+		}
+	}
 	return false
 }
 
@@ -2294,92 +2601,11 @@ func acceptsEventStream(accept string) bool {
 }
 
 func maskEnvVar(v domain.EnvVarRecord, scrubber domain.SecretScrubber) domain.MaskedEnvVar {
-	maskedVal := "***"
-	if !v.IsSecret {
-		maskedVal = v.PlainValue
-		if scrubber != nil {
-			maskedVal = scrubber.ScrubString(maskedVal)
-		}
-	}
-	return domain.MaskedEnvVar{
-		Key:       v.Key,
-		EnvName:   v.EnvName,
-		Scope:     v.Scope,
-		IsSecret:  v.IsSecret,
-		AdminOnly: v.AdminOnly,
-		Masked:    maskedVal,
-		Version:   v.Version,
-		UpdatedBy: v.UpdatedBy,
-		UpdatedAt: v.UpdatedAt,
-	}
+	return redact.ScrubMaskedEnvVar(v, scrubber).Value()
 }
 
-func scrubRunResult(res *domain.RunResult, scrubber domain.SecretScrubber) *domain.RunResult {
-	if res == nil {
-		return nil
-	}
-	cp := *res
-	if len(res.Body) > 0 {
-		cp.Body = append([]byte(nil), res.Body...)
-		if scrubber != nil {
-			cp.Body = scrubber.ScrubBytes(cp.Body)
-		}
-	}
-	if scrubber != nil {
-		cp.Status = scrubber.ScrubString(cp.Status)
-	}
-	if res.Headers != nil {
-		hdrs := make(map[string][]string, len(res.Headers))
-		for k, vals := range res.Headers {
-			copied := make([]string, len(vals))
-			for i, v := range vals {
-				if scrubber != nil {
-					v = scrubber.ScrubString(v)
-				}
-				copied[i] = v
-			}
-			hdrs[k] = copied
-		}
-		cp.Headers = hdrs
-	}
-	return &cp
-}
-
-func scrubStreamChunk(chunk domain.StreamChunk, scrubber domain.SecretScrubber) domain.StreamChunk {
-	out := chunk
-	if len(chunk.Data) > 0 {
-		out.Data = append([]byte(nil), chunk.Data...)
-		if scrubber != nil {
-			out.Data = scrubber.ScrubBytes(out.Data)
-		}
-	}
-	if scrubber != nil {
-		out.Event = scrubber.ScrubString(out.Event)
-		out.ID = scrubber.ScrubString(out.ID)
-		out.Err = scrubber.ScrubString(out.Err)
-	}
-	if chunk.Summary != nil {
-		out.Summary = scrubRunResult(chunk.Summary, scrubber)
-	}
-	return out
-}
-
-func scrubAuditEvent(ev domain.AuditEvent, scrubber domain.SecretScrubber) domain.AuditEvent {
-	out := ev
-	out.TargetID = scrubber.ScrubString(out.TargetID)
-	out.Action = scrubber.ScrubString(out.Action)
-	out.Outcome = scrubber.ScrubString(out.Outcome)
-	if ev.Summary != nil {
-		cp := make(map[string]string, len(ev.Summary))
-		for k, v := range ev.Summary {
-			cp[k] = scrubber.ScrubString(v)
-		}
-		out.Summary = cp
-	}
-	return out
-}
-
-func writeSSEChunk(w io.Writer, chunk domain.StreamChunk) error {
+func writeSSEChunk(w io.Writer, scrubbed redact.Scrubbed[domain.StreamChunk]) error {
+	chunk := scrubbed.Value()
 	var buf bytes.Buffer
 	eventName := sanitizeSSEField(chunk.Event)
 	if eventName == "" && (chunk.Type == "summary" || chunk.Type == "error") {
@@ -2529,7 +2755,7 @@ func isValidMembershipEnv(env string) bool {
 // --- Workspace & User Management Handlers ---
 
 func (s *Server) handleListWorkspaces(w http.ResponseWriter, r *http.Request) {
-	id, err := s.auth.AuthenticateBearer(r.Context(), r.Header.Get("Authorization"))
+	id, err := s.authenticateRequest(r)
 	if err != nil {
 		status, code := mapDomainError(err)
 		s.writeError(w, status, code, s.scrubErrMsg(err))
@@ -2576,7 +2802,7 @@ type createWorkspaceRequest struct {
 }
 
 func (s *Server) handleCreateWorkspace(w http.ResponseWriter, r *http.Request) {
-	id, err := s.auth.AuthenticateBearer(r.Context(), r.Header.Get("Authorization"))
+	id, err := s.authenticateRequest(r)
 	if err != nil {
 		status, code := mapDomainError(err)
 		s.writeError(w, status, code, s.scrubErrMsg(err))
@@ -2659,7 +2885,7 @@ func (s *Server) handleCreateWorkspace(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListUsers(w http.ResponseWriter, r *http.Request) {
-	id, err := s.auth.AuthenticateBearer(r.Context(), r.Header.Get("Authorization"))
+	id, err := s.authenticateRequest(r)
 	if err != nil {
 		status, code := mapDomainError(err)
 		s.writeError(w, status, code, s.scrubErrMsg(err))
@@ -2699,7 +2925,7 @@ type createUserRequest struct {
 }
 
 func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
-	id, err := s.auth.AuthenticateBearer(r.Context(), r.Header.Get("Authorization"))
+	id, err := s.authenticateRequest(r)
 	if err != nil {
 		status, code := mapDomainError(err)
 		s.writeError(w, status, code, s.scrubErrMsg(err))
@@ -2810,7 +3036,7 @@ type patchUserRequest struct {
 }
 
 func (s *Server) handlePatchUser(w http.ResponseWriter, r *http.Request, targetUserID string) {
-	id, err := s.auth.AuthenticateBearer(r.Context(), r.Header.Get("Authorization"))
+	id, err := s.authenticateRequest(r)
 	if err != nil {
 		status, code := mapDomainError(err)
 		s.writeError(w, status, code, s.scrubErrMsg(err))
@@ -2904,7 +3130,7 @@ func (s *Server) handlePatchUser(w http.ResponseWriter, r *http.Request, targetU
 // --- Membership Management Handlers ---
 
 func (s *Server) handleListMemberships(w http.ResponseWriter, r *http.Request, wsIDOrSlug string) {
-	id, err := s.auth.AuthenticateBearer(r.Context(), r.Header.Get("Authorization"))
+	id, err := s.authenticateRequest(r)
 	if err != nil {
 		status, code := mapDomainError(err)
 		s.writeError(w, status, code, s.scrubErrMsg(err))
@@ -2955,7 +3181,7 @@ type putMembershipRequest struct {
 }
 
 func (s *Server) handlePutMembership(w http.ResponseWriter, r *http.Request, wsIDOrSlug string) {
-	id, err := s.auth.AuthenticateBearer(r.Context(), r.Header.Get("Authorization"))
+	id, err := s.authenticateRequest(r)
 	if err != nil {
 		status, code := mapDomainError(err)
 		s.writeError(w, status, code, s.scrubErrMsg(err))
@@ -3099,7 +3325,7 @@ func (s *Server) handlePutMembership(w http.ResponseWriter, r *http.Request, wsI
 }
 
 func (s *Server) handleDeleteMembership(w http.ResponseWriter, r *http.Request, wsIDOrSlug, targetUserID, envName string) {
-	id, err := s.auth.AuthenticateBearer(r.Context(), r.Header.Get("Authorization"))
+	id, err := s.authenticateRequest(r)
 	if err != nil {
 		status, code := mapDomainError(err)
 		s.writeError(w, status, code, s.scrubErrMsg(err))
@@ -3215,7 +3441,7 @@ func isLastStarOwner(memberships []domain.EnvMembership, targetUserID string) bo
 // --- Collection Management Handlers ---
 
 func (s *Server) handleListCollections(w http.ResponseWriter, r *http.Request, wsIDOrSlug string) {
-	id, err := s.auth.AuthenticateBearer(r.Context(), r.Header.Get("Authorization"))
+	id, err := s.authenticateRequest(r)
 	if err != nil {
 		status, code := mapDomainError(err)
 		s.writeError(w, status, code, s.scrubErrMsg(err))
@@ -3250,7 +3476,7 @@ func (s *Server) handleListCollections(w http.ResponseWriter, r *http.Request, w
 }
 
 func (s *Server) handleGetCollectionRequest(w http.ResponseWriter, r *http.Request, wsIDOrSlug, colID, reqID string) {
-	id, err := s.auth.AuthenticateBearer(r.Context(), r.Header.Get("Authorization"))
+	id, err := s.authenticateRequest(r)
 	if err != nil {
 		status, code := mapDomainError(err)
 		s.writeError(w, status, code, s.scrubErrMsg(err))
@@ -3283,7 +3509,7 @@ func (s *Server) handleGetCollectionRequest(w http.ResponseWriter, r *http.Reque
 }
 
 func (s *Server) handlePutCollectionRequest(w http.ResponseWriter, r *http.Request, wsIDOrSlug, colID, reqID string) {
-	id, err := s.auth.AuthenticateBearer(r.Context(), r.Header.Get("Authorization"))
+	id, err := s.authenticateRequest(r)
 	if err != nil {
 		status, code := mapDomainError(err)
 		s.writeError(w, status, code, s.scrubErrMsg(err))
@@ -3406,7 +3632,7 @@ func validateCollectionRequestPayload(rd *domain.RequestData) error {
 }
 
 func (s *Server) handleDeleteCollectionRequest(w http.ResponseWriter, r *http.Request, wsIDOrSlug, colID, reqID string) {
-	id, err := s.auth.AuthenticateBearer(r.Context(), r.Header.Get("Authorization"))
+	id, err := s.authenticateRequest(r)
 	if err != nil {
 		status, code := mapDomainError(err)
 		s.writeError(w, status, code, s.scrubErrMsg(err))
@@ -3467,7 +3693,7 @@ func (s *Server) handleDeleteCollectionRequest(w http.ResponseWriter, r *http.Re
 // --- Connection Management Handlers ---
 
 func (s *Server) handleListConnections(w http.ResponseWriter, r *http.Request, wsIDOrSlug string) {
-	id, err := s.auth.AuthenticateBearer(r.Context(), r.Header.Get("Authorization"))
+	id, err := s.authenticateRequest(r)
 	if err != nil {
 		status, code := mapDomainError(err)
 		s.writeError(w, status, code, s.scrubErrMsg(err))
@@ -3502,7 +3728,7 @@ func (s *Server) handleListConnections(w http.ResponseWriter, r *http.Request, w
 }
 
 func (s *Server) handleGetConnection(w http.ResponseWriter, r *http.Request, wsIDOrSlug, connName string) {
-	id, err := s.auth.AuthenticateBearer(r.Context(), r.Header.Get("Authorization"))
+	id, err := s.authenticateRequest(r)
 	if err != nil {
 		status, code := mapDomainError(err)
 		s.writeError(w, status, code, s.scrubErrMsg(err))
@@ -3535,7 +3761,7 @@ func (s *Server) handleGetConnection(w http.ResponseWriter, r *http.Request, wsI
 }
 
 func (s *Server) handlePutConnection(w http.ResponseWriter, r *http.Request, wsIDOrSlug, connName string) {
-	id, err := s.auth.AuthenticateBearer(r.Context(), r.Header.Get("Authorization"))
+	id, err := s.authenticateRequest(r)
 	if err != nil {
 		status, code := mapDomainError(err)
 		s.writeError(w, status, code, s.scrubErrMsg(err))
@@ -3675,7 +3901,7 @@ func validateConnectionPayload(prof domain.ConnectionProfile) error {
 }
 
 func (s *Server) handleDeleteConnection(w http.ResponseWriter, r *http.Request, wsIDOrSlug, connName string) {
-	id, err := s.auth.AuthenticateBearer(r.Context(), r.Header.Get("Authorization"))
+	id, err := s.authenticateRequest(r)
 	if err != nil {
 		status, code := mapDomainError(err)
 		s.writeError(w, status, code, s.scrubErrMsg(err))
@@ -3773,7 +3999,7 @@ func (r runAllHTTPRequest) asRunRequest() runHTTPRequest {
 }
 
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
-	id, err := s.auth.AuthenticateBearer(r.Context(), r.Header.Get("Authorization"))
+	id, err := s.authenticateRequest(r)
 	if err != nil {
 		status, code := mapDomainError(err)
 		s.writeError(w, status, code, s.scrubErrMsg(err))
@@ -3859,7 +4085,7 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleRunAll(w http.ResponseWriter, r *http.Request, wsIDOrSlug string) {
-	id, err := s.auth.AuthenticateBearer(r.Context(), r.Header.Get("Authorization"))
+	id, err := s.authenticateRequest(r)
 	if err != nil {
 		status, code := mapDomainError(err)
 		s.writeError(w, status, code, s.scrubErrMsg(err))
@@ -3892,26 +4118,12 @@ func (s *Server) handleRunAll(w http.ResponseWriter, r *http.Request, wsIDOrSlug
 		return
 	}
 
-	actor, err := s.auth.AuthorizeEnv(r.Context(), id, ws.ID, req.EnvName, auth.PermRun)
-	if err != nil {
-		status, code := mapDomainError(err)
-		s.emitAudit(r.Context(), domain.AuditEvent{
-			WorkspaceID:  ws.ID,
-			EnvName:      req.EnvName,
-			ActorUserID:  id.User.ID,
-			ActorTokenID: actorTokenID(id),
-			Action:       "run.batch",
-			TargetType:   "collection",
-			TargetID:     req.Prefix,
-			StatusCode:   status,
-			RemoteIP:     s.clientIP(r),
-			Outcome:      "denied",
-		})
-		s.writeError(w, status, code, s.scrubErrMsg(err))
+	vp, ok := s.authorizeEnvWithAudit(w, r, id, ws.ID, req.EnvName, auth.PermRun, "run.batch", "collection", req.Prefix)
+	if !ok {
 		return
 	}
-
-	policy := auth.SecurityPolicyForRole(actor.Role, s.basePolicy)
+	actor := vp.Actor()
+	policy := vp.Policy()
 	checkReq := req.asRunRequest()
 	if checkReq.hasPrivilegedMutators() && !policy.AllowPrivilegedMutators {
 		s.emitAudit(r.Context(), domain.AuditEvent{
@@ -4045,7 +4257,7 @@ func (s *Server) handleRunAll(w http.ResponseWriter, r *http.Request, wsIDOrSlug
 		}
 
 		if res != nil {
-			scrubbed := scrubRunResult(res, s.scrubber)
+			scrubbed := redact.ScrubRunResult(res, s.scrubber).Value()
 			step.StatusCode = scrubbed.StatusCode
 			step.DurationMs = scrubbed.Metrics.DurationMs
 			step.StreamMode = scrubbed.Metrics.StreamMode

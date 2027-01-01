@@ -624,10 +624,11 @@ func TestServerOIDCEndpoints(t *testing.T) {
 	idpURL = idp.URL
 
 	h := newTestHarness(t, &auth.OIDCConfig{
-		Issuer:        idp.URL,
-		ClientID:      "cli-1",
-		RedirectURL:   "http://localhost/v1/auth/oidc/callback",
-		AutoProvision: true,
+		Issuer:            idp.URL,
+		ClientID:          "cli-1",
+		RedirectURL:       "http://localhost/v1/auth/oidc/callback",
+		AutoProvision:     true,
+		AllowInsecureHTTP: true,
 	})
 
 	loginRec := doReq(t, h.srv, http.MethodGet, "/v1/auth/oidc/login", "", nil)
@@ -1186,6 +1187,7 @@ func TestServerOIDCCookieAndSpamIsolation(t *testing.T) {
 		AutoProvision:          true,
 		MaxOIDCStates:          8,
 		MaxOIDCStatesPerClient: 3,
+		AllowInsecureHTTP:      true,
 	})
 	srv, err := NewServer(Config{
 		Store:         h.store,

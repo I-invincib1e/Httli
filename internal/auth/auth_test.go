@@ -448,10 +448,11 @@ func TestOIDCPKCEFlowDiscoveryAndJWKS(t *testing.T) {
 	idpURL = idp.URL
 
 	st, svc := newTestAuthEnv(t, &OIDCConfig{
-		Issuer:        idp.URL,
-		ClientID:      "httli-client",
-		RedirectURL:   "http://localhost:8080/v1/auth/oidc/callback",
-		AutoProvision: true,
+		Issuer:            idp.URL,
+		ClientID:          "httli-client",
+		RedirectURL:       "http://localhost:8080/v1/auth/oidc/callback",
+		AutoProvision:     true,
+		AllowInsecureHTTP: true,
 	})
 
 	simulateAuthorize := func(t *testing.T, authURL string) (code, state string) {
@@ -651,6 +652,7 @@ func TestOIDCStateCapacityAndEviction(t *testing.T) {
 		RedirectURL:            "http://localhost/cb",
 		MaxOIDCStates:          24,
 		MaxOIDCStatesPerClient: 4,
+		AllowInsecureHTTP:      true,
 	})
 
 	now := time.Date(2026, 12, 31, 0, 0, 0, 0, time.UTC)

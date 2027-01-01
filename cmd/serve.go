@@ -15,6 +15,7 @@ import (
 
 	"github.com/I-invincib1e/httli/internal/app"
 	"github.com/I-invincib1e/httli/internal/auth"
+	"github.com/I-invincib1e/httli/internal/client"
 	"github.com/I-invincib1e/httli/internal/collections"
 	"github.com/I-invincib1e/httli/internal/conn"
 	"github.com/I-invincib1e/httli/internal/domain"
@@ -88,6 +89,7 @@ Requires HTTLI_MASTER_KEY (32-byte hex or base64 key) on startup.`,
 		oidcClientID := fs.String("oidc-client-id", os.Getenv("HTTLI_OIDC_CLIENT_ID"), "OIDC client ID")
 		oidcSecret := fs.String("oidc-client-secret", os.Getenv("HTTLI_OIDC_CLIENT_SECRET"), "OIDC client secret")
 		oidcRedirect := fs.String("oidc-redirect-url", os.Getenv("HTTLI_OIDC_REDIRECT_URL"), "OIDC callback URL")
+		oidcAllowInsecureHTTP := fs.Bool("oidc-allow-insecure-http", strings.EqualFold(strings.TrimSpace(os.Getenv("HTTLI_OIDC_ALLOW_INSECURE_HTTP")), "true"), "Allow http:// OIDC URLs and private IPs for local development only")
 		bootstrapAdmin := fs.String("bootstrap-admin", "", "Create initial admin account if absent (user:password)")
 		bootstrapWS := fs.String("bootstrap-workspace", "", "Create initial workspace if absent (slug)")
 		var cidrStrings []string
@@ -141,11 +143,29 @@ Requires HTTLI_MASTER_KEY (32-byte hex or base64 key) on startup.`,
 
 		var oidcCfg *auth.OIDCConfig
 		if strings.TrimSpace(*oidcIssuer) != "" && strings.TrimSpace(*oidcClientID) != "" && strings.TrimSpace(*oidcRedirect) != "" {
+			oidcPolicy := domain.SecurityPolicy{
+				Mode:             domain.ModeServer,
+				SSRFMode:         domain.SSRFModeStrict,
+				AllowInsecureTLS: false,
+			}
+			if *oidcAllowInsecureHTTP {
+				oidcPolicy.SSRFMode = domain.SSRFModeOff
+			}
+			oidcHTTPClient, cliErr := client.NewSafeClientBuilder().
+				WithTimeout(10 * time.Second).
+				WithDialGuard(oidcPolicy).
+				WithRedirectPolicy(nil).
+				Build()
+			if cliErr != nil {
+				return fmt.Errorf("build OIDC HTTP client: %w", cliErr)
+			}
 			oidcCfg = &auth.OIDCConfig{
-				Issuer:       strings.TrimSpace(*oidcIssuer),
-				ClientID:     strings.TrimSpace(*oidcClientID),
-				ClientSecret: strings.TrimSpace(*oidcSecret),
-				RedirectURL:  strings.TrimSpace(*oidcRedirect),
+				Issuer:            strings.TrimSpace(*oidcIssuer),
+				ClientID:          strings.TrimSpace(*oidcClientID),
+				ClientSecret:      redact.NewSecretString(strings.TrimSpace(*oidcSecret)),
+				RedirectURL:       strings.TrimSpace(*oidcRedirect),
+				AllowInsecureHTTP: *oidcAllowInsecureHTTP,
+				HTTPClient:        oidcHTTPClient,
 			}
 		}
 

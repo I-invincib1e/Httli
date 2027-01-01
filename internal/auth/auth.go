@@ -30,7 +30,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/I-invincib1e/httli/internal/client"
 	"github.com/I-invincib1e/httli/internal/domain"
+	"github.com/I-invincib1e/httli/internal/redact"
 	"golang.org/x/crypto/argon2"
 )
 
@@ -50,6 +52,7 @@ const (
 	jwtClockSkew                  = 30 * time.Second
 	maxOIDCResponseSize           = 2 * 1024 * 1024
 	oidcCookieAAD                 = "httli-oidc-state-cookie-v1"
+	sessionCookieAAD              = "httli-web-session-cookie-v1"
 )
 
 // ErrOIDCStateCapacity indicates the pending OIDC PKCE login state cache reached its capacity bound.
@@ -137,6 +140,36 @@ func SecurityPolicyForRole(role string, base domain.SecurityPolicy) domain.Secur
 	p.AllowInsecureTLS = false
 	p.SSRFMode = domain.SSRFModeStrict
 	return p
+}
+
+// VerifiedPolicy binds an RBAC-authorized Actor together with the locked SecurityPolicy
+// computed for their resolved environment role. Unexported fields enforce construction via AuthorizeEnvPolicy.
+type VerifiedPolicy struct {
+	actor  *domain.Actor
+	policy domain.SecurityPolicy
+}
+
+// Actor returns the authorized actor record.
+func (vp VerifiedPolicy) Actor() *domain.Actor {
+	return vp.actor
+}
+
+// Policy returns the server-enforced SecurityPolicy locked to the actor's environment role.
+func (vp VerifiedPolicy) Policy() domain.SecurityPolicy {
+	return vp.policy
+}
+
+// AuthorizeEnvPolicy verifies perm for id on (workspaceID, envName) and returns both
+// the authorized Actor and the role-locked SecurityPolicy in a single VerifiedPolicy capability.
+func (s *Service) AuthorizeEnvPolicy(ctx context.Context, id *AuthIdentity, workspaceID, envName string, perm Permission, basePolicy domain.SecurityPolicy) (VerifiedPolicy, error) {
+	actor, err := s.AuthorizeEnv(ctx, id, workspaceID, envName, perm)
+	if err != nil {
+		return VerifiedPolicy{}, err
+	}
+	return VerifiedPolicy{
+		actor:  actor,
+		policy: SecurityPolicyForRole(actor.Role, basePolicy),
+	}, nil
 }
 
 // --- Argon2id Password Hashing ---
@@ -277,7 +310,8 @@ type Config struct {
 type OIDCConfig struct {
 	Issuer                 string
 	ClientID               string
-	ClientSecret           string
+	ClientSecret           redact.SecretString
+	AllowInsecureHTTP      bool
 	RedirectURL            string
 	Scopes                 []string
 	AutoProvision          bool
@@ -334,6 +368,7 @@ type pendingOIDCState struct {
 	CodeVerifier string
 	Nonce        string
 	ClientKey    string
+	Flow         string
 	Seq          uint64
 	ExpiresAt    time.Time
 }
@@ -347,6 +382,7 @@ type oidcCookiePayload struct {
 	State        string `json:"s"`
 	CodeVerifier string `json:"v"`
 	Nonce        string `json:"n"`
+	Flow         string `json:"f,omitempty"`
 	ExpiresAt    int64  `json:"e"`
 }
 
@@ -378,6 +414,7 @@ type Service struct {
 	store            domain.WorkspaceStore
 	signingKey       []byte
 	oidcCookieKey    []byte
+	sessionCookieKey []byte
 	sessionIssuer    string
 	sessionTTL       time.Duration
 	argon2           Argon2Params
@@ -453,8 +490,29 @@ func NewService(cfg Config) (*Service, error) {
 		if !IsValidRole(cp.DefaultSystemRole) {
 			return nil, fmt.Errorf("%w: invalid OIDC default_system_role %q", domain.ErrValidation, cp.DefaultSystemRole)
 		}
+		if cp.Issuer != "" {
+			if _, err := validateOIDCURL(cp.Issuer, cp.AllowInsecureHTTP); err != nil {
+				return nil, fmt.Errorf("invalid OIDC issuer: %w", err)
+			}
+		}
 		if cp.HTTPClient == nil {
-			cp.HTTPClient = &http.Client{Timeout: 10 * time.Second}
+			oidcPolicy := domain.SecurityPolicy{
+				Mode:             domain.ModeServer,
+				SSRFMode:         domain.SSRFModeStrict,
+				AllowInsecureTLS: false,
+			}
+			if cp.AllowInsecureHTTP {
+				oidcPolicy.SSRFMode = domain.SSRFModeOff
+			}
+			safeClient, bErr := client.NewSafeClientBuilder().
+				WithTimeout(10 * time.Second).
+				WithDialGuard(oidcPolicy).
+				WithRedirectPolicy(nil).
+				Build()
+			if bErr != nil {
+				return nil, fmt.Errorf("build OIDC HTTP client: %w", bErr)
+			}
+			cp.HTTPClient = safeClient
 		}
 		if cp.MaxOIDCStates <= 0 {
 			cp.MaxOIDCStates = DefaultMaxOIDCStates
@@ -484,10 +542,15 @@ func NewService(cfg Config) (*Service, error) {
 	_, _ = cookieMAC.Write([]byte("httli-oidc-cookie-aead-v1"))
 	oidcCookieKey := cookieMAC.Sum(nil)
 
+	sessionMAC := hmac.New(sha256.New, cfg.SigningKey)
+	_, _ = sessionMAC.Write([]byte("httli-web-session-cookie-aead-v1"))
+	sessionCookieKey := sessionMAC.Sum(nil)
+
 	return &Service{
 		store:                  cfg.Store,
 		signingKey:             append([]byte(nil), cfg.SigningKey...),
 		oidcCookieKey:          oidcCookieKey,
+		sessionCookieKey:       sessionCookieKey,
 		sessionIssuer:          issuer,
 		sessionTTL:             ttl,
 		argon2:                 argonParams,
@@ -996,8 +1059,20 @@ func (s *Service) StartOIDCLoginForClient(ctx context.Context, clientKey string)
 // StartOIDCLoginForClientWithToken starts an OIDC PKCE login and additionally returns an
 // AEAD-sealed cookie token binding the browser session to state/verifier/nonce.
 func (s *Service) StartOIDCLoginForClientWithToken(ctx context.Context, clientKey string) (authURL, state, sealedCookie string, err error) {
+	return s.StartOIDCLoginForClientWithFlow(ctx, clientKey, "")
+}
+
+// StartOIDCLoginForClientWithFlow starts an OIDC PKCE login with an authenticated flow indicator
+// ("", "json", or "browser") bound inside both server state and the AEAD-sealed state cookie.
+func (s *Service) StartOIDCLoginForClientWithFlow(ctx context.Context, clientKey, flow string) (authURL, state, sealedCookie string, err error) {
 	if s.oidc == nil {
 		return "", "", "", fmt.Errorf("%w: OIDC is not configured", domain.ErrValidation)
+	}
+	flow = strings.TrimSpace(strings.ToLower(flow))
+	switch flow {
+	case "", "json", "browser":
+	default:
+		return "", "", "", fmt.Errorf("%w: unsupported oidc flow %q", domain.ErrValidation, flow)
 	}
 	disc, err := s.getDiscovery(ctx)
 	if err != nil {
@@ -1028,6 +1103,7 @@ func (s *Service) StartOIDCLoginForClientWithToken(ctx context.Context, clientKe
 		State:        state,
 		CodeVerifier: verifier,
 		Nonce:        nonce,
+		Flow:         flow,
 		ExpiresAt:    exp.Unix(),
 	})
 	if err != nil {
@@ -1073,12 +1149,13 @@ func (s *Service) StartOIDCLoginForClientWithToken(ctx context.Context, clientKe
 		CodeVerifier: verifier,
 		Nonce:        nonce,
 		ClientKey:    clientKey,
+		Flow:         flow,
 		Seq:          s.oidcSeq,
 		ExpiresAt:    exp,
 	}
 	s.oidcMu.Unlock()
 
-	u, err := url.Parse(disc.AuthorizationEndpoint)
+	u, err := validateOIDCURL(disc.AuthorizationEndpoint, s.oidc.AllowInsecureHTTP)
 	if err != nil {
 		return "", "", "", fmt.Errorf("invalid authorization_endpoint: %w", err)
 	}
@@ -1105,13 +1182,19 @@ func (s *Service) CompleteOIDCCallback(ctx context.Context, code, state string) 
 // cookie if supplied by the browser), enforces single-use replay protection, exchanges the
 // authorization code, verifies the ID token, and issues an Httli session JWT.
 func (s *Service) CompleteOIDCCallbackWithToken(ctx context.Context, code, state, sealedCookie string) (*LoginResult, error) {
+	res, _, err := s.CompleteOIDCCallbackWithFlow(ctx, code, state, sealedCookie)
+	return res, err
+}
+
+// CompleteOIDCCallbackWithFlow validates state/cookie and returns the login result alongside the authenticated flow mode.
+func (s *Service) CompleteOIDCCallbackWithFlow(ctx context.Context, code, state, sealedCookie string) (*LoginResult, string, error) {
 	if s.oidc == nil {
-		return nil, fmt.Errorf("%w: OIDC is not configured", domain.ErrValidation)
+		return nil, "", fmt.Errorf("%w: OIDC is not configured", domain.ErrValidation)
 	}
 	code = strings.TrimSpace(code)
 	state = strings.TrimSpace(state)
 	if code == "" || state == "" {
-		return nil, domain.ErrUnauthorized
+		return nil, "", domain.ErrUnauthorized
 	}
 
 	now := s.now().UTC()
@@ -1119,13 +1202,13 @@ func (s *Service) CompleteOIDCCallbackWithToken(ctx context.Context, code, state
 	if strings.TrimSpace(sealedCookie) != "" {
 		cp, err := s.openOIDCCookie(strings.TrimSpace(sealedCookie))
 		if err != nil {
-			return nil, domain.ErrUnauthorized
+			return nil, "", domain.ErrUnauthorized
 		}
 		if subtle.ConstantTimeCompare([]byte(cp.State), []byte(state)) != 1 {
-			return nil, domain.ErrUnauthorized
+			return nil, "", domain.ErrUnauthorized
 		}
 		if now.Unix() > cp.ExpiresAt {
-			return nil, domain.ErrUnauthorized
+			return nil, "", domain.ErrUnauthorized
 		}
 		cookieState = &cp
 	}
@@ -1138,15 +1221,23 @@ func (s *Service) CompleteOIDCCallbackWithToken(ctx context.Context, code, state
 	}
 	if _, replayed := s.consumedStates[state]; replayed {
 		s.oidcMu.Unlock()
-		return nil, domain.ErrUnauthorized
+		return nil, "", domain.ErrUnauthorized
 	}
 	pending, exists := s.oidcStates[state]
+	var flow string
 	if exists {
+		if cookieState != nil && cookieState.Flow != pending.Flow {
+			s.oidcMu.Unlock()
+			return nil, "", domain.ErrUnauthorized
+		}
+		flow = pending.Flow
 		delete(s.oidcStates, state) // one-time state consumption
 	} else if cookieState != nil {
+		flow = cookieState.Flow
 		pending = pendingOIDCState{
 			CodeVerifier: cookieState.CodeVerifier,
 			Nonce:        cookieState.Nonce,
+			Flow:         cookieState.Flow,
 			ExpiresAt:    time.Unix(cookieState.ExpiresAt, 0).UTC(),
 		}
 		exists = true
@@ -1156,12 +1247,15 @@ func (s *Service) CompleteOIDCCallbackWithToken(ctx context.Context, code, state
 	}
 	s.oidcMu.Unlock()
 	if !exists || now.After(pending.ExpiresAt) {
-		return nil, domain.ErrUnauthorized
+		return nil, "", domain.ErrUnauthorized
 	}
 
 	disc, err := s.getDiscovery(ctx)
 	if err != nil {
-		return nil, err
+		return nil, "", err
+	}
+	if _, err := validateOIDCURL(disc.TokenEndpoint, s.oidc.AllowInsecureHTTP); err != nil {
+		return nil, "", fmt.Errorf("%w: invalid oidc token_endpoint", domain.ErrUnauthorized)
 	}
 
 	form := url.Values{}
@@ -1170,29 +1264,29 @@ func (s *Service) CompleteOIDCCallbackWithToken(ctx context.Context, code, state
 	form.Set("redirect_uri", s.oidc.RedirectURL)
 	form.Set("client_id", s.oidc.ClientID)
 	form.Set("code_verifier", pending.CodeVerifier)
-	if s.oidc.ClientSecret != "" {
-		form.Set("client_secret", s.oidc.ClientSecret)
+	if !s.oidc.ClientSecret.IsEmpty() {
+		form.Set("client_secret", s.oidc.ClientSecret.Expose())
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, disc.TokenEndpoint, strings.NewReader(form.Encode()))
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Accept", "application/json")
 
 	resp, err := s.oidc.HTTPClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("oidc token exchange: %w", err)
+		return nil, "", fmt.Errorf("oidc token exchange: %w", err)
 	}
 	defer resp.Body.Close()
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxOIDCResponseSize))
 	if err != nil {
-		return nil, fmt.Errorf("read oidc token response: %w", err)
+		return nil, "", fmt.Errorf("read oidc token response: %w", err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("%w: oidc token endpoint returned %d", domain.ErrUnauthorized, resp.StatusCode)
+		return nil, "", fmt.Errorf("%w: oidc token endpoint returned %d", domain.ErrUnauthorized, resp.StatusCode)
 	}
 
 	var tokenResp struct {
@@ -1200,32 +1294,32 @@ func (s *Service) CompleteOIDCCallbackWithToken(ctx context.Context, code, state
 		AccessToken string `json:"access_token"`
 	}
 	if err := json.Unmarshal(body, &tokenResp); err != nil || strings.TrimSpace(tokenResp.IDToken) == "" {
-		return nil, fmt.Errorf("%w: missing id_token in oidc response", domain.ErrUnauthorized)
+		return nil, "", fmt.Errorf("%w: missing id_token in oidc response", domain.ErrUnauthorized)
 	}
 
 	claims, err := s.verifyIDToken(ctx, disc, tokenResp.IDToken, pending.Nonce)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 
 	user, err := s.resolveOrProvisionOIDCUser(ctx, claims)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if user.DisabledAt != nil {
-		return nil, domain.ErrForbidden
+		return nil, "", domain.ErrForbidden
 	}
 
 	tok, exp, err := s.IssueSessionToken(*user)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	return &LoginResult{
 		AccessToken: tok,
 		TokenType:   "Bearer",
 		ExpiresAt:   exp,
 		User:        *user,
-	}, nil
+	}, flow, nil
 }
 
 type idTokenClaims struct {
@@ -1374,6 +1468,9 @@ func (s *Service) getDiscovery(ctx context.Context) (*oidcDiscovery, error) {
 	s.oidcMu.Unlock()
 
 	wellKnown := s.oidc.Issuer + "/.well-known/openid-configuration"
+	if _, err := validateOIDCURL(wellKnown, s.oidc.AllowInsecureHTTP); err != nil {
+		return nil, fmt.Errorf("invalid oidc discovery url: %w", err)
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, wellKnown, nil)
 	if err != nil {
 		return nil, err
@@ -1403,6 +1500,11 @@ func (s *Service) getDiscovery(ctx context.Context) (*oidcDiscovery, error) {
 	if disc.AuthorizationEndpoint == "" || disc.TokenEndpoint == "" || disc.JWKSURI == "" {
 		return nil, fmt.Errorf("incomplete oidc discovery document")
 	}
+	for _, ep := range []string{disc.AuthorizationEndpoint, disc.TokenEndpoint, disc.JWKSURI} {
+		if _, err := validateOIDCURL(ep, s.oidc.AllowInsecureHTTP); err != nil {
+			return nil, fmt.Errorf("%w: untrusted oidc discovery endpoint", domain.ErrUnauthorized)
+		}
+	}
 
 	s.oidcMu.Lock()
 	s.cachedDiscovery = &disc
@@ -1420,6 +1522,9 @@ func (s *Service) getJWKS(ctx context.Context, jwksURI string, forceRefresh bool
 	}
 	s.oidcMu.Unlock()
 
+	if _, err := validateOIDCURL(jwksURI, s.oidc.AllowInsecureHTTP); err != nil {
+		return nil, fmt.Errorf("%w: untrusted jwks_uri", domain.ErrUnauthorized)
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, jwksURI, nil)
 	if err != nil {
 		return nil, err
@@ -1654,6 +1759,93 @@ func randomHex(numBytes int) (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(b), nil
+}
+
+type sessionCookiePayload struct {
+	Token     string `json:"t"`
+	ExpiresAt int64  `json:"e"`
+}
+
+// SealSessionCookie encrypts and binds an authenticated session JWT for storage in an HttpOnly cookie.
+func (s *Service) SealSessionCookie(token string, expiresAt time.Time) (string, error) {
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return "", errors.New("empty session token")
+	}
+	block, err := aes.NewCipher(s.sessionCookieKey)
+	if err != nil {
+		return "", err
+	}
+	aead, err := cipher.NewGCM(block)
+	if err != nil {
+		return "", err
+	}
+	plaintext, err := json.Marshal(sessionCookiePayload{
+		Token:     token,
+		ExpiresAt: expiresAt.UTC().Unix(),
+	})
+	if err != nil {
+		return "", err
+	}
+	nonce := make([]byte, aead.NonceSize())
+	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
+		return "", err
+	}
+	out := make([]byte, 0, len(nonce)+len(plaintext)+aead.Overhead())
+	out = append(out, nonce...)
+	out = aead.Seal(out, nonce, plaintext, []byte(sessionCookieAAD))
+	return base64.RawURLEncoding.EncodeToString(out), nil
+}
+
+// OpenSessionCookie authenticates and unseals a BFF web session cookie into its wrapped session JWT.
+func (s *Service) OpenSessionCookie(sealed string) (string, error) {
+	raw, err := base64.RawURLEncoding.DecodeString(strings.TrimSpace(sealed))
+	if err != nil {
+		return "", err
+	}
+	block, err := aes.NewCipher(s.sessionCookieKey)
+	if err != nil {
+		return "", err
+	}
+	aead, err := cipher.NewGCM(block)
+	if err != nil {
+		return "", err
+	}
+	if len(raw) <= aead.NonceSize() {
+		return "", errors.New("malformed session cookie")
+	}
+	nonce := raw[:aead.NonceSize()]
+	ct := raw[aead.NonceSize():]
+	pt, err := aead.Open(nil, nonce, ct, []byte(sessionCookieAAD))
+	if err != nil {
+		return "", err
+	}
+	var p sessionCookiePayload
+	if err := json.Unmarshal(pt, &p); err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(p.Token) == "" || s.now().UTC().After(time.Unix(p.ExpiresAt, 0).UTC()) {
+		return "", errors.New("expired or incomplete session cookie")
+	}
+	return p.Token, nil
+}
+
+func validateOIDCURL(rawURL string, allowInsecureHTTP bool) (*url.URL, error) {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return nil, fmt.Errorf("invalid oidc url: %w", err)
+	}
+	if strings.TrimSpace(u.Host) == "" {
+		return nil, fmt.Errorf("oidc url must include host")
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	if scheme == "https" {
+		return u, nil
+	}
+	if allowInsecureHTTP && scheme == "http" {
+		return u, nil
+	}
+	return nil, fmt.Errorf("%w: oidc url scheme %q rejected (https required)", domain.ErrValidation, scheme)
 }
 
 func (s *Service) sealOIDCCookie(p oidcCookiePayload) (string, error) {
