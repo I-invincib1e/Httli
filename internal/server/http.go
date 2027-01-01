@@ -2446,33 +2446,6 @@ func (s *Server) authorizeEnvWithAudit(
 	return vp, true
 }
 
-func (s *Server) withEnvAuth(
-	w http.ResponseWriter,
-	r *http.Request,
-	wsIDOrSlug, envName string,
-	perm auth.Permission,
-	auditAction, auditTargetType, auditTargetID string,
-	fn func(ws *domain.Workspace, vp auth.VerifiedPolicy, id *auth.AuthIdentity),
-) {
-	id, err := s.authenticateRequest(r)
-	if err != nil {
-		status, code := mapDomainError(err)
-		s.writeError(w, status, code, s.scrubErrMsg(err))
-		return
-	}
-	ws, err := s.store.GetWorkspace(r.Context(), wsIDOrSlug)
-	if err != nil {
-		status, code := mapDomainError(err)
-		s.writeError(w, status, code, s.scrubErrMsg(err))
-		return
-	}
-	vp, ok := s.authorizeEnvWithAudit(w, r, id, ws.ID, envName, perm, auditAction, auditTargetType, auditTargetID)
-	if !ok {
-		return
-	}
-	fn(ws, vp, id)
-}
-
 func (s *Server) isPeerTrustedProxy(r *http.Request) bool {
 	if !s.trustProxy && len(s.trustedProxyCIDRs) == 0 {
 		return false

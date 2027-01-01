@@ -474,7 +474,7 @@ func ValidateNoLiteralJSONSecrets(body string) error {
 	}
 	var root interface{}
 	if err := json.Unmarshal([]byte(trimmed), &root); err != nil {
-		return nil
+		return nil //nolint:nilerr // non-JSON body: nothing to validate
 	}
 	return walkJSONSecrets(root)
 }

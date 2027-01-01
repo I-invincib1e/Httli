@@ -74,8 +74,8 @@ func TestContext_IOAndWriterSafeTTYDetection(t *testing.T) {
 	}
 
 	// Ensure DefaultEnv respects AllowLocalFiles=false and does not fall back to config.Global.
-	config.Global.DefaultEnv = "should_not_use_global"
-	t.Cleanup(func() { config.Global.DefaultEnv = "" })
+	config.Global.DefaultEnv = "should_not_use_global"  //nolint:staticcheck // intentionally setting the deprecated global to prove it is ignored
+	t.Cleanup(func() { config.Global.DefaultEnv = "" }) //nolint:staticcheck // cleanup for the deprecated global set above
 
 	noLocalCtx := NewContext(
 		WithPolicy(domain.SecurityPolicy{AllowLocalFiles: false}),

@@ -300,7 +300,7 @@ func (c *RefreshCoordinator) ExecuteWithRefresh(ctx context.Context, input Refre
 	}
 
 	// Strictly capped at maxRefreshAttempts (1) refresh + retry cycle.
-	for attempt := 0; attempt < maxRefreshAttempts; attempt++ {
+	if maxRefreshAttempts > 0 {
 		rec, _, refreshErr := c.Refresh(ctx, input.SessionKey, input.Profile, token, input.Refresher)
 		if refreshErr != nil {
 			return nil, refreshErr

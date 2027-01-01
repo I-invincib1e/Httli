@@ -203,7 +203,7 @@ func resolveAssertValue(resp *client.Response, usage *UsageStats, target string)
 		}
 		val, err := ExtractValue(resp.Body, target)
 		if err != nil {
-			return nil, false, nil
+			return nil, false, nil //nolint:nilerr // unextractable value counts as not found
 		}
 		return val, true, nil
 	}

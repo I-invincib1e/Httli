@@ -137,11 +137,6 @@ func DisplayRequestTo(sinks Sinks, cfg *config.Config, st *styles.Styles) {
 	}
 }
 
-// renderStatus renders status code with appropriate color
-func renderStatus(statusCode int, statusText string) string {
-	return renderStatusForWriter(os.Stdout, statusCode, statusText)
-}
-
 func renderStatusForWriter(w io.Writer, statusCode int, statusText string) string {
 	color := styles.StatusColorForWriter(statusCode, w)
 	if color == "" {
@@ -306,10 +301,6 @@ func marshalPrettyJSON(v interface{}) ([]byte, error) {
 	return bytes.TrimRight(buf.Bytes(), "\r\n"), nil
 }
 
-func maskResponseHeaders(h http.Header) map[string][]string {
-	return maskResponseHeadersWithScrubber(h, nil)
-}
-
 func maskResponseHeadersWithScrubber(h http.Header, scrubber domain.SecretScrubber) map[string][]string {
 	maskedHeaders := make(map[string][]string, len(h))
 	for k, vals := range h {
@@ -331,10 +322,6 @@ func maskResponseHeadersWithScrubber(h http.Header, scrubber domain.SecretScrubb
 	return maskedHeaders
 }
 
-func printMaskedHeaders(h http.Header, st *styles.Styles) {
-	printMaskedHeadersTo(os.Stdout, h, st, nil)
-}
-
 func printMaskedHeadersTo(w io.Writer, h http.Header, st *styles.Styles, scrubber domain.SecretScrubber) {
 	masked := maskResponseHeadersWithScrubber(h, scrubber)
 	keys := make([]string, 0, len(masked))
@@ -347,11 +334,6 @@ func printMaskedHeadersTo(w io.Writer, h http.Header, st *styles.Styles, scrubbe
 		fmt.Fprintf(w, "  %s: %s\n", st.Key.Render(k), st.Value.Render(strings.Join(masked[k], ", ")))
 	}
 	fmt.Fprintln(w)
-}
-
-// displayResponseJSON outputs a structured JSON representation of the response
-func displayResponseJSON(cfg *config.Config, resp *client.Response) error {
-	return displayResponseJSONTo(os.Stdout, cfg, resp, nil)
 }
 
 func displayResponseJSONTo(w io.Writer, cfg *config.Config, resp *client.Response, scrubber domain.SecretScrubber) error {
@@ -459,12 +441,6 @@ func FormatExtractedValue(val interface{}) (string, error) {
 		}
 		return string(data), nil
 	}
-}
-
-// displayExtract extracts a value from JSON response body using dot notation
-// Supports: .data.token, .items[0].id, .count
-func displayExtract(cfg *config.Config, resp *client.Response) error {
-	return displayExtractTo(os.Stdout, cfg, resp)
 }
 
 func displayExtractTo(w io.Writer, cfg *config.Config, resp *client.Response) error {

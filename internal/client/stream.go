@@ -435,9 +435,7 @@ func readSSEStream(ctx context.Context, r io.Reader, start time.Time, emit func(
 					hasColon = true
 					field = line[:colon]
 					val = line[colon+1:]
-					if strings.HasPrefix(val, " ") {
-						val = val[1:]
-					}
+					val = strings.TrimPrefix(val, " ")
 				}
 				switch {
 				case hasColon && field == "event":

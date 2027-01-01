@@ -159,24 +159,6 @@ func urlPathContainsSecret(u *url.URL, secretValues []string, scrubber domain.Se
 	return false
 }
 
-func buildCheckRedirect(cfg *config.Config, allowedHosts string) func(req *http.Request, via []*http.Request) error {
-	var secrets []string
-	if cfg != nil {
-		if cfg.BearerToken != "" {
-			secrets = append(secrets, cfg.BearerToken)
-		}
-		if cfg.BasicAuth != "" {
-			secrets = append(secrets, cfg.BasicAuth)
-		}
-	}
-	return NewCheckRedirect(RedirectPolicy{
-		FollowRedirects: cfg != nil && cfg.FollowRedirects,
-		MaxRedirects:    10,
-		AllowedHosts:    allowedHosts,
-		SecretValues:    secrets,
-	})
-}
-
 func stripRedirectCredentials(req *http.Request, secretValues []string, scrubber domain.SecretScrubber) {
 	for k, vals := range req.Header {
 		if redact.IsSensitiveHeader(k) {

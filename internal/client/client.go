@@ -695,14 +695,6 @@ func effectiveExecutionAllowedHostsList(cfg *config.Config, opts ExecutionOption
 	return lists
 }
 
-func effectiveExecutionAllowedHosts(cfg *config.Config, opts ExecutionOptions) string {
-	lists := effectiveExecutionAllowedHostsList(cfg, opts)
-	if len(lists) == 0 {
-		return ""
-	}
-	return lists[0]
-}
-
 func checkExecutionPolicy(cfg *config.Config, policy domain.SecurityPolicy, allowedHostLists []string, targetURL string) error {
 	if (policy.ReadOnly || (cfg != nil && cfg.ReadOnly)) && !config.IsReadOnlyMethod(cfg.Method) {
 		return &domain.PolicyError{

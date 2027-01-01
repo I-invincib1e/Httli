@@ -324,11 +324,11 @@ func (r *ConnectionResolver) Resolve(_ context.Context, input ResolveInput) (*Re
 
 	// 5. Auto-matching by exact (scheme, host, port) origin only — NEVER match wildcards.
 	if parseErr != nil || u == nil {
-		return nil, nil
+		return nil, nil //nolint:nilerr // unparseable target simply matches no profile
 	}
 	targetOrigin, err := CanonicalOriginFromURL(u)
 	if err != nil {
-		return nil, nil
+		return nil, nil //nolint:nilerr // no canonical origin means no auto-match
 	}
 
 	for _, prof := range r.ordered {

@@ -94,7 +94,7 @@ func (st *streamTracker) observeEvent(ev client.StreamEvent) (extracted string, 
 	val, eErr := ExtractValue(trimmed, st.extractPath)
 	if eErr != nil || val == nil {
 		st.recordAltHint(trimmed)
-		return "", false, false, nil
+		return "", false, false, nil //nolint:nilerr // extraction miss is not a stream error
 	}
 	if s, ok := val.(string); ok {
 		if s == "" {

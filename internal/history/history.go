@@ -46,21 +46,9 @@ func decodeHistory(data []byte) ([]Entry, error) {
 func loadHistory() ([]Entry, error) {
 	data, err := workspace.ReadFileLocked(historyPath())
 	if err != nil {
-		return nil, nil // no history yet is fine
+		return nil, nil //nolint:nilerr // no history yet is fine
 	}
 	return decodeHistory(data)
-}
-
-func saveHistory(entries []Entry) error {
-	path := historyPath()
-	if err := storage.EnsureDir(path); err != nil {
-		return err
-	}
-	data, err := json.MarshalIndent(entries, "", "  ")
-	if err != nil {
-		return err
-	}
-	return workspace.AtomicWriteFile(path, append(data, '\n'))
 }
 
 // Record appends a metadata-only entry to history (sliding window of maxHistory).

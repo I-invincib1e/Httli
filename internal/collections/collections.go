@@ -85,10 +85,6 @@ func decodeStorageBytes(data []byte) (Storage, error) {
 	return s, err
 }
 
-func loadStorage() (Storage, error) {
-	return loadStorageFromWorkspace(nil)
-}
-
 func loadStorageFromWorkspace(ws *workspace.Workspace) (Storage, error) {
 	path, _, err := collectionsPathForWorkspace(ws)
 	if err != nil {
@@ -107,10 +103,6 @@ func encodeStorage(s Storage) ([]byte, error) {
 		return nil, err
 	}
 	return append(data, '\n'), nil
-}
-
-func updateStorage(fn func(s *Storage) error) error {
-	return updateStorageInWorkspace(nil, fn)
 }
 
 func updateStorageInWorkspace(ws *workspace.Workspace, fn func(s *Storage) error) error {

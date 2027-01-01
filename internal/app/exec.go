@@ -434,7 +434,6 @@ func ExecuteCLIRequest(ctx context.Context, rtCtx *runtime.Context, cfg *config.
 			}
 			extraSecrets = append(extraSecrets, refreshed.AccessToken, refreshed.RefreshToken)
 			scrubber = refreshScrubber()
-			outW = reqCtx.Out()
 			errW = reqCtx.Err()
 			sinks.Scrubber = scrubber
 			sc, cb = output.NewStreamCollector(workCfg)

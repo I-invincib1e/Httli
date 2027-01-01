@@ -624,7 +624,7 @@ func (s *Server) formatAndCapBody(raw []byte, alreadyTruncated bool, maxBytes in
 	truncated := alreadyTruncated
 	encoding := "utf-8"
 	var content string
-	byteLen := len(scrubbed)
+	var byteLen int
 
 	if utf8.Valid(scrubbed) {
 		if maxBytes > 0 && len(scrubbed) > maxBytes {

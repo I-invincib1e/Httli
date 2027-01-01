@@ -163,6 +163,8 @@ func (t *openAPISchemaType) UnmarshalYAML(value *yaml.Node) error {
 		if s != "" {
 			*t = []string{s}
 		}
+	case yaml.DocumentNode, yaml.MappingNode, yaml.AliasNode:
+		// Not a scalar/sequence type value; leave unset.
 	case yaml.SequenceNode:
 		var list []string
 		if err := value.Decode(&list); err != nil {
