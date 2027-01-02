@@ -45,10 +45,14 @@ func EvaluateAssertions(resp *client.Response, exprs []string) error {
 
 // EvaluateAssertionsWithUsage checks all --assert expressions against resp and extracted UsageStats.
 func EvaluateAssertionsWithUsage(resp *client.Response, usage *UsageStats, exprs []string) error {
+	var failures []string
 	for _, raw := range exprs {
 		if err := evalSingleAssertion(resp, usage, raw); err != nil {
-			return err
+			failures = append(failures, err.Error())
 		}
+	}
+	if len(failures) > 0 {
+		return fmt.Errorf("%s", strings.Join(failures, "; "))
 	}
 	return nil
 }

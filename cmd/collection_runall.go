@@ -338,6 +338,25 @@ func runCollectionAll(args []string) int {
 		results = append(results, res)
 	}
 
+	if runCfg.ReportJUnit != "" {
+		cases := make([]output.JUnitCase, 0, len(results))
+		for _, r := range results {
+			cases = append(cases, output.JUnitCase{
+				Name: r.Name, Classname: "httli run-all",
+				DurationMs: r.DurationMs, StatusCode: r.StatusCode, Error: r.Error,
+			})
+		}
+		var buf strings.Builder
+		if err := output.WriteJUnitReport(&buf, "httli run-all", cases); err != nil {
+			fmt.Fprintf(errW, "Error writing JUnit report: %v\n", err)
+			return 1
+		}
+		if err := os.WriteFile(runCfg.ReportJUnit, []byte(buf.String()), 0o644); err != nil {
+			fmt.Fprintf(errW, "Error writing JUnit report: %v\n", err)
+			return 1
+		}
+	}
+
 	// Print Summary
 	if !runCfg.Silent {
 		if runCfg.Format == "json" {

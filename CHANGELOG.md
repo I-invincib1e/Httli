@@ -6,6 +6,11 @@ All notable changes to Httli are documented here.
 
 ## [Unreleased]
 
+### 🧪 CI Reporting
+
+- **JUnit XML report for `run-all`** — `httli col run-all --report-junit report.xml` writes a JUnit testsuites report (per-request testcase, duration, failure for errors and HTTP >= 400) for CI dashboards. CLI-only: blocked when local files are disallowed (runner/MCP), and error text is secret-scrubbed before writing.
+- **All assertion failures reported** — `--assert` evaluation now collects every failure instead of stopping at the first.
+
 ---
 
 ## [v1.4.0] — 2027-01-02
