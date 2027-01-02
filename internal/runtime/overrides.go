@@ -114,6 +114,7 @@ func ApplyPrivilegedMutators(cfg *config.Config, policy domain.SecurityPolicy, e
 	}
 	if mutators.URL != nil {
 		cand.URL = *mutators.URL
+		cand.Query = nil
 	}
 	if len(mutators.Headers) > 0 {
 		if cand.Headers == nil {

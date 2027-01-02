@@ -170,3 +170,24 @@ func TestCLI_SavedQueryTargets(t *testing.T) {
 		}
 	}
 }
+
+func TestCLI_ReplaceURLDropsSavedQuery(t *testing.T) {
+	work, tmp := setupCLIWorkspace(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, r.URL.RawQuery)
+	}))
+	defer srv.Close()
+	if res := runCLI(t, work, tmp, nil, "col", "save", "items", "-u", "{{OLD_URL}}", "--query", "limit=10"); res.ExitCode != 0 {
+		t.Fatal(res.Stderr)
+	}
+	env := map[string]string{"NEW_URL": srv.URL}
+	for _, command := range []string{"run", "update"} {
+		res := runCLI(t, work, tmp, env, "col", command, "items", "-u", "{{NEW_URL}}", "--query", "page=2", "--raw")
+		if command == "update" && res.ExitCode == 0 {
+			res = runCLI(t, work, tmp, env, "col", "run", "items", "--raw")
+		}
+		if res.ExitCode != 0 || strings.TrimSpace(res.Stdout) != "page=2" {
+			t.Errorf("%s: unexpected replacement query %+v", command, res)
+		}
+	}
+}

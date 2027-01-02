@@ -241,6 +241,10 @@ func (c *Config) ApplyOverrides(runCfg *Config) {
 		if runCfg.HasFlag("data") || runCfg.HasFlag("file") || runCfg.HasFlag("json") {
 			c.Body = runCfg.Body
 		}
+		if runCfg.HasFlag("url") {
+			c.URL = runCfg.URL
+			c.Query = nil
+		}
 		if runCfg.HasFlag("query") && len(runCfg.Query) > 0 {
 			c.Query = append(append([]string(nil), c.Query...), runCfg.Query...)
 		}
@@ -258,9 +262,6 @@ func (c *Config) ApplyOverrides(runCfg *Config) {
 		}
 		if runCfg.HasFlag("method") {
 			c.Method = runCfg.Method
-		}
-		if runCfg.HasFlag("url") {
-			c.URL = runCfg.URL
 		}
 		if runCfg.HasFlag("timeout") {
 			c.Timeout = runCfg.Timeout
