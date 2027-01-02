@@ -55,25 +55,43 @@ func writeJUnitReportFile(path string, cases []output.JUnitCase) error {
 	if err := output.WriteJUnitReport(&buf, "httli run-all", cases); err != nil {
 		return err
 	}
-	// Atomic replacement must update the report behind an existing symlink.
-	info, err := os.Lstat(path)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	target, err := junitReportTarget(path)
+	if err != nil {
 		return err
 	}
-	if info != nil && info.Mode()&os.ModeSymlink != 0 {
-		path, err = filepath.EvalSymlinks(path)
-		if err != nil {
-			return err
+	return workspace.WriteOutputFile(target, []byte(buf.String()))
+}
+
+// Follow final-component links even when the report has yet to be created.
+func junitReportTarget(path string) (string, error) {
+	const maxLinks = 40
+	for links := 0; ; links++ {
+		info, err := os.Lstat(path)
+		if errors.Is(err, os.ErrNotExist) {
+			return path, nil
 		}
-		info, err = os.Stat(path)
 		if err != nil {
-			return err
+			return "", err
 		}
+		if info.Mode().IsRegular() {
+			return path, nil
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			return "", fmt.Errorf("JUnit report path %q is not a regular file", path)
+		}
+		if links >= maxLinks {
+			return "", fmt.Errorf("too many symbolic links resolving JUnit report %q", path)
+		}
+		target, err := os.Readlink(path)
+		if err != nil {
+			return "", err
+		}
+		if !filepath.IsAbs(target) {
+			dir, _ := filepath.Split(path)
+			target = dir + target
+		}
+		path = target
 	}
-	if info != nil && !info.Mode().IsRegular() {
-		return fmt.Errorf("JUnit report path %q is not a regular file", path)
-	}
-	return workspace.WriteOutputFile(path, []byte(buf.String()))
 }
 
 func scrubOutcome(rtCtx *runtime.Context, outcome *app.CLIExecutionOutcome, s string) string {

@@ -252,16 +252,33 @@ func TestWriteJUnitReportPreservesSymlink(t *testing.T) {
 	if err := os.Symlink(filepath.Base(target), link); err != nil {
 		t.Fatal(err)
 	}
-	if err := writeJUnitReportFile(link, nil); err != nil {
+	for _, state := range []string{"existing", "missing"} {
+		if state == "missing" {
+			if err := os.Remove(target); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := writeJUnitReportFile(link, nil); err != nil {
+			t.Fatal(err)
+		}
+		if dest, err := os.Readlink(link); err != nil || dest != filepath.Base(target) {
+			t.Fatalf("report link changed: %q (%v)", dest, err)
+		}
+		if data, err := os.ReadFile(target); err != nil || !strings.Contains(string(data), "<testsuites") {
+			t.Fatalf("expected updated report: %q (%v)", data, err)
+		}
+		if info, err := os.Stat(target); err != nil || info.Mode().Perm() != 0600 {
+			t.Fatalf("expected private report: %v (%v)", info, err)
+		}
+	}
+}
+
+func TestWriteJUnitReportRejectsLinkCycle(t *testing.T) {
+	link := filepath.Join(t.TempDir(), "loop.xml")
+	if err := os.Symlink(link, link); err != nil {
 		t.Fatal(err)
 	}
-	if dest, err := os.Readlink(link); err != nil || dest != filepath.Base(target) {
-		t.Fatalf("report link changed: %q (%v)", dest, err)
-	}
-	if data, err := os.ReadFile(target); err != nil || !strings.Contains(string(data), "<testsuites") {
-		t.Fatalf("expected updated report: %q (%v)", data, err)
-	}
-	if info, err := os.Stat(target); err != nil || info.Mode().Perm() != 0600 {
-		t.Fatalf("expected private report: %v (%v)", info, err)
+	if err := writeJUnitReportFile(link, nil); err == nil {
+		t.Fatal("expected symlink loop error")
 	}
 }
