@@ -6,6 +6,10 @@ All notable changes to Httli are documented here.
 
 ## [Unreleased]
 
+### 🧪 CI Reporting
+
+- **JUnit XML report for `run-all`** — `httli col run-all --report-junit report.xml` writes a JUnit testsuites report (per-request testcase, duration, failure for errors and HTTP >= 400) for CI dashboards. CLI-only: blocked when local files are disallowed (runner/MCP), and error text is secret-scrubbed before writing.
+- **All assertion failures reported** — `--assert` evaluation now collects every failure instead of stopping at the first.
 ### 🌊 Stream Semantics
 
 - **Finish reason & mid-stream errors** — Stream diagnostics now extract `finish_reason`/`stop_reason`/`finishReason` (OpenAI, Anthropic, Gemini shapes) and count mid-stream error frames (`event: error`, `{"error":…}` under HTTP 200) with a capped, scrubbed last-error message. New `--assert` targets: `finish_reason`, `error_events`. JSON stream summary gains `finish_reason`, `error_events`, `last_error`, `gap_p50_ms`, `gap_p95_ms`; `--diag` shows event-gap p50/p95.

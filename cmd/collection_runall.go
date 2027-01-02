@@ -56,6 +56,7 @@ func writeJUnitReportFile(path string, cases []output.JUnitCase) error {
 		return err
 	}
 	return os.WriteFile(path, []byte(buf.String()), 0o600)
+	return os.WriteFile(path, []byte(buf.String()), 0o644)
 }
 
 func scrubOutcome(rtCtx *runtime.Context, outcome *app.CLIExecutionOutcome, s string) string {
@@ -96,6 +97,7 @@ func runCollectionAll(args []string) int {
 	}
 
 	if runCfg.ReportJUnit != "" && (strings.EqualFold(policy.Role, domain.RoleRunner) || strings.EqualFold(policy.Role, domain.RoleViewer) || !policy.AllowLocalFiles) {
+	if runCfg.ReportJUnit != "" && (strings.EqualFold(policy.Role, domain.RoleRunner) || strings.EqualFold(policy.Role, domain.RoleViewer)) {
 		fmt.Fprintln(os.Stderr, "Error: --report-junit is blocked for runner/viewer roles (local file write)")
 		return 1
 	}
@@ -125,6 +127,13 @@ func runCollectionAll(args []string) int {
 	}
 	outW := rtCtx.Out()
 	errW := rtCtx.Err()
+
+	if ws.Source == workspace.SourceFlag {
+		if info, err := os.Stat(ws.Root); err != nil || !info.IsDir() {
+			fmt.Fprintf(errW, "Error: workspace %q does not exist\n", ws.Root)
+			return 1
+		}
+	}
 
 	allNames, err := collections.ListAllNamesInWorkspace(ws)
 	// A fresh workspace has no collection store yet. Still replace a stale CI report.

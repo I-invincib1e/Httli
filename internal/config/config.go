@@ -382,6 +382,9 @@ func parseFlagsWithOptions(args []string, loadEnv bool) (*Config, error) {
 	var method, url, body, jsonBody, bodyFile, bearerToken, basicAuth, outputFile, env, cacert string
 	var format, extract, allowHosts, usage, connName, reportJUnit string
 	var headerFlags, queryFlags, assertFlags, captureFlags stringSliceFlag
+	var method, url, body, bodyFile, bearerToken, basicAuth, outputFile, env, cacert string
+	var format, extract, allowHosts, usage, connName, reportJUnit string
+	var headerFlags, assertFlags, captureFlags stringSliceFlag
 	var timeout, idleTimeout time.Duration
 	var retry, retryDelay, maxBytes, order int
 	var followRedirects, insecure, silent, quiet, verbose, statusOnly, ignoreMissingEnv, dryRun, noHistory, stream, diag, readOnly bool
