@@ -33,4 +33,17 @@ func TestObserveStreamSemantics(t *testing.T) {
 	if diag2.ErrorEvents != 0 {
 		t.Fatalf("null error counted: %+v", diag2)
 	}
+	diag3 := &StreamDiagnostics{}
+	observeStreamSemantics(diag3, "", []byte(`{"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"}}}`))
+	if diag3.FinishReason != "max_output_tokens" {
+		t.Fatalf("incomplete_details reason = %q", diag3.FinishReason)
+	}
+	for _, trunc := range []string{"length", "max_tokens", "max_output_tokens", "MAX_TOKENS"} {
+		if !IsTruncatedFinishReason(trunc) {
+			t.Errorf("expected IsTruncatedFinishReason(%q) = true", trunc)
+		}
+	}
+	if IsTruncatedFinishReason("stop") || IsTruncatedFinishReason("end_turn") {
+		t.Error("non-truncated reason reported truncated")
+	}
 }

@@ -113,3 +113,112 @@ func TestCLI_RunAll_FailFastHTTPBeforeCapture(t *testing.T) {
 		t.Fatalf("expected fail-fast on HTTP 503, got exit %d: %s", res.ExitCode, res.Stdout)
 	}
 }
+
+func TestCLI_RunAll_JUnitEmpty(t *testing.T) {
+	work, tmp := setupCLIWorkspace(t)
+	path := filepath.Join(work, "report.xml")
+	for _, prefix := range []string{"", "missing/"} {
+		args := []string{"col", "run-all"}
+		if prefix != "" {
+			if res := runCLI(t, work, tmp, nil, "col", "save", "other", "-u", "https://example.com"); res.ExitCode != 0 {
+				t.Fatal(res.Stderr)
+			}
+			args = append(args, prefix)
+		}
+		if err := os.WriteFile(path, []byte("stale"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		res := runCLI(t, work, tmp, nil, append(args, "--report-junit", "report.xml")...)
+		if res.ExitCode != 0 {
+			t.Fatal(res.Stderr)
+		}
+		report, err := os.ReadFile(path)
+		if err != nil || !strings.Contains(string(report), `<testsuites tests="0"`) || strings.Contains(string(report), "<testcase") {
+			t.Fatalf("expected empty report for prefix %q, got %s (%v)", prefix, report, err)
+		}
+		res = runCLI(t, work, tmp, nil, append(args, "--report-junit", ".")...)
+		if res.ExitCode == 0 || !strings.Contains(res.Stderr, "Error writing JUnit report") {
+			t.Fatalf("expected report write error, got %+v", res)
+		}
+	}
+}
+
+func TestCLI_RunAll_JUnitBlocked(t *testing.T) {
+	work, tmp := setupCLIWorkspace(t)
+	path := filepath.Join(work, "report.xml")
+	if err := os.WriteFile(path, []byte("original"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		role, want string
+	}{
+		{"runner", "blocked"},
+		{"viewer", "viewer cannot execute"},
+		{"owner", "not supported with --remote"},
+	} {
+		args := []string{"col", "run-all", "--report-junit=report.xml"}
+		if tc.role == "owner" {
+			args = append(args, "--remote")
+		}
+		res := runCLI(t, work, tmp, map[string]string{"HTTLI_ROLE": tc.role}, args...)
+		if res.ExitCode == 0 || !strings.Contains(res.Stderr, tc.want) {
+			t.Fatalf("expected %q for %s, got %+v", tc.want, tc.role, res)
+		}
+		if data, err := os.ReadFile(path); err != nil || string(data) != "original" {
+			t.Fatalf("unexpected file change for %s: %v", tc.role, err)
+		}
+	}
+}
+
+func TestCLI_RunAll_JUnitScrubsConnection(t *testing.T) {
+	work, tmp := setupCLIWorkspace(t)
+	const value = "junit-test-credential"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+value {
+			t.Error("missing connection authorization")
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{"echo": strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")})
+	}))
+	defer srv.Close()
+	if res := runCLI(t, work, tmp, nil, "conn", "add", "demo", "--base-url", srv.URL,
+		"--auth-type", "bearer", "--token-ref", "DEMO_VALUE", "--allow-local-dev"); res.ExitCode != 0 {
+		t.Fatal(res.Stderr)
+	}
+	if res := runCLI(t, work, tmp, nil, "col", "save", "echo", "-u", "@demo/echo", "--assert", ".echo=expected"); res.ExitCode != 0 {
+		t.Fatal(res.Stderr)
+	}
+	res := runCLI(t, work, tmp, map[string]string{"DEMO_VALUE": value}, "col", "run-all", "--report-junit=report.xml")
+	report, err := os.ReadFile(filepath.Join(work, "report.xml"))
+	if err != nil || res.ExitCode != 1 || !strings.Contains(string(report), "assertion failed") || !strings.Contains(string(report), "[REDACTED]") {
+		t.Fatalf("expected masked assertion failure, exit %d, read error %v", res.ExitCode, err)
+	}
+	if strings.Contains(string(report)+res.Stdout+res.Stderr, value) {
+		t.Fatal("connection credential in batch output")
+	}
+}
+
+func TestCLI_RunAll_RunsEveryAssertionAndReportsAllFailures(t *testing.T) {
+	work, tmp := setupCLIWorkspace(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(200)
+		_, _ = io.WriteString(w, `{"a":1,"b":2}`)
+	}))
+	defer srv.Close()
+
+	if res := runCLI(t, work, tmp, nil, "col", "save", "multi", "-u", srv.URL,
+		"--assert", "status=200", "--assert", ".a=99", "--assert", ".b=88"); res.ExitCode != 0 {
+		t.Fatal(res.Stderr)
+	}
+	res := runCLI(t, work, tmp, nil, "col", "run-all", "--report-junit", "all-asserts.xml")
+	if res.ExitCode != 1 {
+		t.Fatalf("expected exit 1, got %d (stdout=%s stderr=%s)", res.ExitCode, res.Stdout, res.Stderr)
+	}
+	report, err := os.ReadFile(filepath.Join(work, "all-asserts.xml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	combined := res.Stdout + string(report)
+	if !strings.Contains(combined, ".a=99") || !strings.Contains(combined, ".b=88") {
+		t.Fatalf("expected both assertion failures in output & JUnit report:\n%s", combined)
+	}
+}

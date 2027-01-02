@@ -566,3 +566,80 @@ func TestExecuteRequest_TLSInsecureAndCACert(t *testing.T) {
 		t.Errorf("expected invalid PEM error, got %v", err)
 	}
 }
+
+func TestExecuteRequest_RetryMethodSafety(t *testing.T) {
+	runStatusCase := func(t *testing.T, method string, retryUnsafe bool, status int, header string, wantCalls int) {
+		t.Helper()
+		calls := 0
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls++
+			if calls == 1 {
+				if header != "" {
+					w.Header().Set("Retry-After", header)
+				}
+				w.WriteHeader(status)
+				return
+			}
+			w.WriteHeader(200)
+		}))
+		defer srv.Close()
+
+		cfg := makeConfig(srv.URL)
+		cfg.Method = method
+		cfg.Retry = 2
+		cfg.RetryDelay = 0
+		cfg.RetryUnsafe = retryUnsafe
+
+		resp, err := ExecuteRequest(cfg)
+		if err != nil {
+			t.Fatalf("%s retryUnsafe=%v status=%d unexpected error: %v", method, retryUnsafe, status, err)
+		}
+		if calls != wantCalls {
+			t.Fatalf("%s retryUnsafe=%v status=%d calls = %d, want %d (status=%d)", method, retryUnsafe, status, calls, wantCalls, resp.StatusCode)
+		}
+	}
+
+	// Non-idempotent methods must not retry 5xx or 429 by default.
+	runStatusCase(t, "POST", false, http.StatusInternalServerError, "", 1)
+	runStatusCase(t, "POST", false, http.StatusTooManyRequests, "0", 1)
+	runStatusCase(t, "PATCH", false, http.StatusBadGateway, "", 1)
+	runStatusCase(t, "PATCH", false, http.StatusTooManyRequests, "0", 1)
+
+	// Explicit opt-in retries POST and PATCH on 5xx and 429.
+	runStatusCase(t, "POST", true, http.StatusInternalServerError, "", 2)
+	runStatusCase(t, "POST", true, http.StatusTooManyRequests, "0", 2)
+	runStatusCase(t, "PATCH", true, http.StatusServiceUnavailable, "", 2)
+
+	// Idempotent methods retry by default on 5xx and 429.
+	runStatusCase(t, "PUT", false, http.StatusInternalServerError, "", 2)
+	runStatusCase(t, "DELETE", false, http.StatusTooManyRequests, "0", 2)
+
+	// Network error: POST/PATCH must not retry by default, but retry when RetryUnsafe=true; GET retries by default.
+	closedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	closedURL := closedSrv.URL
+	closedSrv.Close()
+
+	runNetCase := func(t *testing.T, method string, retryUnsafe bool, wantRetryMsg bool) {
+		t.Helper()
+		cfg := makeConfig(closedURL)
+		cfg.Method = method
+		cfg.Retry = 2
+		cfg.RetryDelay = 0
+		cfg.RetryUnsafe = retryUnsafe
+
+		_, err := ExecuteRequest(cfg)
+		if err == nil {
+			t.Fatalf("expected network error for %s", method)
+		}
+		gotRetryMsg := strings.Contains(err.Error(), "after 2 retries")
+		if gotRetryMsg != wantRetryMsg {
+			t.Fatalf("%s retryUnsafe=%v err=%q (wantRetryMsg=%v)", method, retryUnsafe, err.Error(), wantRetryMsg)
+		}
+	}
+
+	runNetCase(t, "POST", false, false)
+	runNetCase(t, "PATCH", false, false)
+	runNetCase(t, "POST", true, true)
+	runNetCase(t, "PATCH", true, true)
+	runNetCase(t, "GET", false, true)
+}

@@ -22,6 +22,12 @@ func TestCLI_StreamParity(t *testing.T) {
 		case "/binary":
 			w.Header().Set("Content-Type", "text/plain")
 			w.Write([]byte{0xff, 'a'})
+		case "/sse-error":
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\nevent: error\ndata: {\"error\":{\"message\":\"upstream fail\"}}\n\ndata: [DONE]\n\n")
+		case "/sse-trunc":
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"}}\n\n")
 		}
 	}))
 	defer srv.Close()
@@ -88,6 +94,29 @@ func TestCLI_StreamParity(t *testing.T) {
 		}
 		if got := run(t, "/binary", "--raw"); got.Stdout != "\xffa" || got.Stderr != "" {
 			t.Fatalf("raw output changed bytes: %+v", got)
+		}
+	})
+
+	t.Run("sseErrorExitsNonzero", func(t *testing.T) {
+		res := runCLI(t, workDir, tmpRoot, nil, srv.URL+"/sse-error", "--stream", "--diag", "--no-history")
+		if res.ExitCode == 0 {
+			t.Fatalf("expected nonzero exit on SSE error event, got 0 (stdout=%q)", res.Stdout)
+		}
+		if strings.Contains(res.Stdout, "Stream completed successfully") || !strings.Contains(res.Stdout, "Stream failed with 1 error event(s)") {
+			t.Fatalf("unexpected diagnostics output: %q", res.Stdout)
+		}
+	})
+
+	t.Run("sseTruncationDiagAndAssert", func(t *testing.T) {
+		res := run(t, "/sse-trunc", "--diag")
+		if strings.Contains(res.Stdout, "Stream completed successfully") ||
+			!strings.Contains(res.Stdout, "max_tokens") ||
+			!strings.Contains(res.Stdout, "Stream truncated (max_tokens)") {
+			t.Fatalf("expected truncated stop_reason diagnostics, got: %q", res.Stdout)
+		}
+		failRes := runCLI(t, workDir, tmpRoot, nil, srv.URL+"/sse-trunc", "--stream", "--diag", "--assert", "!truncated", "--no-history")
+		if failRes.ExitCode == 0 || !strings.Contains(failRes.Stderr, "Assertion failed") {
+			t.Fatalf("expected assertion failure on truncated stream, got exit=%d stderr=%q", failRes.ExitCode, failRes.Stderr)
 		}
 	})
 }

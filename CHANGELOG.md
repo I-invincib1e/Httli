@@ -11,6 +11,14 @@ All notable changes to Httli are documented here.
 - **Finish reason & mid-stream errors** — Stream diagnostics now extract `finish_reason`/`stop_reason`/`finishReason` (OpenAI, Anthropic, Gemini shapes) and count mid-stream error frames (`event: error`, `{"error":…}` under HTTP 200) with a capped, scrubbed last-error message. New `--assert` targets: `finish_reason`, `error_events`. JSON stream summary gains `finish_reason`, `error_events`, `last_error`, `gap_p50_ms`, `gap_p95_ms`; `--diag` shows event-gap p50/p95.
 - **Cached & reasoning tokens** — `--usage` presets now also extract cached tokens (OpenAI `prompt_tokens_details.cached_tokens`, Anthropic `cache_read_input_tokens`, Gemini `cachedContentTokenCount`) and reasoning tokens (OpenAI `reasoning_tokens`, Gemini `thoughtsTokenCount`), shown in `--diag` and assertable via `cached_tokens` / `reasoning_tokens`.
 
+### 🛠️ Reliability, CLI Ergonomics & CI Reporting
+
+- **Safe retry defaults (`--retry-unsafe`)** — `--retry` now retries only safe/idempotent HTTP methods (`GET`, `HEAD`, `OPTIONS`, `TRACE`, `PUT`, `DELETE`) by default; retrying non-idempotent methods (`POST`, `PATCH`) requires explicit `--retry-unsafe` (#5).
+- **Stream error exit codes & truncation diagnostics** — Streams emitting `event: error` or upstream error frames now exit nonzero (`1`) and report error status in `--diag`; truncated completions (`finish_reason` / `stop_reason` such as `length`, `max_tokens`, `max_output_tokens`) report truncation in diagnostics and can fail assertions via `truncated`, `!truncated`, `finish_reason`, or `stop_reason` (#6).
+- **Postman Digest auth warning** — Importing Postman collections with `digest` auth now emits an explicit warning and omits auth instead of silently downgrading to Basic auth (#7).
+- **JUnit XML report & full assertion reporting** — `--assert` now evaluates every assertion and lists all failures, and `httli col run-all --report-junit <path>` writes secret-scrubbed JUnit testsuites XML reports (#8).
+- **Request `--json` & `--query` flags** — Added `--json` (payload + `Content-Type`/`Accept: application/json` defaults) and repeatable URL-encoded `--query k=v` flags (#9).
+
 ---
 
 ## [v1.4.0] — 2027-01-02

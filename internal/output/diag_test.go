@@ -199,3 +199,76 @@ func TestDiagnosticsEscapeUpstreamControls(t *testing.T) {
 		t.Fatalf("unexpected diagnostic text: %q", out)
 	}
 }
+
+func TestDiagnosticsAndAssertions_ErrorEventsAndTruncation(t *testing.T) {
+	truncResp := &client.Response{
+		StatusCode: 200,
+		Status:     "200 OK",
+		Streamed:   true,
+		StreamMode: client.StreamModeSSE,
+		EventCount: 3,
+		StreamDiag: &client.StreamDiagnostics{
+			FinishReason: "length",
+			Termination:  "[DONE]",
+		},
+	}
+	var truncBuf bytes.Buffer
+	DisplayDiagnosticsReport(&truncBuf, &config.Config{Diag: true}, truncResp, nil, nil, styles.New())
+	truncOut := truncBuf.String()
+	if strings.Contains(truncOut, "Stream completed successfully") {
+		t.Fatalf("truncated stream must not report success:\n%s", truncOut)
+	}
+	if !strings.Contains(truncOut, "Finish reason") || !strings.Contains(truncOut, "Stream truncated (length)") {
+		t.Fatalf("expected finish reason and truncation summary in:\n%s", truncOut)
+	}
+
+	// Assertions can fail on truncation via truncated / !truncated / finish_reason / stop_reason
+	for _, expr := range []string{"!truncated", "truncated==false", "finish_reason!=length", "stop_reason==end_turn"} {
+		if err := EvaluateAssertions(truncResp, []string{expr}); err == nil {
+			t.Errorf("expected assertion %q to fail on truncated response", expr)
+		}
+	}
+	if err := EvaluateAssertions(truncResp, []string{"truncated==true", "finish_reason==length"}); err != nil {
+		t.Errorf("expected positive truncation assertion to pass: %v", err)
+	}
+
+	okStream := &client.Response{
+		StatusCode: 200,
+		Streamed:   true,
+		StreamMode: client.StreamModeSSE,
+		EventCount: 2,
+		StreamDiag: &client.StreamDiagnostics{
+			FinishReason: "end_turn",
+			Termination:  "EOF",
+		},
+	}
+	if err := EvaluateAssertions(okStream, []string{"!truncated", "truncated==false", "stop_reason==end_turn"}); err != nil {
+		t.Errorf("expected non-truncated stop_reason assertion to pass: %v", err)
+	}
+
+	errResp := &client.Response{
+		StatusCode: 200,
+		Status:     "200 OK",
+		Streamed:   true,
+		StreamMode: client.StreamModeSSE,
+		EventCount: 2,
+		StreamDiag: &client.StreamDiagnostics{
+			ErrorEvents: 1,
+			LastError:   "rate_limit",
+			Termination: "error event",
+		},
+	}
+	var errBuf bytes.Buffer
+	DisplayDiagnosticsReport(&errBuf, &config.Config{Diag: true, Extract: ".choices[0].delta.content"}, errResp, nil, nil, styles.New())
+	if !strings.Contains(errBuf.String(), "Stream failed with 1 error event(s): rate_limit") {
+		t.Fatalf("expected explicit error result even with 0 tokens:\n%s", errBuf.String())
+	}
+
+	multiErr := EvaluateAssertionsWithUsage(&client.Response{
+		StatusCode: 200,
+		Body:       []byte(`{"a":1,"b":2}`),
+	}, nil, []string{".a==9", "status==200", ".b==8"})
+	if multiErr == nil || !strings.Contains(multiErr.Error(), ".a==9") || !strings.Contains(multiErr.Error(), ".b==8") {
+		t.Fatalf("expected all assertion failures collected, got: %v", multiErr)
+	}
+}

@@ -208,3 +208,47 @@ func TestValidateCollection_RejectsLiteralSecrets(t *testing.T) {
 		t.Fatal("expected ValidateCollection to reject literal X-API-Key header")
 	}
 }
+
+func TestImportPostmanCollection_DigestAuthWarnsAndNeverDowngradesToBasic(t *testing.T) {
+	raw := []byte(`{
+		"info": {"name": "DigestDemo", "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"},
+		"item": [
+			{
+				"name": "legacy-endpoint",
+				"request": {
+					"method": "GET",
+					"url": "https://api.example.com/secure",
+					"auth": {
+						"type": "digest",
+						"digest": [
+							{"key": "username", "value": "alice"},
+							{"key": "password", "value": "super-secret-digest-pw"}
+						]
+					}
+				}
+			}
+		]
+	}`)
+
+	res, err := ImportPostmanCollection(raw, PostmanOptions{})
+	if err != nil {
+		t.Fatalf("ImportPostmanCollection: %v", err)
+	}
+	req, ok := res.Collection.Requests["legacy-endpoint"]
+	if !ok {
+		t.Fatalf("missing imported request, got %v", sortedReqKeys(res.Collection.Requests))
+	}
+	if req.BasicAuth != "" || req.BearerToken != "" {
+		t.Fatalf("digest auth must never downgrade to Basic or Bearer auth, got BasicAuth=%q BearerToken=%q", req.BasicAuth, req.BearerToken)
+	}
+	if len(res.Warnings) == 0 || !strings.Contains(strings.ToLower(strings.Join(res.Warnings, "\n")), "digest") {
+		t.Fatalf("expected explicit digest warning, got warnings=%v", res.Warnings)
+	}
+	colJSON, err := json.Marshal(res.Collection)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(colJSON), "super-secret-digest-pw") {
+		t.Fatal("digest password leaked into imported collection JSON")
+	}
+}

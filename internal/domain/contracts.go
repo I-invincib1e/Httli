@@ -135,6 +135,7 @@ type PrivilegedMutators struct {
 type RequestData struct {
 	Method          string            `json:"method"`
 	URL             string            `json:"url"`
+	Query           []string          `json:"query,omitempty"`
 	Headers         map[string]string `json:"headers,omitempty"`
 	Body            string            `json:"body,omitempty"`
 	BearerToken     string            `json:"bearer_token,omitempty"`
@@ -146,6 +147,7 @@ type RequestData struct {
 	Retry           int               `json:"retry,omitempty"`
 	RetryDelay      int               `json:"retry_delay,omitempty"`
 	RetryBackoff    bool              `json:"retry_backoff,omitempty"`
+	RetryUnsafe     bool              `json:"retry_unsafe,omitempty"`
 	Stream          bool              `json:"stream,omitempty"`
 	Extract         string            `json:"extract,omitempty"`
 	IdleTimeoutStr  string            `json:"idle_timeout,omitempty"`

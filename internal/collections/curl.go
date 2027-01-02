@@ -835,6 +835,9 @@ func collectRequestPlaceholders(rd RequestData) []string {
 		}
 	}
 	scan(rd.URL)
+	for _, q := range rd.Query {
+		scan(q)
+	}
 	scan(rd.Body)
 	scan(rd.BearerToken)
 	scan(rd.BasicAuth)

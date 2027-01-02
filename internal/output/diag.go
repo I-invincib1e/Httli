@@ -283,6 +283,15 @@ func diagnosticResult(cfg *config.Config, resp *client.Response, streamErr error
 		return "HTML response received instead of expected API/stream payload", "warn"
 	}
 	if resp.Streamed && resp.StreamDiag != nil {
+		if resp.StreamDiag.ErrorEvents > 0 {
+			return fmt.Sprintf("Stream failed with %d error event(s): %s", resp.StreamDiag.ErrorEvents, diagnosticText(resp.StreamDiag.LastError)), "err"
+		}
+		if resp.StreamDiag.InvalidEvents > 0 {
+			return fmt.Sprintf("Stream completed with %d invalid event(s)", resp.StreamDiag.InvalidEvents), "warn"
+		}
+		if client.IsTruncatedFinishReason(resp.StreamDiag.FinishReason) {
+			return fmt.Sprintf("Stream truncated (%s)", diagnosticText(resp.StreamDiag.FinishReason)), "warn"
+		}
 		if cfg != nil && cfg.Extract != "" && resp.StreamDiag.TokenEvents == 0 {
 			if resp.StreamDiag.AltDeltaHint != "" {
 				return fmt.Sprintf("Stream ended with HTTP 200 but 0 extracted tokens (saw %s)", resp.StreamDiag.AltDeltaHint), "warn"
@@ -291,12 +300,6 @@ func diagnosticResult(cfg *config.Config, resp *client.Response, streamErr error
 		}
 		if (resp.StreamMode == client.StreamModeSSE || resp.StreamMode == client.StreamModeNDJSON) && resp.EventCount == 0 {
 			return "HTTP 200 stream ended with 0 framed events", "warn"
-		}
-		if resp.StreamDiag.ErrorEvents > 0 {
-			return fmt.Sprintf("Stream completed with %d error event(s): %s", resp.StreamDiag.ErrorEvents, diagnosticText(resp.StreamDiag.LastError)), "warn"
-		}
-		if resp.StreamDiag.InvalidEvents > 0 {
-			return fmt.Sprintf("Stream completed with %d invalid event(s)", resp.StreamDiag.InvalidEvents), "warn"
 		}
 		return "Stream completed successfully", "ok"
 	}

@@ -172,6 +172,11 @@ func PrepareExport(colStorage domain.CollectionStorage, conns *domain.Connection
 func buildExportItem(name string, rd domain.RequestData, resolver *conn.ConnectionResolver) ExportItem {
 	var prof *domain.ConnectionProfile
 	rawTarget := strings.TrimSpace(rd.URL)
+	if len(rd.Query) > 0 {
+		if withQuery, err := config.AppendQueryParams(rawTarget, rd.Query, true); err == nil {
+			rawTarget = withQuery
+		}
+	}
 
 	if resolver != nil {
 		if cname, rel, isAt, err := conn.ParseConnTarget(rawTarget); err == nil && isAt {

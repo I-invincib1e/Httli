@@ -72,6 +72,7 @@ func toCollectionsRequestData(rd domain.RequestData) collections.RequestData {
 	return collections.RequestData{
 		Method:          rd.Method,
 		URL:             rd.URL,
+		Query:           append([]string(nil), rd.Query...),
 		Headers:         rd.Headers,
 		Body:            rd.Body,
 		BearerToken:     rd.BearerToken,

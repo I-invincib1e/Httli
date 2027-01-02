@@ -357,6 +357,9 @@ func ExecuteCLIRequest(ctx context.Context, rtCtx *runtime.Context, cfg *config.
 	if err := reqScope.InterpolateConfig(workCfg); err != nil {
 		return nil, scrubber.ScrubError(err)
 	}
+	if err := workCfg.ResolveQueryParams(false); err != nil {
+		return nil, scrubber.ScrubError(err)
+	}
 	extraSecrets = appendUniqueSecrets(extraSecrets, collectRequestLiteralSecrets(workCfg)...)
 	scrubber = refreshScrubber()
 
@@ -556,6 +559,12 @@ func ExecuteCLIRequest(ctx context.Context, rtCtx *runtime.Context, cfg *config.
 	exitCode := 0
 	if workCfg.Fail && resp.StatusCode >= 400 {
 		exitCode = 22
+	}
+	if resp != nil && resp.Streamed && resp.StreamDiag != nil && resp.StreamDiag.ErrorEvents > 0 {
+		if !workCfg.Silent && !workCfg.Diag && workCfg.Format != "json" && !workCfg.StatusOnly {
+			fmt.Fprintf(errW, "Stream error (%d error event(s)): %s\n", resp.StreamDiag.ErrorEvents, scrubber.ScrubString(resp.StreamDiag.LastError))
+		}
+		exitCode = 1
 	}
 	return &CLIExecutionOutcome{
 		Resp:         resp,
