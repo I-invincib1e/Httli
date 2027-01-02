@@ -43,6 +43,11 @@ type StreamJSONSummary struct {
 	Events         int         `json:"events,omitempty"`
 	EmptyEvents    int         `json:"empty_events,omitempty"`
 	InvalidEvents  int         `json:"invalid_events,omitempty"`
+	ErrorEvents    int         `json:"error_events,omitempty"`
+	FinishReason   string      `json:"finish_reason,omitempty"`
+	LastError      string      `json:"last_error,omitempty"`
+	GapP50Ms       int64       `json:"gap_p50_ms,omitempty"`
+	GapP95Ms       int64       `json:"gap_p95_ms,omitempty"`
 	TokenEvents    int         `json:"token_events,omitempty"`
 	AltDeltaHint   string      `json:"alt_delta_hint,omitempty"`
 	LongestStallMs int64       `json:"longest_stall_ms,omitempty"`
@@ -658,7 +663,7 @@ func (sr *StreamRenderer) FinishAborted(resp *client.Response, streamErr error) 
 func (sr *StreamRenderer) buildJSONSummary(resp *client.Response, usageStats *UsageStats) StreamJSONSummary {
 	summary := StreamJSONSummary{
 		Type:        "summary",
-		OK:          resp.StatusCode < 400 && (resp.StreamDiag == nil || (!resp.StreamDiag.SawHTML && resp.StreamDiag.InvalidEvents == 0)),
+		OK:          resp.StatusCode < 400 && (resp.StreamDiag == nil || (!resp.StreamDiag.SawHTML && resp.StreamDiag.InvalidEvents == 0 && resp.StreamDiag.ErrorEvents == 0)),
 		Status:      resp.StatusCode,
 		StatusText:  resp.Status,
 		Mode:        string(resp.StreamMode),
@@ -679,6 +684,11 @@ func (sr *StreamRenderer) buildJSONSummary(resp *client.Response, usageStats *Us
 	if resp.StreamDiag != nil && (sr.cfg.Diag || resp.StreamDiag.InvalidEvents > 0 || resp.StreamDiag.LongestStall > 0 || resp.StreamDiag.Termination != "") {
 		summary.EmptyEvents = resp.StreamDiag.EmptyEvents
 		summary.InvalidEvents = resp.StreamDiag.InvalidEvents
+		summary.ErrorEvents = resp.StreamDiag.ErrorEvents
+		summary.FinishReason = resp.StreamDiag.FinishReason
+		summary.LastError = resp.StreamDiag.LastError
+		summary.GapP50Ms = resp.StreamDiag.GapP50.Milliseconds()
+		summary.GapP95Ms = resp.StreamDiag.GapP95.Milliseconds()
 		summary.TokenEvents = resp.StreamDiag.TokenEvents
 		summary.AltDeltaHint = resp.StreamDiag.AltDeltaHint
 		summary.LongestStallMs = resp.StreamDiag.LongestStall.Milliseconds()
