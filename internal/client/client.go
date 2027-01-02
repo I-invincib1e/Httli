@@ -24,6 +24,7 @@ import (
 
 	"github.com/I-invincib1e/httli/internal/config"
 	"github.com/I-invincib1e/httli/internal/domain"
+	"github.com/I-invincib1e/httli/internal/redact"
 )
 
 // Response holds the HTTP response data and protocol-specific timing metrics.
@@ -375,7 +376,11 @@ func executeRequestWithOptions(ctx context.Context, cfg *config.Config, opts Exe
 
 		if cb != nil && resp.StatusCode < 400 {
 			if mode := detectStreamMode(resp.Header, cfg.Stream); mode != StreamModeNone {
-				streamResp, streamErr := streamResponseBody(attemptCtx, cancelAttempt, resp, mode, cfg.Timeout, cfg.IdleTimeout, targetURL, start, ttfb, hasConn, connDur, isReused, cb)
+				scrubber := opts.Scrubber
+				if scrubber == nil {
+					scrubber = redact.NewScrubber(nil, redact.WithStaticSecrets(secretVals...))
+				}
+				streamResp, streamErr := streamResponseBody(attemptCtx, cancelAttempt, resp, mode, cfg.Timeout, cfg.IdleTimeout, targetURL, start, ttfb, hasConn, connDur, isReused, cb, scrubber)
 				cancelAttempt()
 				if streamResp != nil && streamResp.TTFB > streamResp.Duration {
 					streamResp.TTFB = streamResp.Duration

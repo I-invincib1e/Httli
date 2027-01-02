@@ -6,6 +6,11 @@ All notable changes to Httli are documented here.
 
 ## [Unreleased]
 
+### 🌊 Stream Semantics
+
+- **Finish reason & mid-stream errors** — Stream diagnostics now extract `finish_reason`/`stop_reason`/`finishReason` (OpenAI, Anthropic, Gemini shapes) and count mid-stream error frames (`event: error`, `{"error":…}` under HTTP 200) with a capped, scrubbed last-error message. New `--assert` targets: `finish_reason`, `error_events`. JSON stream summary gains `finish_reason`, `error_events`, `last_error`, `gap_p50_ms`, `gap_p95_ms`; `--diag` shows event-gap p50/p95.
+- **Cached & reasoning tokens** — `--usage` presets now also extract cached tokens (OpenAI `prompt_tokens_details.cached_tokens`, Anthropic `cache_read_input_tokens`, Gemini `cachedContentTokenCount`) and reasoning tokens (OpenAI `reasoning_tokens`, Gemini `thoughtsTokenCount`), shown in `--diag` and assertable via `cached_tokens` / `reasoning_tokens`.
+
 ---
 
 ## [v1.4.0] — 2027-01-02

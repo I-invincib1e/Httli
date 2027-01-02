@@ -167,3 +167,35 @@ func TestDisplayDiagnosticsReport_And_StreamAssertions(t *testing.T) {
 		t.Errorf("expected sibling field hint in --diag output:\n%s", hintBuf.String())
 	}
 }
+
+func TestOpenAIResponsesUsage(t *testing.T) {
+	ue, err := NewUsageExtractor("openai")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ue.ObserveJSON([]byte(`{"type":"response.completed","response":{"usage":{
+		"input_tokens":100,"output_tokens":42,
+		"input_tokens_details":{"cached_tokens":30},
+		"output_tokens_details":{"reasoning_tokens":12}
+	}}}`))
+	stats := ue.Finalize(nil)
+	if stats == nil || stats.InputTokens != 100 || stats.OutputTokens != 42 || stats.CachedTokens != 30 || stats.ReasoningTokens != 12 {
+		t.Fatalf("unexpected Responses usage: %+v", stats)
+	}
+}
+
+func TestDiagnosticsEscapeUpstreamControls(t *testing.T) {
+	resp := &client.Response{
+		StatusCode: 200, Streamed: true, StreamMode: client.StreamModeSSE, EventCount: 1,
+		StreamDiag: &client.StreamDiagnostics{
+			FinishReason: "stop\nforged", ErrorEvents: 1,
+			LastError: "bad\x1b[2J\rreset", UnframedBody: "raw\x07",
+		},
+	}
+	var buf bytes.Buffer
+	DisplayDiagnosticsReport(&buf, nil, resp, nil, nil, styles.New())
+	out := buf.String()
+	if strings.Contains(out, "\nforged") || strings.Contains(out, "\x1b[2J") || strings.ContainsAny(out, "\r\x07") || strings.Count(out, "bad") != 2 {
+		t.Fatalf("unexpected diagnostic text: %q", out)
+	}
+}

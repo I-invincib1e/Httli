@@ -184,6 +184,26 @@ func resolveAssertValue(resp *client.Response, usage *UsageStats, target string)
 			return nil, false, nil
 		}
 		return resp.StreamDiag.Termination, true, nil
+	case "error_events":
+		if resp.StreamDiag == nil {
+			return nil, false, nil
+		}
+		return float64(resp.StreamDiag.ErrorEvents), true, nil
+	case "finish_reason":
+		if resp.StreamDiag == nil || resp.StreamDiag.FinishReason == "" {
+			return nil, false, nil
+		}
+		return resp.StreamDiag.FinishReason, true, nil
+	case "cached_tokens":
+		if usage == nil || !usage.HasCached {
+			return nil, false, nil
+		}
+		return float64(usage.CachedTokens), true, nil
+	case "reasoning_tokens":
+		if usage == nil || !usage.HasReasoning {
+			return nil, false, nil
+		}
+		return float64(usage.ReasoningTokens), true, nil
 	case "input_tokens":
 		if usage == nil || !usage.HasInput {
 			return nil, false, nil
