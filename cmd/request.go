@@ -82,10 +82,10 @@ func checkLocalFileArgsBlocked(args []string) error {
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		switch {
-		case a == "-f", a == "--file", a == "--cacert", a == "-o", a == "--output":
+		case a == "-f", a == "--file", a == "--cacert", a == "-o", a == "--output", a == "--report-junit":
 			return fmt.Errorf("policy violation: %s is blocked when AllowLocalFiles is false", a)
 		case strings.HasPrefix(a, "--file="), strings.HasPrefix(a, "-f="),
-			strings.HasPrefix(a, "--cacert="), strings.HasPrefix(a, "-o="), strings.HasPrefix(a, "--output="):
+			strings.HasPrefix(a, "--cacert="), strings.HasPrefix(a, "-o="), strings.HasPrefix(a, "--output="), strings.HasPrefix(a, "--report-junit="):
 			return fmt.Errorf("policy violation: local file flag %q is blocked when AllowLocalFiles is false", a)
 		case (a == "-d" || a == "--data") && i+1 < len(args):
 			if strings.HasPrefix(args[i+1], "@") {

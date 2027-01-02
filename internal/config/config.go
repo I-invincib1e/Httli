@@ -43,13 +43,14 @@ type Config struct {
 	Conn             string // Explicit --conn <name> profile or saved RequestData.Connection
 
 	// Output control flags
-	Format   string // "json" for structured output, "" for pretty
-	Fail     bool   // exit 22 on HTTP 4xx/5xx
-	FailFast bool   // stop batch execution on first error
-	Raw      bool   // output raw body only, no chrome
-	Extract  string // dot-notation path to extract from JSON response
-	Shape    bool   // summarize JSON structure instead of printing full payload
-	MaxBytes int    // cap response output bytes for token budgets
+	Format      string // "json" for structured output, "" for pretty
+	Fail        bool   // exit 22 on HTTP 4xx/5xx
+	FailFast    bool   // stop batch execution on first error
+	ReportJUnit string // write JUnit XML report to this path (run-all, CLI only)
+	Raw         bool   // output raw body only, no chrome
+	Extract     string // dot-notation path to extract from JSON response
+	Shape       bool   // summarize JSON structure instead of printing full payload
+	MaxBytes    int    // cap response output bytes for token budgets
 
 	// Workflow assertions & in-memory captures
 	Assert  []string
@@ -344,7 +345,7 @@ func ParseFlagsNoEnv(args []string) (*Config, error) {
 
 func parseFlagsWithOptions(args []string, loadEnv bool) (*Config, error) {
 	var method, url, body, bodyFile, bearerToken, basicAuth, outputFile, env, cacert string
-	var format, extract, allowHosts, usage, connName string
+	var format, extract, allowHosts, usage, connName, reportJUnit string
 	var headerFlags, assertFlags, captureFlags stringSliceFlag
 	var timeout, idleTimeout time.Duration
 	var retry, retryDelay, maxBytes, order int
@@ -409,6 +410,7 @@ func parseFlagsWithOptions(args []string, loadEnv bool) (*Config, error) {
 	fs.StringVar(&format, "format", "", "Output format: 'json' for structured output")
 	registerBool("F", "fail", &fail, "Exit with code 22 on HTTP 4xx/5xx responses")
 	fs.BoolVar(&failFast, "fail-fast", false, "Stop batch execution on first error (for run-all)")
+	fs.StringVar(&reportJUnit, "report-junit", "", "Write JUnit XML report to path (for run-all CI)")
 	fs.BoolVar(&raw, "raw", false, "Output raw response body only (no headers, colors, or formatting)")
 	registerStr("x", "extract", &extract, "", "Extract a value from JSON response (dot notation: .data.token)")
 	fs.BoolVar(&shape, "shape", false, "Summarize JSON response structure instead of printing full payload")
@@ -538,6 +540,7 @@ func parseFlagsWithOptions(args []string, loadEnv bool) (*Config, error) {
 		Format:           format,
 		Fail:             fail,
 		FailFast:         failFast,
+		ReportJUnit:      reportJUnit,
 		Raw:              raw,
 		Extract:          extract,
 		Shape:            shape,
@@ -567,7 +570,7 @@ func IsValueFlag(flag string) bool {
 		"--cacert",
 		"-r", "--retry",
 		"--retry-delay",
-		"--idle-timeout",
+		"--idle-timeout", "--report-junit",
 		"--usage",
 		"--allow-hosts",
 		"--conn",
