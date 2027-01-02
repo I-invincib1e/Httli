@@ -154,7 +154,8 @@ func validateAssertTarget(lhs, full string) error {
 	switch lhs {
 	case "status", "duration_ms", "ttfb_ms", "ttfe_ms", "ttft_ms",
 		"connect_ms", "events", "empty_events", "invalid_events",
-		"tokens", "longest_stall_ms", "termination", "input_tokens", "output_tokens":
+		"tokens", "longest_stall_ms", "termination", "input_tokens", "output_tokens",
+		"error_events", "finish_reason", "cached_tokens", "reasoning_tokens":
 		return nil
 	default:
 		if strings.HasPrefix(lhs, ".") && len(lhs) > 1 {
@@ -166,8 +167,10 @@ func validateAssertTarget(lhs, full string) error {
 
 // UsageSpec defines JSON paths used to extract input/output token counts from responses or streams.
 type UsageSpec struct {
-	InputPaths  []string
-	OutputPaths []string
+	InputPaths     []string
+	OutputPaths    []string
+	CachedPaths    []string
+	ReasoningPaths []string
 }
 
 // ParseUsageSpec resolves a --usage adapter preset (openai, anthropic, ollama, gemini)
@@ -180,13 +183,16 @@ func ParseUsageSpec(raw string) (*UsageSpec, error) {
 	switch strings.ToLower(v) {
 	case "openai":
 		return &UsageSpec{
-			InputPaths:  []string{".usage.prompt_tokens", ".usage.input_tokens"},
-			OutputPaths: []string{".usage.completion_tokens", ".usage.output_tokens"},
+			InputPaths:     []string{".usage.prompt_tokens", ".usage.input_tokens"},
+			OutputPaths:    []string{".usage.completion_tokens", ".usage.output_tokens"},
+			CachedPaths:    []string{".usage.prompt_tokens_details.cached_tokens", ".usage.input_tokens_details.cached_tokens"},
+			ReasoningPaths: []string{".usage.completion_tokens_details.reasoning_tokens", ".usage.output_tokens_details.reasoning_tokens"},
 		}, nil
 	case "anthropic":
 		return &UsageSpec{
 			InputPaths:  []string{".message.usage.input_tokens", ".usage.input_tokens"},
 			OutputPaths: []string{".usage.output_tokens"},
+			CachedPaths: []string{".usage.cache_read_input_tokens", ".message.usage.cache_read_input_tokens"},
 		}, nil
 	case "ollama":
 		return &UsageSpec{
@@ -195,8 +201,10 @@ func ParseUsageSpec(raw string) (*UsageSpec, error) {
 		}, nil
 	case "gemini":
 		return &UsageSpec{
-			InputPaths:  []string{".usageMetadata.promptTokenCount"},
-			OutputPaths: []string{".usageMetadata.candidatesTokenCount"},
+			InputPaths:     []string{".usageMetadata.promptTokenCount"},
+			OutputPaths:    []string{".usageMetadata.candidatesTokenCount"},
+			CachedPaths:    []string{".usageMetadata.cachedContentTokenCount"},
+			ReasoningPaths: []string{".usageMetadata.thoughtsTokenCount"},
 		}, nil
 	}
 

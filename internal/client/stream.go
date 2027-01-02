@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -34,6 +35,12 @@ type StreamDiagnostics struct {
 	EmptyEvents   int           `json:"empty_events"`
 	InvalidEvents int           `json:"invalid_events"`
 	TokenEvents   int           `json:"token_events"`
+	ErrorEvents   int           `json:"error_events"`
+	FinishReason  string        `json:"finish_reason,omitempty"`
+	LastError     string        `json:"last_error,omitempty"`
+	GapP50        time.Duration `json:"gap_p50,omitempty"`
+	GapP95        time.Duration `json:"gap_p95,omitempty"`
+	gaps          []time.Duration
 	AltDeltaHint  string        `json:"alt_delta_hint,omitempty"`
 	SawDone       bool          `json:"saw_done,omitempty"`
 	SawHTML       bool          `json:"saw_html,omitempty"`
@@ -249,8 +256,13 @@ func streamResponseBody(
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if gap := ev.At - prevActivityAt; gap > diag.LongestStall {
-			diag.LongestStall = gap
+		if gap := ev.At - prevActivityAt; gap >= 0 {
+			if gap > diag.LongestStall {
+				diag.LongestStall = gap
+			}
+			if len(diag.gaps) < 100000 {
+				diag.gaps = append(diag.gaps, gap)
+			}
 		}
 		prevActivityAt = ev.At
 
@@ -269,7 +281,13 @@ func streamResponseBody(
 			case mode == StreamModeNDJSON || bytes.HasPrefix(trimmed, []byte("{")) || bytes.HasPrefix(trimmed, []byte("[")):
 				if !json.Valid(trimmed) {
 					diag.InvalidEvents++
+				} else {
+					observeStreamSemantics(diag, ev.Event, trimmed)
 				}
+			}
+			if ev.Event == "error" && len(trimmed) > 0 && string(trimmed) != "[DONE]" && !bytes.HasPrefix(trimmed, []byte("{")) {
+				diag.ErrorEvents++
+				diag.LastError = capStreamError(string(trimmed))
 			}
 		}
 
@@ -370,7 +388,11 @@ func streamResponseBody(
 		}
 	}
 
+	diag.GapP50, diag.GapP95 = gapPercentiles(diag.gaps)
+	diag.gaps = nil
 	switch {
+	case diag.ErrorEvents > 0 && !diag.SawDone:
+		diag.Termination = "error event"
 	case diag.SawDone:
 		diag.Termination = "[DONE]"
 	case mode == StreamModeRaw:
@@ -521,4 +543,101 @@ func readRawStream(ctx context.Context, r io.Reader, start time.Time, emit func(
 			return err
 		}
 	}
+}
+
+// observeStreamSemantics extracts finish/stop reason and mid-stream error
+// frames from one JSON stream event (OpenAI, Anthropic, Gemini shapes).
+func observeStreamSemantics(diag *StreamDiagnostics, eventName string, data []byte) {
+	var root map[string]interface{}
+	if err := json.Unmarshal(data, &root); err != nil {
+		return
+	}
+	if fr := finishReasonOf(root); fr != "" {
+		diag.FinishReason = fr
+	}
+	if msg, isErr := streamErrorOf(eventName, root); isErr {
+		diag.ErrorEvents++
+		diag.LastError = capStreamError(msg)
+	}
+}
+
+func finishReasonOf(root map[string]interface{}) string {
+	for _, key := range []string{"finish_reason", "stop_reason", "finishReason"} {
+		if v, ok := root[key].(string); ok && v != "" {
+			return v
+		}
+	}
+	for _, key := range []string{"choices", "candidates"} {
+		if arr, ok := root[key].([]interface{}); ok {
+			for _, item := range arr {
+				if m, ok := item.(map[string]interface{}); ok {
+					if fr := finishReasonOf(m); fr != "" {
+						return fr
+					}
+				}
+			}
+		}
+	}
+	if delta, ok := root["delta"].(map[string]interface{}); ok {
+		return finishReasonOf(delta)
+	}
+	return ""
+}
+
+func streamErrorOf(eventName string, root map[string]interface{}) (string, bool) {
+	if eventName == "error" {
+		if msg := errorMessage(root["error"]); msg != "" {
+			return msg, true
+		}
+		return "error event", true
+	}
+	if typ, _ := root["type"].(string); typ == "error" {
+		if msg := errorMessage(root["error"]); msg != "" {
+			return msg, true
+		}
+		return "error event", true
+	}
+	if errVal, present := root["error"]; present && errVal != nil {
+		if msg := errorMessage(errVal); msg != "" {
+			return msg, true
+		}
+		return "error frame", true
+	}
+	return "", false
+}
+
+func errorMessage(v interface{}) string {
+	switch e := v.(type) {
+	case string:
+		return e
+	case map[string]interface{}:
+		for _, key := range []string{"message", "type", "code"} {
+			if s, ok := e[key].(string); ok && s != "" {
+				return s
+			}
+		}
+	}
+	return ""
+}
+
+// capStreamError bounds and scrubs an upstream error message for diagnostics.
+func capStreamError(msg string) string {
+	msg = strings.TrimSpace(config.MaskBodyForDisplay(msg, nil))
+	if len(msg) > 200 {
+		msg = msg[:200] + "…"
+	}
+	return msg
+}
+
+func gapPercentiles(gaps []time.Duration) (p50, p95 time.Duration) {
+	if len(gaps) == 0 {
+		return 0, 0
+	}
+	sorted := append([]time.Duration(nil), gaps...)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
+	pick := func(q float64) time.Duration {
+		idx := int(q * float64(len(sorted)-1))
+		return sorted[idx]
+	}
+	return pick(0.50), pick(0.95)
 }
