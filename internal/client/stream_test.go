@@ -320,7 +320,7 @@ func TestStreamResponseBody_ClosesBodyOnDeadlineCancellation(t *testing.T) {
 		Body:       body,
 	}
 
-	_, err := streamResponseBody(ctx, cancel, resp, StreamModeSSE, 60*time.Millisecond, 0, "http://example.test/sse", time.Now(), 5*time.Millisecond, false, 0, false, &StreamCallbacks{})
+	_, err := streamResponseBody(ctx, cancel, resp, StreamModeSSE, 60*time.Millisecond, 0, "http://example.test/sse", time.Now(), 5*time.Millisecond, false, 0, false, &StreamCallbacks{}, nil)
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected context.DeadlineExceeded, got: %v", err)
 	}
@@ -400,5 +400,31 @@ func TestExecuteRequestWithStream_IdleTimeoutStallAndHTMLDisguise(t *testing.T) 
 	aborted = nil
 	if !errors.As(err, &aborted) || aborted.Resp == nil || aborted.Resp.StreamDiag == nil || !aborted.Resp.StreamDiag.SawHTML {
 		t.Fatalf("expected SawHTML=true in StreamAbortedError, got %+v", err)
+	}
+}
+
+func TestSSEErrorEventsBeforeDone(t *testing.T) {
+	const secret = "private-credential-crossing-preview-limit"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "event: error\ndata:\n\n"+
+			"event: error\ndata: {broken\n\n"+
+			"event: error\ndata: overloaded\n\n"+
+			"event: error\ndata: {\"error\":{\"message\":\""+strings.Repeat("x", 190)+secret+"\"}}\n\n"+
+			"data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+	cfg := makeConfig(srv.URL)
+	cfg.BearerToken = secret
+	resp, err := ExecuteRequestWithStream(context.Background(), cfg, &StreamCallbacks{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	diag := resp.StreamDiag
+	if diag.ErrorEvents != 4 || diag.EmptyEvents != 1 || diag.InvalidEvents != 1 || !diag.SawDone || diag.Termination != "error event" {
+		t.Fatalf("unexpected stream diagnostics: %+v", diag)
+	}
+	if !strings.HasPrefix(diag.LastError, strings.Repeat("x", 190)) || strings.Contains(diag.LastError, "private") {
+		t.Fatal("expected a scrubbed error preview")
 	}
 }

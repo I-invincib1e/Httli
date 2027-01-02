@@ -3,6 +3,7 @@ package output
 import (
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 	"time"
 
@@ -124,6 +125,15 @@ func toInt64(v interface{}) (int64, bool) {
 	}
 }
 
+// diagnosticText keeps upstream text on one terminal line without interpreting controls.
+func diagnosticText(value string) string {
+	if strings.IndexFunc(value, func(r rune) bool { return !strconv.IsPrint(r) }) == -1 {
+		return value
+	}
+	quoted := strconv.Quote(value)
+	return quoted[1 : len(quoted)-1]
+}
+
 // DisplayDiagnosticsReport prints a protocol-honest stream & router diagnostics card to w.
 func DisplayDiagnosticsReport(w io.Writer, cfg *config.Config, resp *client.Response, usage *UsageStats, streamErr error, st *styles.Styles) {
 	if resp == nil || (cfg != nil && cfg.Silent) {
@@ -173,10 +183,10 @@ func DisplayDiagnosticsReport(w io.Writer, cfg *config.Config, resp *client.Resp
 				fmt.Fprintf(w, "  %-17s %d\n", "Error events", resp.StreamDiag.ErrorEvents)
 			}
 			if resp.StreamDiag.FinishReason != "" {
-				fmt.Fprintf(w, "  %-17s %s\n", "Finish reason", resp.StreamDiag.FinishReason)
+				fmt.Fprintf(w, "  %-17s %s\n", "Finish reason", diagnosticText(resp.StreamDiag.FinishReason))
 			}
 			if resp.StreamDiag.LastError != "" {
-				fmt.Fprintf(w, "  %-17s %s\n", "Last error", resp.StreamDiag.LastError)
+				fmt.Fprintf(w, "  %-17s %s\n", "Last error", diagnosticText(resp.StreamDiag.LastError))
 			}
 			if cfg != nil && cfg.Extract != "" {
 				fmt.Fprintf(w, "  %-17s %d\n", "Extracted tokens", resp.StreamDiag.TokenEvents)
@@ -191,9 +201,9 @@ func DisplayDiagnosticsReport(w io.Writer, cfg *config.Config, resp *client.Resp
 		fmt.Fprintf(w, "  %-17s %s\n", "Termination", resp.StreamDiag.Termination)
 
 		if resp.StreamDiag.SawHTML && resp.StreamDiag.UnframedBody != "" {
-			fmt.Fprintf(w, "  %-17s %s\n", "HTML Digest", ExtractHTMLDigest(resp.StatusCode, []byte(resp.StreamDiag.UnframedBody)))
+			fmt.Fprintf(w, "  %-17s %s\n", "HTML Digest", diagnosticText(ExtractHTMLDigest(resp.StatusCode, []byte(resp.StreamDiag.UnframedBody))))
 		} else if resp.StreamDiag.UnframedBody != "" {
-			fmt.Fprintf(w, "  %-17s %s\n", "Raw Preview", truncateUTF8(resp.StreamDiag.UnframedBody, 180))
+			fmt.Fprintf(w, "  %-17s %s\n", "Raw Preview", diagnosticText(truncateUTF8(resp.StreamDiag.UnframedBody, 180)))
 		}
 	}
 
@@ -283,7 +293,7 @@ func diagnosticResult(cfg *config.Config, resp *client.Response, streamErr error
 			return "HTTP 200 stream ended with 0 framed events", "warn"
 		}
 		if resp.StreamDiag.ErrorEvents > 0 {
-			return fmt.Sprintf("Stream completed with %d error event(s): %s", resp.StreamDiag.ErrorEvents, resp.StreamDiag.LastError), "warn"
+			return fmt.Sprintf("Stream completed with %d error event(s): %s", resp.StreamDiag.ErrorEvents, diagnosticText(resp.StreamDiag.LastError)), "warn"
 		}
 		if resp.StreamDiag.InvalidEvents > 0 {
 			return fmt.Sprintf("Stream completed with %d invalid event(s)", resp.StreamDiag.InvalidEvents), "warn"

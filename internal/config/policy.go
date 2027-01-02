@@ -183,10 +183,10 @@ func ParseUsageSpec(raw string) (*UsageSpec, error) {
 	switch strings.ToLower(v) {
 	case "openai":
 		return &UsageSpec{
-			InputPaths:     []string{".usage.prompt_tokens", ".usage.input_tokens"},
-			OutputPaths:    []string{".usage.completion_tokens", ".usage.output_tokens"},
-			CachedPaths:    []string{".usage.prompt_tokens_details.cached_tokens", ".usage.input_tokens_details.cached_tokens"},
-			ReasoningPaths: []string{".usage.completion_tokens_details.reasoning_tokens", ".usage.output_tokens_details.reasoning_tokens"},
+			InputPaths:     []string{".usage.prompt_tokens", ".usage.input_tokens", ".response.usage.input_tokens"},
+			OutputPaths:    []string{".usage.completion_tokens", ".usage.output_tokens", ".response.usage.output_tokens"},
+			CachedPaths:    []string{".usage.prompt_tokens_details.cached_tokens", ".usage.input_tokens_details.cached_tokens", ".response.usage.input_tokens_details.cached_tokens"},
+			ReasoningPaths: []string{".usage.completion_tokens_details.reasoning_tokens", ".usage.output_tokens_details.reasoning_tokens", ".response.usage.output_tokens_details.reasoning_tokens"},
 		}, nil
 	case "anthropic":
 		return &UsageSpec{

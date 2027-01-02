@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/I-invincib1e/httli/internal/config"
+	"github.com/I-invincib1e/httli/internal/domain"
 )
 
 // StreamMode identifies the wire framing detected or requested for a streamed response.
@@ -191,6 +192,7 @@ func streamResponseBody(
 	connDur time.Duration,
 	reusedConn bool,
 	cb *StreamCallbacks,
+	scrubber domain.SecretScrubber,
 ) (*Response, error) {
 	defer func() {
 		_ = resp.Body.Close()
@@ -273,21 +275,19 @@ func streamResponseBody(
 		if mode == StreamModeSSE || mode == StreamModeNDJSON {
 			result.EventCount++
 			trimmed := bytes.TrimSpace(ev.Data)
+			isDone := string(trimmed) == "[DONE]"
+			expectsJSON := mode == StreamModeNDJSON || bytes.HasPrefix(trimmed, []byte("{")) || bytes.HasPrefix(trimmed, []byte("["))
 			switch {
 			case len(trimmed) == 0:
 				diag.EmptyEvents++
-			case string(trimmed) == "[DONE]":
+			case isDone:
 				diag.SawDone = true
-			case mode == StreamModeNDJSON || bytes.HasPrefix(trimmed, []byte("{")) || bytes.HasPrefix(trimmed, []byte("[")):
-				if !json.Valid(trimmed) {
-					diag.InvalidEvents++
-				} else {
-					observeStreamSemantics(diag, ev.Event, trimmed)
-				}
+			case expectsJSON && !json.Valid(trimmed):
+				diag.InvalidEvents++
 			}
-			if ev.Event == "error" && len(trimmed) > 0 && string(trimmed) != "[DONE]" && !bytes.HasPrefix(trimmed, []byte("{")) {
-				diag.ErrorEvents++
-				diag.LastError = capStreamError(string(trimmed))
+			// An explicit SSE error is authoritative even without a JSON object.
+			if ev.Event == "error" || (expectsJSON && !isDone && len(trimmed) > 0) {
+				observeStreamSemantics(diag, ev.Event, trimmed)
 			}
 		}
 
@@ -327,6 +327,12 @@ func streamResponseBody(
 	}
 	result.Duration = time.Since(start)
 	result.BytesRead = counter.n
+	// Scrub complete values before truncation, including on aborted streams.
+	if scrubber != nil {
+		diag.LastError = scrubber.ScrubString(diag.LastError)
+		diag.FinishReason = scrubber.ScrubString(diag.FinishReason)
+	}
+	diag.LastError = capStreamError(diag.LastError)
 	if tailGap := result.Duration - prevActivityAt; tailGap > diag.LongestStall {
 		diag.LongestStall = tailGap
 	}
@@ -391,7 +397,7 @@ func streamResponseBody(
 	diag.GapP50, diag.GapP95 = gapPercentiles(diag.gaps)
 	diag.gaps = nil
 	switch {
-	case diag.ErrorEvents > 0 && !diag.SawDone:
+	case diag.ErrorEvents > 0:
 		diag.Termination = "error event"
 	case diag.SawDone:
 		diag.Termination = "[DONE]"
@@ -550,6 +556,13 @@ func readRawStream(ctx context.Context, r io.Reader, start time.Time, emit func(
 func observeStreamSemantics(diag *StreamDiagnostics, eventName string, data []byte) {
 	var root map[string]interface{}
 	if err := json.Unmarshal(data, &root); err != nil {
+		if eventName == "error" {
+			diag.ErrorEvents++
+			diag.LastError = "error event"
+			if len(data) > 0 && string(data) != "[DONE]" {
+				diag.LastError = string(data)
+			}
+		}
 		return
 	}
 	if fr := finishReasonOf(root); fr != "" {
@@ -557,7 +570,7 @@ func observeStreamSemantics(diag *StreamDiagnostics, eventName string, data []by
 	}
 	if msg, isErr := streamErrorOf(eventName, root); isErr {
 		diag.ErrorEvents++
-		diag.LastError = capStreamError(msg)
+		diag.LastError = msg
 	}
 }
 
