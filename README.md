@@ -2,9 +2,9 @@
 
 # Httli
 
-**Single-binary HTTP client, LLM/SSE stream diagnostics, runner-locked MCP server, and self-hosted API workbench.**
+**Catch broken LLM streams in CI.**
 
-*Debug AI gateways with protocol-honest stream latencies (`TTFB` / `TTFE` / `TTFT`), migrate Postman/OpenAPI suites in seconds, and self-host team execution with RBAC + encrypted secrets in one static Go binary.*
+*An HTTP 200 is not proof that a model finished. Httli tests stream termination, finish reasons and upstream errors alongside HTTP status, from one Go binary.*
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Go](https://img.shields.io/badge/Go-1.21+-00ADD8?logo=go&logoColor=white)](https://go.dev)
@@ -12,6 +12,7 @@
 [![Release](https://img.shields.io/github/v/release/I-invincib1e/Httli)](https://github.com/I-invincib1e/Httli/releases/latest)
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](CONTRIBUTING.md)
 
+[Try the offline demo](examples/stream-ci/README.md) •
 [Install](#install) •
 [Stream Diagnostics](#1-llm--sse-stream-diagnostics) •
 [Migration & Connections](#2-postman--openapi-migration--origin-locked-connections) •
@@ -29,11 +30,28 @@
 
 ---
 
+## HTTP 200. But did your model finish?
+
+A proxy can return HTTP 200, stream a partial answer, then close without a completion marker. A status-only check passes. Httli can turn the stream contract into a CI assertion.
+
+![Actual local Httli output: a healthy HTTP 200 stream exits 0, and a partial HTTP 200 stream fails its completion assertion with exit 1.](examples/stream-ci/result.png)
+
+| Local fixture | HTTP status | Httli result |
+|---|---|---|
+| Healthy completion (stop + `[DONE]`) | 200 | Pass |
+| Connection closes before completion | 200 | Fail: missing completion marker |
+| Token-limited completion | 200 | Fail: finish reason is not stop |
+| Upstream error frame | 200 | Fail: upstream error |
+
+Run the [offline broken-stream demo](examples/stream-ci/README.md) against a binary built from current **main**. No model, API key or external provider is required for the demo. The checks here are specifically for OpenAI Chat Completions-style SSE; other protocols need their own terminal-event contract.
+
+---
+
 ## Why Httli?
 
 Teams debugging **AI routers, streaming APIs, and internal services** end up juggling `curl` + `jq`, brittle shell scripts, and expensive per-seat GUI platforms:
 
-- **Raw `curl` hides stream bugs:** Stalled chunks, empty HTTP `200` completions, and HTML `502`/`503` proxy walls returned as `text/event-stream` look successful until inspected manually.
+- **Status-only checks miss stream bugs:** A response can return HTTP `200` before a stream truncates, stalls, or emits an upstream error.
 - **Agents leak credentials:** Coding agents calling bash tools accidentally print `.env` secrets or explode token budgets with raw API payloads.
 - **Per-seat API platforms get costly fast:** Small engineering teams often need shared workspaces, RBAC, audit logs, and CI runners without paying per-seat SaaS/AI taxes or maintaining Docker + Postgres + Redis stacks.
 
