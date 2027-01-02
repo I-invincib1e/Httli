@@ -6,6 +6,10 @@ All notable changes to Httli are documented here.
 
 ## [Unreleased]
 
+---
+
+## [v1.4.0] — 2027-01-02
+
 Multi-user workspace isolation, origin-locked connection profiles, Postman/OpenAPI migration & export, runner-locked MCP server, self-hosted `httli serve` with embedded Workbench Web UI, and production security hardening.
 
 ### 🚀 Multi-User Server, Workbench UI & Remote CLI
