@@ -125,12 +125,16 @@ func TestCLI_RunAll_JUnitEmpty(t *testing.T) {
 			}
 			args = append(args, prefix)
 		}
-		if err := os.WriteFile(path, []byte("stale"), 0600); err != nil {
+		if err := os.WriteFile(path, []byte("stale"), 0644); err != nil {
 			t.Fatal(err)
 		}
 		res := runCLI(t, work, tmp, nil, append(args, "--report-junit", "report.xml")...)
 		if res.ExitCode != 0 {
 			t.Fatal(res.Stderr)
+		}
+		info, err := os.Stat(path)
+		if err != nil || info.Mode().Perm() != 0600 {
+			t.Fatalf("expected private report, got %v (%v)", info, err)
 		}
 		report, err := os.ReadFile(path)
 		if err != nil || !strings.Contains(string(report), `<testsuites tests="0"`) || strings.Contains(string(report), "<testcase") {
@@ -194,5 +198,87 @@ func TestCLI_RunAll_JUnitScrubsConnection(t *testing.T) {
 	}
 	if strings.Contains(string(report)+res.Stdout+res.Stderr, value) {
 		t.Fatal("connection credential in batch output")
+	}
+}
+
+func TestCLI_RunAll_RunsEveryAssertionAndReportsAllFailures(t *testing.T) {
+	work, tmp := setupCLIWorkspace(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(200)
+		_, _ = io.WriteString(w, `{"a":1,"b":2}`)
+	}))
+	defer srv.Close()
+
+	if res := runCLI(t, work, tmp, nil, "col", "save", "multi", "-u", srv.URL,
+		"--assert", "status=200", "--assert", ".a=99", "--assert", ".b=88"); res.ExitCode != 0 {
+		t.Fatal(res.Stderr)
+	}
+	res := runCLI(t, work, tmp, nil, "col", "run-all", "--report-junit", "all-asserts.xml")
+	if res.ExitCode != 1 {
+		t.Fatalf("expected exit 1, got %d (stdout=%s stderr=%s)", res.ExitCode, res.Stdout, res.Stderr)
+	}
+	report, err := os.ReadFile(filepath.Join(work, "all-asserts.xml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	combined := res.Stdout + string(report)
+	if !strings.Contains(combined, ".a=99") || !strings.Contains(combined, ".b=88") {
+		t.Fatalf("expected both assertion failures in output & JUnit report:\n%s", combined)
+	}
+}
+
+func TestCLI_RemoteRequestOverrides(t *testing.T) {
+	work, tmp := setupCLIWorkspace(t)
+	for _, command := range []string{"run", "run-all"} {
+		for _, flags := range [][]string{
+			{"--query", "limit=10"}, {"--json=@missing"}, {"-d", "@missing"}, {"--file", "missing"},
+		} {
+			args := []string{"col", command, "items", "--remote", "--server", "https://example.com", "--token", "test", "-e", "prod"}
+			res := runCLI(t, work, tmp, nil, append(args, flags...)...)
+			if res.ExitCode == 0 || !strings.Contains(res.Stderr, "mutator") {
+				t.Errorf("%s %v: wanted policy rejection, got %+v", command, flags, res)
+			}
+		}
+	}
+}
+
+func TestWriteJUnitReportPreservesSymlink(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "report.xml")
+	link := filepath.Join(dir, "latest.xml")
+	if err := os.WriteFile(target, []byte("stale"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Base(target), link); err != nil {
+		t.Fatal(err)
+	}
+	for _, state := range []string{"existing", "missing"} {
+		if state == "missing" {
+			if err := os.Remove(target); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := writeJUnitReportFile(link, nil); err != nil {
+			t.Fatal(err)
+		}
+		if dest, err := os.Readlink(link); err != nil || dest != filepath.Base(target) {
+			t.Fatalf("report link changed: %q (%v)", dest, err)
+		}
+		if data, err := os.ReadFile(target); err != nil || !strings.Contains(string(data), "<testsuites") {
+			t.Fatalf("expected updated report: %q (%v)", data, err)
+		}
+		if info, err := os.Stat(target); err != nil || info.Mode().Perm() != 0600 {
+			t.Fatalf("expected private report: %v (%v)", info, err)
+		}
+	}
+}
+
+func TestWriteJUnitReportRejectsLinkCycle(t *testing.T) {
+	link := filepath.Join(t.TempDir(), "loop.xml")
+	if err := os.Symlink(link, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeJUnitReportFile(link, nil); err == nil {
+		t.Fatal("expected symlink loop error")
 	}
 }

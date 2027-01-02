@@ -1,18 +1,24 @@
 package config
 
 import (
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
+	neturl "net/url"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 )
+
+var bracedPlaceholderTokenRe = regexp.MustCompile(`\{\{[^{}]+\}\}`)
 
 // Config holds all configuration for the HTTP request
 type Config struct {
 	Method           string
 	URL              string
+	Query            []string // Repeatable --query k=v items appended URL-encoded
 	Headers          map[string]string
 	Body             string
 	BodyFile         string
@@ -32,6 +38,7 @@ type Config struct {
 	Retry            int
 	RetryDelay       int
 	RetryBackoff     bool // opt-in exponential backoff
+	RetryUnsafe      bool // opt-in retry for non-idempotent methods (POST, PATCH)
 	DryRun           bool
 	NoHistory        bool
 	Stream           bool
@@ -100,7 +107,25 @@ func (c *Config) InterpolateAllWithLookup(lookup func(string) (string, bool)) er
 			return err
 		}
 	}
-	return nil
+	for i, q := range c.Query {
+		if k, v, ok := strings.Cut(q, "="); ok {
+			ik, kErr := InterpolateWithLookup(k, c.IgnoreMissingEnv, lookup)
+			if kErr != nil {
+				return kErr
+			}
+			iv, vErr := InterpolateWithLookup(v, c.IgnoreMissingEnv, lookup)
+			if vErr != nil {
+				return vErr
+			}
+			c.Query[i] = ik + "=" + iv
+		} else {
+			c.Query[i], err = InterpolateWithLookup(q, c.IgnoreMissingEnv, lookup)
+			if err != nil {
+				return err
+			}
+		}
+	}
+	return c.ResolveQueryParams(false)
 }
 
 // HasFlag reports whether a flag (by long name, e.g. "bearer", "timeout") was explicitly passed on the CLI.
@@ -126,6 +151,9 @@ func (c *Config) ApplyOverrides(runCfg *Config) {
 		}
 		if runCfg.HasFlag("retry-backoff") {
 			c.RetryBackoff = runCfg.RetryBackoff
+		}
+		if runCfg.HasFlag("retry-unsafe") {
+			c.RetryUnsafe = runCfg.RetryUnsafe
 		}
 		if runCfg.HasFlag("dry-run") {
 			c.DryRun = runCfg.DryRun
@@ -210,8 +238,15 @@ func (c *Config) ApplyOverrides(runCfg *Config) {
 		if runCfg.HasFlag("auth") {
 			c.BasicAuth = runCfg.BasicAuth
 		}
-		if runCfg.HasFlag("data") || runCfg.HasFlag("file") {
+		if runCfg.HasFlag("data") || runCfg.HasFlag("file") || runCfg.HasFlag("json") {
 			c.Body = runCfg.Body
+		}
+		if runCfg.HasFlag("url") {
+			c.URL = runCfg.URL
+			c.Query = nil
+		}
+		if runCfg.HasFlag("query") && len(runCfg.Query) > 0 {
+			c.Query = append(append([]string(nil), c.Query...), runCfg.Query...)
 		}
 		if runCfg.HasFlag("env") {
 			c.Env = runCfg.Env
@@ -227,9 +262,6 @@ func (c *Config) ApplyOverrides(runCfg *Config) {
 		}
 		if runCfg.HasFlag("method") {
 			c.Method = runCfg.Method
-		}
-		if runCfg.HasFlag("url") {
-			c.URL = runCfg.URL
 		}
 		if runCfg.HasFlag("timeout") {
 			c.Timeout = runCfg.Timeout
@@ -250,6 +282,7 @@ func (c *Config) ApplyOverrides(runCfg *Config) {
 	c.Retry = runCfg.Retry
 	c.RetryDelay = runCfg.RetryDelay
 	c.RetryBackoff = runCfg.RetryBackoff
+	c.RetryUnsafe = runCfg.RetryUnsafe
 	c.DryRun = runCfg.DryRun
 	c.Format = runCfg.Format
 	c.Fail = runCfg.Fail
@@ -291,6 +324,9 @@ func (c *Config) ApplyOverrides(runCfg *Config) {
 		c.Order = &v
 	}
 
+	if len(runCfg.Query) > 0 {
+		c.Query = append(append([]string(nil), c.Query...), runCfg.Query...)
+	}
 	if runCfg.OutputFile != "" {
 		c.OutputFile = runCfg.OutputFile
 	}
@@ -335,22 +371,32 @@ func (c *Config) ApplyOverrides(runCfg *Config) {
 // (e.g. collection run, rerun) must call cfg.InterpolateAll() explicitly.
 // Direct requests (request send) call InterpolateAll() in the command layer.
 func ParseFlags(args []string) (*Config, error) {
-	return parseFlagsWithOptions(args, true)
+	return parseFlagsWithOptions(args, flagOptions{loadEnv: true})
 }
 
 // ParseFlagsNoEnv parses CLI flags without mutating process env vars via .env loading.
 func ParseFlagsNoEnv(args []string) (*Config, error) {
-	return parseFlagsWithOptions(args, false)
+	return parseFlagsWithOptions(args, flagOptions{})
 }
 
-func parseFlagsWithOptions(args []string, loadEnv bool) (*Config, error) {
-	var method, url, body, bodyFile, bearerToken, basicAuth, outputFile, env, cacert string
+// ParseCollectionRunFlags rejects remote body overrides before reading files or stdin.
+func ParseCollectionRunFlags(args []string, remote bool) (*Config, error) {
+	return parseFlagsWithOptions(args, flagOptions{remote: remote})
+}
+
+type flagOptions struct {
+	loadEnv bool
+	remote  bool
+}
+
+func parseFlagsWithOptions(args []string, opts flagOptions) (*Config, error) {
+	var method, url, body, jsonBody, bodyFile, bearerToken, basicAuth, outputFile, env, cacert string
 	var format, extract, allowHosts, usage, connName, reportJUnit string
-	var headerFlags, assertFlags, captureFlags stringSliceFlag
+	var headerFlags, queryFlags, assertFlags, captureFlags stringSliceFlag
 	var timeout, idleTimeout time.Duration
 	var retry, retryDelay, maxBytes, order int
 	var followRedirects, insecure, silent, quiet, verbose, statusOnly, ignoreMissingEnv, dryRun, noHistory, stream, diag, readOnly bool
-	var fail, failFast, raw, retryBackoff, shape bool
+	var fail, failFast, raw, retryBackoff, retryUnsafe, shape bool
 
 	fs := flag.NewFlagSet("httli", flag.ContinueOnError)
 	fs.Usage = PrintUsage
@@ -374,7 +420,9 @@ func parseFlagsWithOptions(args []string, loadEnv bool) (*Config, error) {
 
 	registerStr("m", "method", &method, "GET", "HTTP method (GET, POST, PUT, DELETE, PATCH)")
 	registerStr("u", "url", &url, "", "URL to request")
+	fs.Var(&queryFlags, "query", "Append URL-encoded query parameter 'k=v' (repeatable)")
 	registerStr("d", "data", &body, "", "Request body (JSON string, or @- for stdin, or @file)")
+	fs.StringVar(&jsonBody, "json", "", "JSON request body (string, @file, or @-) and sets JSON headers")
 	registerStr("f", "file", &bodyFile, "", "Read request body from file")
 	fs.Var(&headerFlags, "H", "Request header as 'Key:Value' (repeatable)")
 	fs.Var(&headerFlags, "header", "Request header as 'Key:Value' (repeatable)")
@@ -396,6 +444,7 @@ func parseFlagsWithOptions(args []string, loadEnv bool) (*Config, error) {
 	registerInt("r", "retry", &retry, 0, "Number of retries for failed network or 5xx requests")
 	fs.IntVar(&retryDelay, "retry-delay", 2, "Delay in seconds between retries")
 	fs.BoolVar(&retryBackoff, "retry-backoff", false, "Use exponential backoff for retries (delay doubles each attempt, capped at 30s)")
+	fs.BoolVar(&retryUnsafe, "retry-unsafe", false, "Allow retrying non-idempotent requests (e.g. POST, PATCH)")
 	fs.BoolVar(&dryRun, "dry-run", false, "Print request without execution")
 	fs.BoolVar(&noHistory, "no-history", false, "Do not record this request in history")
 	fs.BoolVar(&stream, "stream", false, "Stream response incrementally (SSE, NDJSON, or raw chunks)")
@@ -448,26 +497,41 @@ func parseFlagsWithOptions(args []string, loadEnv bool) (*Config, error) {
 	if env == "" && Global.DefaultEnv != "" {
 		env = Global.DefaultEnv
 	}
-	if loadEnv {
+	if opts.loadEnv {
 		LoadEnv(env)
 	}
 
+	if opts.remote && (setFlags["json"] || setFlags["data"] || setFlags["file"]) {
+		return nil, fmt.Errorf("body mutators are blocked with --remote")
+	}
+
 	// Handle @- (stdin) and @file body syntax
-	finalBody := body
-	if body == "@-" {
-		stdinData, err := io.ReadAll(os.Stdin)
+	if setFlags["json"] && (setFlags["data"] || setFlags["file"]) {
+		return nil, fmt.Errorf("cannot combine --json with -d/--data or -f/--file")
+	}
+
+	var finalBody string
+	switch {
+	case setFlags["json"]:
+		var err error
+		finalBody, err = resolveBodyInput(jsonBody)
 		if err != nil {
-			return nil, fmt.Errorf("error reading stdin: %w", err)
+			return nil, err
 		}
-		finalBody = strings.TrimSpace(string(stdinData))
-	} else if strings.HasPrefix(body, "@") && body != "@-" {
-		filePath := body[1:]
-		fileContent, err := os.ReadFile(filePath)
+		trimmedJSON := strings.TrimSpace(finalBody)
+		if trimmedJSON == "" {
+			return nil, fmt.Errorf("--json requires a non-empty JSON payload")
+		}
+		if !strings.Contains(trimmedJSON, "{{") && !json.Valid([]byte(trimmedJSON)) {
+			return nil, fmt.Errorf("--json requires valid JSON")
+		}
+	case body != "":
+		var err error
+		finalBody, err = resolveBodyInput(body)
 		if err != nil {
-			return nil, fmt.Errorf("error reading body file '%s': %w", filePath, err)
+			return nil, err
 		}
-		finalBody = string(fileContent)
-	} else if bodyFile != "" {
+	case bodyFile != "":
 		fileContent, err := os.ReadFile(bodyFile)
 		if err != nil {
 			return nil, fmt.Errorf("error reading file: %w", err)
@@ -478,6 +542,31 @@ func parseFlagsWithOptions(args []string, loadEnv bool) (*Config, error) {
 	parsedHeaders, err := ParseHeaderList(headerFlags)
 	if err != nil {
 		return nil, err
+	}
+	if setFlags["json"] {
+		if !hasHeaderKeyCI(parsedHeaders, "Content-Type") {
+			parsedHeaders["Content-Type"] = "application/json"
+		}
+		if !hasHeaderKeyCI(parsedHeaders, "Accept") {
+			parsedHeaders["Accept"] = "application/json"
+		}
+	}
+
+	for _, q := range queryFlags {
+		if _, _, err := ParseQueryParam(q); err != nil {
+			return nil, err
+		}
+	}
+	var pendingQueries []string
+	if len(queryFlags) > 0 {
+		if CanInlineQuery(url, queryFlags) {
+			url, err = AppendQueryParams(url, queryFlags, false)
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			pendingQueries = []string(queryFlags)
+		}
 	}
 
 	if maxBytes < 0 {
@@ -509,6 +598,7 @@ func parseFlagsWithOptions(args []string, loadEnv bool) (*Config, error) {
 	cfg := &Config{
 		Method:           strings.ToUpper(method),
 		URL:              url,
+		Query:            pendingQueries,
 		Headers:          parsedHeaders,
 		Body:             finalBody,
 		BodyFile:         bodyFile,
@@ -528,6 +618,7 @@ func parseFlagsWithOptions(args []string, loadEnv bool) (*Config, error) {
 		Retry:            retry,
 		RetryDelay:       retryDelay,
 		RetryBackoff:     retryBackoff,
+		RetryUnsafe:      retryUnsafe,
 		DryRun:           dryRun,
 		NoHistory:        noHistory,
 		Stream:           stream,
@@ -559,7 +650,9 @@ func IsValueFlag(flag string) bool {
 	switch flag {
 	case "-m", "--method",
 		"-u", "--url",
+		"--query",
 		"-d", "--data",
+		"--json",
 		"-f", "--file",
 		"-H", "--header",
 		"-b", "--bearer",
@@ -634,6 +727,126 @@ func (s *stringSliceFlag) String() string {
 func (s *stringSliceFlag) Set(val string) error {
 	*s = append(*s, val)
 	return nil
+}
+
+// ResolveQueryParams appends any pending --query parameters onto c.URL cleanly and clears c.Query.
+func (c *Config) ResolveQueryParams(preservePlaceholders bool) error {
+	if c == nil || len(c.Query) == 0 {
+		return nil
+	}
+	updated, err := AppendQueryParams(c.URL, c.Query, preservePlaceholders)
+	if err != nil {
+		return err
+	}
+	c.URL = updated
+	c.Query = nil
+	return nil
+}
+
+// ParseQueryParam splits a '--query k=v' entry into key and value, rejecting missing '=' or empty keys.
+func ParseQueryParam(raw string) (string, string, error) {
+	k, v, ok := strings.Cut(raw, "=")
+	if !ok || strings.TrimSpace(k) == "" {
+		return "", "", fmt.Errorf("invalid --query %q: expected k=v", raw)
+	}
+	return k, v, nil
+}
+
+// AppendQueryParams URL-encodes each 'k=v' item in queries and appends it to rawURL before any '#fragment'.
+func AppendQueryParams(rawURL string, queries []string, preservePlaceholders bool) (string, error) {
+	if len(queries) == 0 {
+		return rawURL, nil
+	}
+	base := rawURL
+	frag := ""
+	if idx := strings.IndexByte(rawURL, '#'); idx != -1 {
+		base = rawURL[:idx]
+		frag = rawURL[idx:]
+	}
+	var b strings.Builder
+	b.WriteString(base)
+	hasQuery := strings.Contains(base, "?")
+	for _, q := range queries {
+		k, v, err := ParseQueryParam(q)
+		if err != nil {
+			return "", err
+		}
+		if !hasQuery {
+			b.WriteByte('?')
+			hasQuery = true
+		} else if s := b.String(); !strings.HasSuffix(s, "?") && !strings.HasSuffix(s, "&") {
+			b.WriteByte('&')
+		}
+		b.WriteString(encodeQueryComponent(k, preservePlaceholders))
+		b.WriteByte('=')
+		b.WriteString(encodeQueryComponent(v, preservePlaceholders))
+	}
+	b.WriteString(frag)
+	return b.String(), nil
+}
+
+func encodeQueryComponent(s string, preservePlaceholders bool) string {
+	if !preservePlaceholders || !strings.Contains(s, "{{") {
+		return neturl.QueryEscape(s)
+	}
+	locs := bracedPlaceholderTokenRe.FindAllStringIndex(s, -1)
+	if len(locs) == 0 {
+		return neturl.QueryEscape(s)
+	}
+	var b strings.Builder
+	last := 0
+	for _, loc := range locs {
+		if loc[0] > last {
+			b.WriteString(neturl.QueryEscape(s[last:loc[0]]))
+		}
+		b.WriteString(s[loc[0]:loc[1]])
+		last = loc[1]
+	}
+	if last < len(s) {
+		b.WriteString(neturl.QueryEscape(s[last:]))
+	}
+	return b.String()
+}
+
+// CanInlineQuery reports whether query flags can be encoded before target resolution.
+func CanInlineQuery(target string, items []string) bool {
+	if strings.TrimSpace(target) == "" || strings.Contains(target, "{{") || strings.HasPrefix(target, "@") {
+		return false
+	}
+	for _, item := range items {
+		if strings.Contains(item, "{{") {
+			return false
+		}
+	}
+	return true
+}
+
+func resolveBodyInput(spec string) (string, error) {
+	if spec == "@-" {
+		stdinData, err := io.ReadAll(os.Stdin)
+		if err != nil {
+			return "", fmt.Errorf("error reading stdin: %w", err)
+		}
+		return strings.TrimSpace(string(stdinData)), nil
+	}
+	if strings.HasPrefix(spec, "@") && spec != "@-" {
+		filePath := spec[1:]
+		fileContent, err := os.ReadFile(filePath)
+		if err != nil {
+			return "", fmt.Errorf("error reading body file '%s': %w", filePath, err)
+		}
+		return string(fileContent), nil
+	}
+	return spec, nil
+}
+
+func hasHeaderKeyCI(headers map[string]string, key string) bool {
+	for existing := range headers {
+		if strings.EqualFold(existing, key) {
+			return true
+		}
+	}
+	return false
 }
 
 // SetHeaderCaseInsensitive sets key in dst, replacing any existing key that matches case-insensitively.
@@ -719,7 +932,9 @@ func PrintRequestFlags(w io.Writer) {
 	fmt.Fprintf(w, "Request Flags:\n")
 	fmt.Fprintf(w, "  -m, --method <METHOD>     HTTP method (default: GET)\n")
 	fmt.Fprintf(w, "  -u, --url <URL>           URL to request\n")
+	fmt.Fprintf(w, "      --query <k=v>         Append URL-encoded query parameter (repeatable)\n")
 	fmt.Fprintf(w, "  -d, --data <BODY>         Request body (string, @file, or @- for stdin)\n")
+	fmt.Fprintf(w, "      --json <BODY>         JSON body (string, @file, or @-) and JSON headers\n")
 	fmt.Fprintf(w, "  -f, --file <PATH>         Read request body from file\n")
 	fmt.Fprintf(w, "  -H, --header <Key:Val>    Request header (repeatable)\n")
 	fmt.Fprintf(w, "  -b, --bearer <TOKEN>      Bearer token\n")
@@ -750,9 +965,10 @@ func PrintRequestFlags(w io.Writer) {
 	fmt.Fprintf(w, "  -v, --verbose             Show headers, request body, and TTFB\n")
 
 	fmt.Fprintf(w, "\nSafety, Control & Assertions:\n")
-	fmt.Fprintf(w, "  -r, --retry <N>           Retries on network error, 429 Retry-After, or 5xx\n")
+	fmt.Fprintf(w, "  -r, --retry <N>           Retries safe/idempotent methods on network error, 429, or 5xx\n")
 	fmt.Fprintf(w, "      --retry-delay <S>     Seconds between retries (default: 2)\n")
 	fmt.Fprintf(w, "      --retry-backoff       Exponential backoff for retries\n")
+	fmt.Fprintf(w, "      --retry-unsafe        Allow --retry on non-idempotent methods (POST, PATCH)\n")
 	fmt.Fprintf(w, "  -F, --fail                Exit 22 on HTTP 4xx/5xx\n")
 	fmt.Fprintf(w, "      --fail-fast           Stop batch run-all on first failure and exit nonzero\n")
 	fmt.Fprintf(w, "      --assert <EXPR>       Assert status, timing, stream, or JSON path (repeatable)\n")

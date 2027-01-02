@@ -87,11 +87,11 @@ func checkLocalFileArgsBlocked(args []string) error {
 		case strings.HasPrefix(a, "--file="), strings.HasPrefix(a, "-f="),
 			strings.HasPrefix(a, "--cacert="), strings.HasPrefix(a, "-o="), strings.HasPrefix(a, "--output="), strings.HasPrefix(a, "--report-junit="):
 			return fmt.Errorf("policy violation: local file flag %q is blocked when AllowLocalFiles is false", a)
-		case (a == "-d" || a == "--data") && i+1 < len(args):
+		case (a == "-d" || a == "--data" || a == "--json") && i+1 < len(args):
 			if strings.HasPrefix(args[i+1], "@") {
 				return fmt.Errorf("policy violation: body file/stdin %q is blocked when AllowLocalFiles is false", args[i+1])
 			}
-		case strings.HasPrefix(a, "--data=@"), strings.HasPrefix(a, "-d=@"):
+		case strings.HasPrefix(a, "--data=@"), strings.HasPrefix(a, "-d=@"), strings.HasPrefix(a, "--json=@"):
 			return fmt.Errorf("policy violation: body file/stdin is blocked when AllowLocalFiles is false")
 		}
 	}

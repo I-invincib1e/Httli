@@ -103,6 +103,9 @@ func TestCollectionRunner_BoltStoreAndServer_RunAndStream(t *testing.T) {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
+		if r.URL.Path == "/echo" && r.URL.Query().Get("filter") != "a&b" {
+			t.Errorf("unexpected query %q", r.URL.RawQuery)
+		}
 		if r.URL.Path == "/stream" {
 			w.Header().Set("Content-Type", "text/event-stream")
 			_, _ = io.WriteString(w, "data: {\"echo\":\""+secretVal+"\"}\n\ndata: [DONE]\n\n")
@@ -123,7 +126,14 @@ func TestCollectionRunner_BoltStoreAndServer_RunAndStream(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	if err := st.PutEnvVar(ctx, domain.EnvVarRecord{
+		WorkspaceID: ws.ID, EnvName: "prod", Scope: domain.ScopeShared,
+		Key: "FILTER", PlainValue: "a&b",
+	}); err != nil {
+		t.Fatal(err)
+	}
 	if err := st.PutCollectionRequest(ctx, ws.ID, "api", "echo", domain.RequestData{
+		Query:       []string{"filter={{FILTER}}"},
 		Method:      "GET",
 		URL:         upstream.URL + "/echo",
 		BearerToken: "{{API_TOKEN}}",

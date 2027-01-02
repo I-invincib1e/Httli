@@ -208,6 +208,11 @@ func ValidateNoLiteralSecrets(rd RequestData) error {
 	if err := config.ValidateNoLiteralURLSecrets(rd.URL); err != nil {
 		return err
 	}
+	for _, q := range rd.Query {
+		if k, v, ok := strings.Cut(q, "="); ok && config.IsSensitiveParam(k) && strings.TrimSpace(v) != "" && !config.IsPlaceholderOnly(v) {
+			return fmt.Errorf("refusing to store literal secret in query parameter %q; use a {{VAR}} placeholder instead", k)
+		}
+	}
 
 	return config.ValidateNoLiteralBodySecrets(rd.Body, rd.Headers)
 }

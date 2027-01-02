@@ -162,7 +162,15 @@ func executeRequestWithTransport(ctx context.Context, cfg *config.Config, cb *St
 }
 
 func executeRequestWithOptions(ctx context.Context, cfg *config.Config, opts ExecutionOptions) (*Response, error) {
-	targetURL := normalizeRuntimeURL(cfg.URL)
+	rawURL := cfg.URL
+	if len(cfg.Query) > 0 {
+		var qErr error
+		rawURL, qErr = config.AppendQueryParams(rawURL, cfg.Query, false)
+		if qErr != nil {
+			return nil, scrubClientErr(qErr, opts.Scrubber)
+		}
+	}
+	targetURL := normalizeRuntimeURL(rawURL)
 	policy := opts.Policy
 	allowedHostLists := effectiveExecutionAllowedHostsList(cfg, opts)
 	allowedHosts := ""
@@ -268,6 +276,9 @@ func executeRequestWithOptions(ctx context.Context, cfg *config.Config, opts Exe
 
 	retries := cfg.Retry
 	if retries < 0 {
+		retries = 0
+	}
+	if retries > 0 && !config.IsIdempotentMethod(cfg.Method) && !cfg.RetryUnsafe {
 		retries = 0
 	}
 	baseDelay := time.Duration(cfg.RetryDelay) * time.Second
@@ -453,7 +464,7 @@ func executeRequestWithOptions(ctx context.Context, cfg *config.Config, opts Exe
 			BytesRead:      int64(len(bodyBytes)),
 		}
 
-		shouldRetry := resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests
+		shouldRetry := retries > 0 && (resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests)
 		if !shouldRetry {
 			return thisResp, nil
 		}

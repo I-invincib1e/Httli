@@ -1,7 +1,9 @@
 package config
 
 import (
+	"bytes"
 	"os"
+	"strings"
 	"testing"
 	"time"
 )
@@ -330,5 +332,95 @@ func TestParseFlags_TLSFlagsAndOverrides(t *testing.T) {
 	base.ApplyOverrides(cfg)
 	if !base.Insecure || base.CACert != "./ca.pem" {
 		t.Fatalf("ApplyOverrides failed to apply TLS flags: %+v", base)
+	}
+}
+
+func TestParseFlags_JSONAndQuery(t *testing.T) {
+	// --json sets body + Content-Type/Accept headers when unset
+	cfg, err := ParseFlagsNoEnv([]string{"-m", "POST", "-u", "https://api.example.com/items", "--json", `{"name":"ada"}`})
+	if err != nil {
+		t.Fatalf("ParseFlagsNoEnv --json failed: %v", err)
+	}
+	if cfg.Body != `{"name":"ada"}` {
+		t.Errorf("Body = %q", cfg.Body)
+	}
+	if cfg.Headers["Content-Type"] != "application/json" || cfg.Headers["Accept"] != "application/json" {
+		t.Errorf("expected JSON headers, got %+v", cfg.Headers)
+	}
+
+	// Explicit -H Content-Type / Accept takes precedence over --json defaults
+	customCfg, err := ParseFlagsNoEnv([]string{
+		"-u", "https://api.example.com/items",
+		"--json", `{"name":"ada"}`,
+		"-H", "Content-Type: application/merge-patch+json",
+		"-H", "Accept: */*",
+	})
+	if err != nil {
+		t.Fatalf("ParseFlagsNoEnv custom headers + --json failed: %v", err)
+	}
+	if customCfg.Headers["Content-Type"] != "application/merge-patch+json" || customCfg.Headers["Accept"] != "*/*" {
+		t.Errorf("explicit headers overridden: %+v", customCfg.Headers)
+	}
+
+	// Invalid/empty/conflicting --json flags fail clearly
+	for _, bad := range [][]string{
+		{"-u", "https://example.com", "--json", "{bad json}"},
+		{"-u", "https://example.com", "--json", ""},
+		{"-u", "https://example.com", "--json", `{"a":1}`, "-d", `{"a":2}`},
+	} {
+		if _, err := ParseFlagsNoEnv(bad); err == nil {
+			t.Errorf("expected error for %v", bad)
+		}
+	}
+
+	// --query is repeatable, URL-encoded, preserves existing query/fragment, and works with SplitPositionalAndFlags
+	pos, flags := SplitPositionalAndFlags([]string{
+		"--query", "q=hello world",
+		"--query", "tag=a&b=c",
+		"--json", `{"ok":true}`,
+		"https://api.example.com/search?page=1#top",
+	})
+	if pos != "https://api.example.com/search?page=1#top" {
+		t.Fatalf("SplitPositionalAndFlags pos = %q", pos)
+	}
+	qCfg, err := ParseFlagsNoEnv(append(flags, "-u", pos))
+	if err != nil {
+		t.Fatalf("ParseFlagsNoEnv --query failed: %v", err)
+	}
+	wantURL := "https://api.example.com/search?page=1&q=hello+world&tag=a%26b%3Dc#top"
+	if qCfg.URL != wantURL {
+		t.Errorf("URL = %q, want %q", qCfg.URL, wantURL)
+	}
+
+	// Invalid --query flags rejected
+	for _, bad := range [][]string{
+		{"-u", "https://example.com", "--query", "missingequals"},
+		{"-u", "https://example.com", "--query", "=value"},
+	} {
+		if _, err := ParseFlagsNoEnv(bad); err == nil {
+			t.Errorf("expected error for %v", bad)
+		}
+	}
+
+	// Help output lists --json and --query
+	var help bytes.Buffer
+	PrintUsageTo(&help)
+	for _, flag := range []string{"--json", "--query", "--retry-unsafe"} {
+		if !strings.Contains(help.String(), flag) {
+			t.Errorf("httli --help missing %s", flag)
+		}
+	}
+}
+
+func TestIsIdempotentMethod(t *testing.T) {
+	for _, m := range []string{"", "GET", "get", "HEAD", "OPTIONS", "TRACE", "PUT", "DELETE"} {
+		if !IsIdempotentMethod(m) {
+			t.Errorf("IsIdempotentMethod(%q) = false, want true", m)
+		}
+	}
+	for _, m := range []string{"POST", "post", "PATCH", "CONNECT"} {
+		if IsIdempotentMethod(m) {
+			t.Errorf("IsIdempotentMethod(%q) = true, want false", m)
+		}
 	}
 }

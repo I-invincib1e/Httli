@@ -66,6 +66,7 @@ func evalSingleAssertion(resp *client.Response, usage *UsageStats, raw string) e
 	lhs := trimmed
 	op := ""
 	rhs := ""
+	negated := false
 	for _, candidate := range []string{">=", "<=", "!=", "==", "~=", ">", "<", "="} {
 		if idx := strings.Index(trimmed, candidate); idx != -1 {
 			lhs = strings.TrimSpace(trimmed[:idx])
@@ -73,6 +74,10 @@ func evalSingleAssertion(resp *client.Response, usage *UsageStats, raw string) e
 			rhs = strings.TrimSpace(trimmed[idx+len(candidate):])
 			break
 		}
+	}
+	if op == "" && strings.HasPrefix(lhs, "!") {
+		negated = true
+		lhs = strings.TrimSpace(lhs[1:])
 	}
 
 	rhs = stripOptionalQuotes(rhs)
@@ -83,6 +88,12 @@ func evalSingleAssertion(resp *client.Response, usage *UsageStats, raw string) e
 	}
 
 	if op == "" {
+		if negated {
+			if exists && isTruthy(val) {
+				return fmt.Errorf("%s (expected false/empty, got %s)", raw, describeValue(val, exists))
+			}
+			return nil
+		}
 		if !exists || !isTruthy(val) {
 			return fmt.Errorf("%s (expected non-empty truthy value, got %s)", raw, describeValue(val, exists))
 		}
@@ -193,11 +204,13 @@ func resolveAssertValue(resp *client.Response, usage *UsageStats, target string)
 			return nil, false, nil
 		}
 		return float64(resp.StreamDiag.ErrorEvents), true, nil
-	case "finish_reason":
+	case "finish_reason", "stop_reason":
 		if resp.StreamDiag == nil || resp.StreamDiag.FinishReason == "" {
 			return nil, false, nil
 		}
 		return resp.StreamDiag.FinishReason, true, nil
+	case "truncated":
+		return resp.Truncated || (resp.StreamDiag != nil && client.IsTruncatedFinishReason(resp.StreamDiag.FinishReason)), true, nil
 	case "cached_tokens":
 		if usage == nil || !usage.HasCached {
 			return nil, false, nil

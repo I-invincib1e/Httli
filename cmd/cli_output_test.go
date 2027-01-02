@@ -104,3 +104,90 @@ func TestCLI_BufferedOutput(t *testing.T) {
 		}
 	})
 }
+
+func TestCLI_JSONAndQueryFlags(t *testing.T) {
+	workDir, tmpRoot := setupCLIWorkspace(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/items" {
+			if r.Method != "POST" || r.Header.Get("Content-Type") != "application/json" || r.Header.Get("Accept") != "application/json" {
+				t.Errorf("unexpected method/headers: %s %v", r.Method, r.Header)
+			}
+			if body, err := io.ReadAll(r.Body); err != nil || string(body) != `{"hello":"world"}` {
+				t.Errorf("unexpected body: %q (%v)", body, err)
+			}
+		}
+		_, _ = io.WriteString(w, r.URL.RawQuery)
+	}))
+	defer srv.Close()
+
+	res := runCLI(t, workDir, tmpRoot, nil,
+		"-m", "POST", srv.URL+"/items",
+		"--query", "q=hello world", "--query", "tag=a&b",
+		"--json", `{"hello":"world"}`, "--raw", "--no-history",
+	)
+	if res.ExitCode != 0 {
+		t.Fatalf("unexpected exit %d: %s", res.ExitCode, res.Stderr)
+	}
+	if strings.TrimSpace(res.Stdout) != "q=hello+world&tag=a%26b" {
+		t.Fatalf("unexpected URL-encoded query: %q", res.Stdout)
+	}
+
+	// Collection save + runner lock blocks --query and --json overrides
+	if r := runCLI(t, workDir, tmpRoot, nil, "col", "save", "items/search", "-u", srv.URL+"/search", "--query", "source={{SRC}}"); r.ExitCode != 0 {
+		t.Fatalf("col save failed: %s", r.Stderr)
+	}
+	if r := runCLI(t, workDir, tmpRoot, map[string]string{"SRC": "cli test"}, "col", "run", "items/search", "--raw", "--no-history"); r.ExitCode != 0 || strings.TrimSpace(r.Stdout) != "source=cli+test" {
+		t.Fatalf("col run interpolated query failed: exit=%d query=%q stderr=%s", r.ExitCode, r.Stdout, r.Stderr)
+	}
+	for _, flag := range [][]string{{"--query", "evil=1"}, {"--json", `{"x":1}`}, {"--retry-unsafe"}} {
+		args := append([]string{"col", "run", "items/search"}, flag...)
+		r := runCLI(t, workDir, tmpRoot, map[string]string{"HTTLI_ROLE": "runner"}, args...)
+		if r.ExitCode == 0 {
+			t.Fatalf("expected runner lock to block %v", flag)
+		}
+	}
+}
+
+func TestCLI_SavedQueryTargets(t *testing.T) {
+	work, tmp := setupCLIWorkspace(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, r.URL.RawQuery)
+	}))
+	defer srv.Close()
+	if res := runCLI(t, work, tmp, nil, "conn", "add", "demo", "--base-url", srv.URL, "--allow-local-dev"); res.ExitCode != 0 {
+		t.Fatal(res.Stderr)
+	}
+	for _, tc := range []struct{ name, flag, target, want string }{
+		{"connection", "--conn", "demo", "limit=10"},
+		{"template", "-u", "{{ITEM_URL}}", "page=1&limit=10"},
+	} {
+		if res := runCLI(t, work, tmp, nil, "col", "save", tc.name, tc.flag, tc.target, "--query", "limit=10"); res.ExitCode != 0 {
+			t.Fatal(res.Stderr)
+		}
+		res := runCLI(t, work, tmp, map[string]string{"ITEM_URL": srv.URL + "/items?page=1#top"}, "col", "run", tc.name, "--raw", "--no-history")
+		if res.ExitCode != 0 || strings.TrimSpace(res.Stdout) != tc.want {
+			t.Errorf("%s: wanted %q, got %+v", tc.name, tc.want, res)
+		}
+	}
+}
+
+func TestCLI_ReplaceURLDropsSavedQuery(t *testing.T) {
+	work, tmp := setupCLIWorkspace(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, r.URL.RawQuery)
+	}))
+	defer srv.Close()
+	if res := runCLI(t, work, tmp, nil, "col", "save", "items", "-u", "{{OLD_URL}}", "--query", "limit=10"); res.ExitCode != 0 {
+		t.Fatal(res.Stderr)
+	}
+	env := map[string]string{"NEW_URL": srv.URL}
+	for _, command := range []string{"run", "update"} {
+		res := runCLI(t, work, tmp, env, "col", command, "items", "-u", "{{NEW_URL}}", "--query", "page=2", "--raw")
+		if command == "update" && res.ExitCode == 0 {
+			res = runCLI(t, work, tmp, env, "col", "run", "items", "--raw")
+		}
+		if res.ExitCode != 0 || strings.TrimSpace(res.Stdout) != "page=2" {
+			t.Errorf("%s: unexpected replacement query %+v", command, res)
+		}
+	}
+}

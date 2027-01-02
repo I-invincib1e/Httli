@@ -557,6 +557,12 @@ func ExecuteCLIRequest(ctx context.Context, rtCtx *runtime.Context, cfg *config.
 	if workCfg.Fail && resp.StatusCode >= 400 {
 		exitCode = 22
 	}
+	if resp != nil && resp.Streamed && resp.StreamDiag != nil && resp.StreamDiag.ErrorEvents > 0 {
+		if !workCfg.Silent && !workCfg.Diag && workCfg.Format != "json" && !workCfg.StatusOnly {
+			fmt.Fprintf(errW, "Stream error (%d error event(s)): %s\n", resp.StreamDiag.ErrorEvents, output.DiagnosticText(scrubber.ScrubString(resp.StreamDiag.LastError)))
+		}
+		exitCode = 1
+	}
 	return &CLIExecutionOutcome{
 		Resp:         resp,
 		Usage:        usageStats,

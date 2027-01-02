@@ -795,6 +795,9 @@ func collectRunnerReferencedKeys(ctx context.Context, store RequestStore, wsID s
 			return
 		}
 		extractPlaceholders(r.URL, keys)
+		for _, q := range r.Query {
+			extractPlaceholders(q, keys)
+		}
 		extractPlaceholders(r.Body, keys)
 		extractPlaceholders(r.BearerToken, keys)
 		extractPlaceholders(r.BasicAuth, keys)
@@ -1017,6 +1020,11 @@ func markRequestCredentialPlaceholders(cfg *config.Config, scope *runtime.EnvSco
 	for _, val := range collectURLCredentialFields(cfg.URL) {
 		extractPlaceholders(val, keys)
 	}
+	for _, q := range cfg.Query {
+		if k, v, ok := strings.Cut(q, "="); ok && (redact.IsSensitiveParam(k) || config.IsSensitiveParam(k)) {
+			extractPlaceholders(v, keys)
+		}
+	}
 	for varName := range keys {
 		scope.MarkSecret(varName)
 	}
@@ -1049,6 +1057,11 @@ func collectRequestLiteralSecrets(cfg *config.Config) []string {
 	for _, val := range collectURLCredentialFields(cfg.URL) {
 		if val != "" && !config.IsPlaceholderOnly(val) {
 			out = append(out, val)
+		}
+	}
+	for _, q := range cfg.Query {
+		if k, v, ok := strings.Cut(q, "="); ok && v != "" && !config.IsPlaceholderOnly(v) && (redact.IsSensitiveParam(k) || config.IsSensitiveParam(k)) {
+			out = append(out, v)
 		}
 	}
 	return appendUniqueSecrets(nil, out...)

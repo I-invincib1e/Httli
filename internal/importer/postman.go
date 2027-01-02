@@ -452,7 +452,7 @@ func ImportPostmanCollection(data []byte, opts PostmanOptions) (*ImportResult, e
 				continue
 			}
 
-			rd, reqVars, err := convertPostmanRequest(item, effectiveAuth, opts.ConnectionName)
+			rd, reqVars, reqWarnings, err := convertPostmanRequest(item, effectiveAuth, opts.ConnectionName)
 			if err != nil {
 				return fmt.Errorf("request %q: %w", item.Name, err)
 			}
@@ -464,6 +464,9 @@ func ImportPostmanCollection(data []byte, opts PostmanOptions) (*ImportResult, e
 			segments = append(segments, folders...)
 			segments = append(segments, item.Name)
 			keyName := uniqueRequestName(res.Collection.Requests, joinNamespace(segments...))
+			for _, w := range reqWarnings {
+				res.Warnings = append(res.Warnings, fmt.Sprintf("request %q: %s", keyName, w))
+			}
 			res.Collection.Requests[keyName] = rd
 		}
 		return nil
@@ -549,7 +552,7 @@ func mergePostmanAuth(parent, child *postmanAuth) *postmanAuth {
 	return child
 }
 
-func convertPostmanRequest(item postmanItem, inheritedAuth *postmanAuth, connName string) (domain.RequestData, []ImportedVariable, error) {
+func convertPostmanRequest(item postmanItem, inheritedAuth *postmanAuth, connName string) (domain.RequestData, []ImportedVariable, []string, error) {
 	req := item.Request
 	method := strings.ToUpper(strings.TrimSpace(req.Method))
 	if method == "" {
@@ -596,9 +599,11 @@ func convertPostmanRequest(item postmanItem, inheritedAuth *postmanAuth, connNam
 
 	effectiveAuth := mergePostmanAuth(inheritedAuth, req.Auth)
 	var extraSecretHeaders []string
+	var warnings []string
 	if effectiveAuth != nil {
-		authHeaders, authParams := applyPostmanAuth(&rd, effectiveAuth)
+		authHeaders, authParams, authWarnings := applyPostmanAuth(&rd, effectiveAuth)
 		extraSecretHeaders = append(extraSecretHeaders, authHeaders...)
+		warnings = append(warnings, authWarnings...)
 		for k, v := range authParams {
 			extraSecretParams[k] = v
 		}
@@ -610,12 +615,12 @@ func convertPostmanRequest(item postmanItem, inheritedAuth *postmanAuth, connNam
 	}
 
 	if _, err := SanitizeRequestData(&rd, extraSecretHeaders...); err != nil {
-		return domain.RequestData{}, nil, err
+		return domain.RequestData{}, nil, nil, err
 	}
 	if len(rd.Headers) == 0 {
 		rd.Headers = nil
 	}
-	return rd, urlVars, nil
+	return rd, urlVars, warnings, nil
 }
 
 func buildPostmanURL(u *postmanURL) (string, []ImportedVariable, map[string]bool) {
@@ -848,13 +853,16 @@ func buildPostmanBody(b *postmanBody) (body string, contentType string) {
 	}
 }
 
-func applyPostmanAuth(rd *domain.RequestData, auth *postmanAuth) (extraSecretHeaders []string, extraSecretParams map[string]bool) {
+func applyPostmanAuth(rd *domain.RequestData, auth *postmanAuth) (extraSecretHeaders []string, extraSecretParams map[string]bool, warnings []string) {
 	extraSecretParams = make(map[string]bool)
 	if auth == nil {
-		return nil, extraSecretParams
+		return nil, extraSecretParams, nil
 	}
 
-	switch strings.ToLower(strings.TrimSpace(auth.Type)) {
+	switch authType := strings.ToLower(strings.TrimSpace(auth.Type)); authType {
+	case "", "noauth":
+		return nil, extraSecretParams, nil
+
 	case "bearer":
 		tok := normalizeBracedPlaceholders(auth.Bearer.get("token"))
 		if !config.IsPlaceholderOnly(tok) {
@@ -903,17 +911,12 @@ func applyPostmanAuth(rd *domain.RequestData, auth *postmanAuth) (extraSecretHea
 		rd.BearerToken = tok
 
 	case "digest":
-		user := normalizeBracedPlaceholders(auth.Digest.get("username"))
-		pass := normalizeBracedPlaceholders(auth.Digest.get("password"))
-		if !config.IsPlaceholderOnly(user) {
-			user = "{{API_USER}}"
-		}
-		if !config.IsPlaceholderOnly(pass) {
-			pass = "{{API_PASS}}"
-		}
-		rd.BasicAuth = user + ":" + pass
+		warnings = append(warnings, "Postman HTTP Digest auth is unsupported; auth omitted instead of downgrading to Basic auth")
+
+	default:
+		warnings = append(warnings, fmt.Sprintf("Postman auth type %q is unsupported and was omitted", authType))
 	}
-	return extraSecretHeaders, extraSecretParams
+	return extraSecretHeaders, extraSecretParams, warnings
 }
 
 func inferPostmanConnections(res *ImportResult, collectionName, preferredName string) {

@@ -114,6 +114,7 @@ func ApplyPrivilegedMutators(cfg *config.Config, policy domain.SecurityPolicy, e
 	}
 	if mutators.URL != nil {
 		cand.URL = *mutators.URL
+		cand.Query = nil
 	}
 	if len(mutators.Headers) > 0 {
 		if cand.Headers == nil {
@@ -398,6 +399,8 @@ func ApplyConfigOverrides(ctx *Context, cfg *config.Config, runCfg *config.Confi
 	if runCfg.SetFlags != nil {
 		hasExtraPrivileged = runCfg.HasFlag("bearer") ||
 			runCfg.HasFlag("auth") ||
+			runCfg.HasFlag("json") ||
+			runCfg.HasFlag("query") ||
 			runCfg.HasFlag("file") ||
 			runCfg.HasFlag("output") ||
 			runCfg.HasFlag("assert") ||
@@ -408,10 +411,12 @@ func ApplyConfigOverrides(ctx *Context, cfg *config.Config, runCfg *config.Confi
 			runCfg.HasFlag("retry") ||
 			runCfg.HasFlag("retry-delay") ||
 			runCfg.HasFlag("retry-backoff") ||
+			runCfg.HasFlag("retry-unsafe") ||
 			runCfg.HasFlag("ignore-missing-env")
 	} else {
 		hasExtraPrivileged = runCfg.BearerToken != "" ||
 			runCfg.BasicAuth != "" ||
+			len(runCfg.Query) > 0 ||
 			runCfg.BodyFile != "" ||
 			runCfg.OutputFile != "" ||
 			len(runCfg.Assert) > 0 ||
@@ -423,6 +428,7 @@ func ApplyConfigOverrides(ctx *Context, cfg *config.Config, runCfg *config.Confi
 			runCfg.Retry > 0 ||
 			(runCfg.RetryDelay > 0 && runCfg.RetryDelay != 2) ||
 			runCfg.RetryBackoff ||
+			runCfg.RetryUnsafe ||
 			runCfg.IgnoreMissingEnv
 	}
 
@@ -453,6 +459,12 @@ func ApplyConfigOverrides(ctx *Context, cfg *config.Config, runCfg *config.Confi
 		}
 		if runCfg.HasFlag("auth") {
 			cand.BasicAuth = runCfg.BasicAuth
+		}
+		if runCfg.HasFlag("json") {
+			cand.Body = runCfg.Body
+		}
+		if runCfg.HasFlag("query") && len(runCfg.Query) > 0 {
+			cand.Query = append(append([]string(nil), cand.Query...), runCfg.Query...)
 		}
 		if runCfg.HasFlag("file") {
 			cand.BodyFile = runCfg.BodyFile
@@ -486,6 +498,9 @@ func ApplyConfigOverrides(ctx *Context, cfg *config.Config, runCfg *config.Confi
 		}
 		if runCfg.HasFlag("retry-backoff") {
 			cand.RetryBackoff = runCfg.RetryBackoff
+		}
+		if runCfg.HasFlag("retry-unsafe") {
+			cand.RetryUnsafe = runCfg.RetryUnsafe
 		}
 		if runCfg.HasFlag("ignore-missing-env") {
 			cand.IgnoreMissingEnv = runCfg.IgnoreMissingEnv
@@ -554,6 +569,12 @@ func ApplyConfigOverrides(ctx *Context, cfg *config.Config, runCfg *config.Confi
 		if runCfg.RetryBackoff {
 			cand.RetryBackoff = true
 		}
+		if runCfg.RetryUnsafe {
+			cand.RetryUnsafe = true
+		}
+		if len(runCfg.Query) > 0 {
+			cand.Query = append(append([]string(nil), cand.Query...), runCfg.Query...)
+		}
 		if runCfg.IgnoreMissingEnv {
 			cand.IgnoreMissingEnv = true
 		}
@@ -596,39 +617,45 @@ func RequestDataFromConfig(cfg *config.Config) domain.RequestData {
 	if cfg == nil {
 		return domain.RequestData{}
 	}
+	resolved := CloneConfig(cfg)
+	if config.CanInlineQuery(resolved.URL, resolved.Query) {
+		_ = resolved.ResolveQueryParams(false)
+	}
 	var headers map[string]string
-	if cfg.Headers != nil {
-		headers = make(map[string]string, len(cfg.Headers))
-		for k, v := range cfg.Headers {
+	if resolved.Headers != nil {
+		headers = make(map[string]string, len(resolved.Headers))
+		for k, v := range resolved.Headers {
 			headers[k] = v
 		}
 	}
 	rd := domain.RequestData{
-		Method:          cfg.Method,
-		URL:             cfg.URL,
+		Method:          resolved.Method,
+		URL:             resolved.URL,
+		Query:           append([]string(nil), resolved.Query...),
 		Headers:         headers,
-		Body:            cfg.Body,
-		BearerToken:     cfg.BearerToken,
-		BasicAuth:       cfg.BasicAuth,
-		FollowRedirects: cfg.FollowRedirects,
-		Insecure:        cfg.Insecure,
-		CACert:          cfg.CACert,
-		Retry:           cfg.Retry,
-		RetryDelay:      cfg.RetryDelay,
-		RetryBackoff:    cfg.RetryBackoff,
-		Stream:          cfg.Stream,
-		Extract:         cfg.Extract,
-		Usage:           cfg.Usage,
-		Assert:          append([]string(nil), cfg.Assert...),
-		Capture:         append([]string(nil), cfg.Capture...),
-		Order:           copyIntPtr(cfg.Order),
-		Connection:      cfg.Conn,
+		Body:            resolved.Body,
+		BearerToken:     resolved.BearerToken,
+		BasicAuth:       resolved.BasicAuth,
+		FollowRedirects: resolved.FollowRedirects,
+		Insecure:        resolved.Insecure,
+		CACert:          resolved.CACert,
+		Retry:           resolved.Retry,
+		RetryDelay:      resolved.RetryDelay,
+		RetryBackoff:    resolved.RetryBackoff,
+		RetryUnsafe:     resolved.RetryUnsafe,
+		Stream:          resolved.Stream,
+		Extract:         resolved.Extract,
+		Usage:           resolved.Usage,
+		Assert:          append([]string(nil), resolved.Assert...),
+		Capture:         append([]string(nil), resolved.Capture...),
+		Order:           copyIntPtr(resolved.Order),
+		Connection:      resolved.Conn,
 	}
-	if cfg.Timeout > 0 {
-		rd.TimeoutStr = cfg.Timeout.String()
+	if resolved.Timeout > 0 {
+		rd.TimeoutStr = resolved.Timeout.String()
 	}
-	if cfg.IdleTimeout > 0 {
-		rd.IdleTimeoutStr = cfg.IdleTimeout.String()
+	if resolved.IdleTimeout > 0 {
+		rd.IdleTimeoutStr = resolved.IdleTimeout.String()
 	}
 	return rd
 }
@@ -638,6 +665,7 @@ func ConfigFromRequestData(req domain.RequestData) (*config.Config, error) {
 	cfg := &config.Config{
 		Method:          req.Method,
 		URL:             req.URL,
+		Query:           append([]string(nil), req.Query...),
 		Headers:         make(map[string]string, len(req.Headers)),
 		Body:            req.Body,
 		BearerToken:     req.BearerToken,
@@ -648,6 +676,7 @@ func ConfigFromRequestData(req domain.RequestData) (*config.Config, error) {
 		Retry:           req.Retry,
 		RetryDelay:      req.RetryDelay,
 		RetryBackoff:    req.RetryBackoff,
+		RetryUnsafe:     req.RetryUnsafe,
 		Stream:          req.Stream,
 		Extract:         req.Extract,
 		Usage:           req.Usage,
@@ -687,6 +716,9 @@ func CloneConfig(cfg *config.Config) *config.Config {
 		return nil
 	}
 	cp := *cfg
+	if cfg.Query != nil {
+		cp.Query = append([]string(nil), cfg.Query...)
+	}
 	if cfg.Headers != nil {
 		cp.Headers = make(map[string]string, len(cfg.Headers))
 		for k, v := range cfg.Headers {

@@ -30,6 +30,17 @@ func IsReadOnlyMethod(method string) bool {
 	}
 }
 
+// IsIdempotentMethod reports whether method is safe or idempotent per RFC 9110
+// and therefore eligible for automatic retries by default.
+func IsIdempotentMethod(method string) bool {
+	switch strings.ToUpper(strings.TrimSpace(method)) {
+	case "", "GET", "HEAD", "OPTIONS", "TRACE", "PUT", "DELETE":
+		return true
+	default:
+		return false
+	}
+}
+
 // EffectiveAllowedHosts returns the active comma-separated host allowlist from cfg or HTTLI_ALLOWED_HOSTS.
 func EffectiveAllowedHosts(cfg *Config) string {
 	if cfg != nil && strings.TrimSpace(cfg.AllowedHosts) != "" {
@@ -147,7 +158,8 @@ func ValidateAssertExpr(expr string) error {
 			return validateAssertTarget(lhs, expr)
 		}
 	}
-	return validateAssertTarget(trimmed, expr)
+	target := strings.TrimSpace(strings.TrimPrefix(trimmed, "!"))
+	return validateAssertTarget(target, expr)
 }
 
 func validateAssertTarget(lhs, full string) error {
@@ -155,7 +167,7 @@ func validateAssertTarget(lhs, full string) error {
 	case "status", "duration_ms", "ttfb_ms", "ttfe_ms", "ttft_ms",
 		"connect_ms", "events", "empty_events", "invalid_events",
 		"tokens", "longest_stall_ms", "termination", "input_tokens", "output_tokens",
-		"error_events", "finish_reason", "cached_tokens", "reasoning_tokens":
+		"error_events", "finish_reason", "stop_reason", "truncated", "cached_tokens", "reasoning_tokens":
 		return nil
 	default:
 		if strings.HasPrefix(lhs, ".") && len(lhs) > 1 {

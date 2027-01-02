@@ -40,6 +40,7 @@ Examples:
   httli col run-all              # runs everything in resolved order
   httli col run-all auth         # runs auth/*
   httli col run-all --fail-fast  # stop on first error and exit nonzero
+  httli col run-all --report-junit report.xml  # write JUnit XML report
   httli col run-all --remote -e prod --fail-fast  # run remotely via httli serve`,
 	RunE: func(args []string) error {
 		if code := runCollectionAll(args); code != 0 {
@@ -54,7 +55,43 @@ func writeJUnitReportFile(path string, cases []output.JUnitCase) error {
 	if err := output.WriteJUnitReport(&buf, "httli run-all", cases); err != nil {
 		return err
 	}
-	return os.WriteFile(path, []byte(buf.String()), 0o644)
+	target, err := junitReportTarget(path)
+	if err != nil {
+		return err
+	}
+	return workspace.WriteOutputFile(target, []byte(buf.String()))
+}
+
+// Follow final-component links even when the report has yet to be created.
+func junitReportTarget(path string) (string, error) {
+	const maxLinks = 40
+	for links := 0; ; links++ {
+		info, err := os.Lstat(path)
+		if errors.Is(err, os.ErrNotExist) {
+			return path, nil
+		}
+		if err != nil {
+			return "", err
+		}
+		if info.Mode().IsRegular() {
+			return path, nil
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			return "", fmt.Errorf("JUnit report path %q is not a regular file", path)
+		}
+		if links >= maxLinks {
+			return "", fmt.Errorf("too many symbolic links resolving JUnit report %q", path)
+		}
+		target, err := os.Readlink(path)
+		if err != nil {
+			return "", err
+		}
+		if !filepath.IsAbs(target) {
+			dir, _ := filepath.Split(path)
+			target = dir + target
+		}
+		path = target
+	}
 }
 
 func scrubOutcome(rtCtx *runtime.Context, outcome *app.CLIExecutionOutcome, s string) string {
@@ -84,7 +121,7 @@ func runCollectionAll(args []string) int {
 		}
 	}
 
-	runCfg, err := config.ParseFlagsNoEnv(flagArgs)
+	runCfg, err := config.ParseCollectionRunFlags(flagArgs, remoteOpts.Remote)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		return 1
@@ -94,7 +131,7 @@ func runCollectionAll(args []string) int {
 		return 1
 	}
 
-	if runCfg.ReportJUnit != "" && (strings.EqualFold(policy.Role, domain.RoleRunner) || strings.EqualFold(policy.Role, domain.RoleViewer)) {
+	if runCfg.ReportJUnit != "" && (strings.EqualFold(policy.Role, domain.RoleRunner) || strings.EqualFold(policy.Role, domain.RoleViewer) || !policy.AllowLocalFiles) {
 		fmt.Fprintln(os.Stderr, "Error: --report-junit is blocked for runner/viewer roles (local file write)")
 		return 1
 	}
@@ -329,6 +366,20 @@ func runCollectionAll(args []string) int {
 				}
 				continue
 			}
+		}
+		if resp.Streamed && resp.StreamDiag != nil && resp.StreamDiag.ErrorEvents > 0 {
+			hasAssertionFailure = true
+			message := scrubOutcome(rtCtx, outcome, resp.StreamDiag.LastError)
+			res.Error = fmt.Sprintf("stream error (%d error event(s)): %s", resp.StreamDiag.ErrorEvents, output.DiagnosticText(message))
+			results = append(results, res)
+			if runCfg.FailFast {
+				stoppedOnFailure = true
+				if !runCfg.Silent && runCfg.Format != "json" {
+					fmt.Fprintf(outW, "  -> Stopped due to --fail-fast (%s)\n", res.Error)
+				}
+				break
+			}
+			continue
 		}
 
 		// --- Setup Scoped Chaining Vars (without os.Setenv) ---
