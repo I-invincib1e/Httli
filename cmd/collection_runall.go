@@ -55,8 +55,7 @@ func writeJUnitReportFile(path string, cases []output.JUnitCase) error {
 	if err := output.WriteJUnitReport(&buf, "httli run-all", cases); err != nil {
 		return err
 	}
-	return os.WriteFile(path, []byte(buf.String()), 0o600)
-	return os.WriteFile(path, []byte(buf.String()), 0o644)
+	return workspace.WriteOutputFile(path, []byte(buf.String()))
 }
 
 func scrubOutcome(rtCtx *runtime.Context, outcome *app.CLIExecutionOutcome, s string) string {
@@ -86,7 +85,7 @@ func runCollectionAll(args []string) int {
 		}
 	}
 
-	runCfg, err := config.ParseFlagsNoEnv(flagArgs)
+	runCfg, err := config.ParseCollectionRunFlags(flagArgs, remoteOpts.Remote)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		return 1
@@ -97,7 +96,6 @@ func runCollectionAll(args []string) int {
 	}
 
 	if runCfg.ReportJUnit != "" && (strings.EqualFold(policy.Role, domain.RoleRunner) || strings.EqualFold(policy.Role, domain.RoleViewer) || !policy.AllowLocalFiles) {
-	if runCfg.ReportJUnit != "" && (strings.EqualFold(policy.Role, domain.RoleRunner) || strings.EqualFold(policy.Role, domain.RoleViewer)) {
 		fmt.Fprintln(os.Stderr, "Error: --report-junit is blocked for runner/viewer roles (local file write)")
 		return 1
 	}
@@ -335,7 +333,8 @@ func runCollectionAll(args []string) int {
 		}
 		if resp.Streamed && resp.StreamDiag != nil && resp.StreamDiag.ErrorEvents > 0 {
 			hasAssertionFailure = true
-			res.Error = scrubOutcome(rtCtx, outcome, fmt.Sprintf("stream error (%d error event(s)): %s", resp.StreamDiag.ErrorEvents, resp.StreamDiag.LastError))
+			message := scrubOutcome(rtCtx, outcome, resp.StreamDiag.LastError)
+			res.Error = fmt.Sprintf("stream error (%d error event(s)): %s", resp.StreamDiag.ErrorEvents, output.DiagnosticText(message))
 			results = append(results, res)
 			if runCfg.FailFast {
 				stoppedOnFailure = true

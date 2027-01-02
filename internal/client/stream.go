@@ -617,25 +617,37 @@ func finishReasonOf(root map[string]interface{}) string {
 }
 
 func streamErrorOf(eventName string, root map[string]interface{}) (string, bool) {
-	if eventName == "error" {
-		if msg := errorMessage(root["error"]); msg != "" {
-			return msg, true
-		}
+	typ, _ := root["type"].(string)
+	explicit := eventName == "error" || typ == "error"
+	value := root["error"]
+	if !explicit && !hasStreamErrorValue(value) {
+		return "", false
+	}
+	if msg := errorMessage(value); strings.TrimSpace(msg) != "" {
+		return msg, true
+	}
+	if explicit {
 		return "error event", true
 	}
-	if typ, _ := root["type"].(string); typ == "error" {
-		if msg := errorMessage(root["error"]); msg != "" {
-			return msg, true
-		}
-		return "error event", true
+	return "error frame", true
+}
+
+// Some APIs include an empty error field on successful frames.
+func hasStreamErrorValue(value any) bool {
+	switch v := value.(type) {
+	case bool:
+		return v
+	case float64:
+		return v != 0
+	case string:
+		return strings.TrimSpace(v) != ""
+	case map[string]any:
+		return len(v) > 0
+	case []any:
+		return len(v) > 0
+	default:
+		return false
 	}
-	if errVal, present := root["error"]; present && errVal != nil {
-		if msg := errorMessage(errVal); msg != "" {
-			return msg, true
-		}
-		return "error frame", true
-	}
-	return "", false
 }
 
 func errorMessage(v interface{}) string {

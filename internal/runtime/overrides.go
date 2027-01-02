@@ -617,14 +617,7 @@ func RequestDataFromConfig(cfg *config.Config) domain.RequestData {
 		return domain.RequestData{}
 	}
 	resolved := CloneConfig(cfg)
-	hasPlaceholderQuery := false
-	for _, q := range resolved.Query {
-		if strings.Contains(q, "{{") {
-			hasPlaceholderQuery = true
-			break
-		}
-	}
-	if !hasPlaceholderQuery {
+	if config.CanInlineQuery(resolved.URL, resolved.Query) {
 		_ = resolved.ResolveQueryParams(false)
 	}
 	var headers map[string]string

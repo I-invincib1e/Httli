@@ -795,6 +795,9 @@ func collectRunnerReferencedKeys(ctx context.Context, store RequestStore, wsID s
 			return
 		}
 		extractPlaceholders(r.URL, keys)
+		for _, q := range r.Query {
+			extractPlaceholders(q, keys)
+		}
 		extractPlaceholders(r.Body, keys)
 		extractPlaceholders(r.BearerToken, keys)
 		extractPlaceholders(r.BasicAuth, keys)

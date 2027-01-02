@@ -683,7 +683,8 @@ func hasUnsupportedRemoteFlags(cfg *config.Config) bool {
 	if cfg == nil {
 		return false
 	}
-	return strings.TrimSpace(cfg.BodyFile) != "" ||
+	return cfg.HasFlag("query") || len(cfg.Query) > 0 ||
+		strings.TrimSpace(cfg.BodyFile) != "" ||
 		strings.TrimSpace(cfg.BearerToken) != "" ||
 		strings.TrimSpace(cfg.BasicAuth) != "" ||
 		strings.TrimSpace(cfg.OutputFile) != "" ||

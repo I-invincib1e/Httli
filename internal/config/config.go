@@ -125,7 +125,7 @@ func (c *Config) InterpolateAllWithLookup(lookup func(string) (string, bool)) er
 			}
 		}
 	}
-	return nil
+	return c.ResolveQueryParams(false)
 }
 
 // HasFlag reports whether a flag (by long name, e.g. "bearer", "timeout") was explicitly passed on the CLI.
@@ -370,21 +370,28 @@ func (c *Config) ApplyOverrides(runCfg *Config) {
 // (e.g. collection run, rerun) must call cfg.InterpolateAll() explicitly.
 // Direct requests (request send) call InterpolateAll() in the command layer.
 func ParseFlags(args []string) (*Config, error) {
-	return parseFlagsWithOptions(args, true)
+	return parseFlagsWithOptions(args, flagOptions{loadEnv: true})
 }
 
 // ParseFlagsNoEnv parses CLI flags without mutating process env vars via .env loading.
 func ParseFlagsNoEnv(args []string) (*Config, error) {
-	return parseFlagsWithOptions(args, false)
+	return parseFlagsWithOptions(args, flagOptions{})
 }
 
-func parseFlagsWithOptions(args []string, loadEnv bool) (*Config, error) {
+// ParseCollectionRunFlags rejects remote body overrides before reading files or stdin.
+func ParseCollectionRunFlags(args []string, remote bool) (*Config, error) {
+	return parseFlagsWithOptions(args, flagOptions{remote: remote})
+}
+
+type flagOptions struct {
+	loadEnv bool
+	remote  bool
+}
+
+func parseFlagsWithOptions(args []string, opts flagOptions) (*Config, error) {
 	var method, url, body, jsonBody, bodyFile, bearerToken, basicAuth, outputFile, env, cacert string
 	var format, extract, allowHosts, usage, connName, reportJUnit string
 	var headerFlags, queryFlags, assertFlags, captureFlags stringSliceFlag
-	var method, url, body, bodyFile, bearerToken, basicAuth, outputFile, env, cacert string
-	var format, extract, allowHosts, usage, connName, reportJUnit string
-	var headerFlags, assertFlags, captureFlags stringSliceFlag
 	var timeout, idleTimeout time.Duration
 	var retry, retryDelay, maxBytes, order int
 	var followRedirects, insecure, silent, quiet, verbose, statusOnly, ignoreMissingEnv, dryRun, noHistory, stream, diag, readOnly bool
@@ -489,8 +496,12 @@ func parseFlagsWithOptions(args []string, loadEnv bool) (*Config, error) {
 	if env == "" && Global.DefaultEnv != "" {
 		env = Global.DefaultEnv
 	}
-	if loadEnv {
+	if opts.loadEnv {
 		LoadEnv(env)
+	}
+
+	if opts.remote && (setFlags["json"] || setFlags["data"] || setFlags["file"]) {
+		return nil, fmt.Errorf("body mutators are blocked with --remote")
 	}
 
 	// Handle @- (stdin) and @file body syntax
@@ -547,7 +558,7 @@ func parseFlagsWithOptions(args []string, loadEnv bool) (*Config, error) {
 	}
 	var pendingQueries []string
 	if len(queryFlags) > 0 {
-		if url != "" && !containsPlaceholderSlice(queryFlags) {
+		if CanInlineQuery(url, queryFlags) {
 			url, err = AppendQueryParams(url, queryFlags, false)
 			if err != nil {
 				return nil, err
@@ -796,13 +807,17 @@ func encodeQueryComponent(s string, preservePlaceholders bool) string {
 	return b.String()
 }
 
-func containsPlaceholderSlice(items []string) bool {
+// CanInlineQuery reports whether query flags can be encoded before target resolution.
+func CanInlineQuery(target string, items []string) bool {
+	if strings.TrimSpace(target) == "" || strings.Contains(target, "{{") || strings.HasPrefix(target, "@") {
+		return false
+	}
 	for _, item := range items {
 		if strings.Contains(item, "{{") {
-			return true
+			return false
 		}
 	}
-	return false
+	return true
 }
 
 func resolveBodyInput(spec string) (string, error) {

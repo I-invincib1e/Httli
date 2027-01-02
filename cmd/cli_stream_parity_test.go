@@ -120,3 +120,38 @@ func TestCLI_StreamParity(t *testing.T) {
 		}
 	})
 }
+
+func TestCLI_NDJSONErrorValues(t *testing.T) {
+	work, tmp := setupCLIWorkspace(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		switch r.URL.Path {
+		case "/ok":
+			_, _ = io.WriteString(w, `{"error":false,"result":"ready"}
+{"error":0}
+{"error":" "}
+{"error":[]}
+{"error":{}}
+`)
+		case "/explicit":
+			_, _ = io.WriteString(w, `{"type":"error","error":false}`)
+		case "/failure":
+			_, _ = io.WriteString(w, `{"error":{"message":"failed\n\u001b[31mred"}}`)
+		}
+	}))
+	defer srv.Close()
+	for _, tc := range []struct {
+		path    string
+		exit    int
+		message string
+	}{
+		{"/ok", 0, ""},
+		{"/explicit", 1, "error event"},
+		{"/failure", 1, `failed\n\x1b[31mred`},
+	} {
+		res := runCLI(t, work, tmp, nil, srv.URL+tc.path, "--stream", "--no-history")
+		if res.ExitCode != tc.exit || !strings.Contains(res.Stderr, tc.message) || strings.Contains(res.Stderr, "failed\n") {
+			t.Errorf("%s: unexpected result %+v", tc.path, res)
+		}
+	}
+}

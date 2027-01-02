@@ -125,12 +125,16 @@ func TestCLI_RunAll_JUnitEmpty(t *testing.T) {
 			}
 			args = append(args, prefix)
 		}
-		if err := os.WriteFile(path, []byte("stale"), 0600); err != nil {
+		if err := os.WriteFile(path, []byte("stale"), 0644); err != nil {
 			t.Fatal(err)
 		}
 		res := runCLI(t, work, tmp, nil, append(args, "--report-junit", "report.xml")...)
 		if res.ExitCode != 0 {
 			t.Fatal(res.Stderr)
+		}
+		info, err := os.Stat(path)
+		if err != nil || info.Mode().Perm() != 0600 {
+			t.Fatalf("expected private report, got %v (%v)", info, err)
 		}
 		report, err := os.ReadFile(path)
 		if err != nil || !strings.Contains(string(report), `<testsuites tests="0"`) || strings.Contains(string(report), "<testcase") {
@@ -220,5 +224,20 @@ func TestCLI_RunAll_RunsEveryAssertionAndReportsAllFailures(t *testing.T) {
 	combined := res.Stdout + string(report)
 	if !strings.Contains(combined, ".a=99") || !strings.Contains(combined, ".b=88") {
 		t.Fatalf("expected both assertion failures in output & JUnit report:\n%s", combined)
+	}
+}
+
+func TestCLI_RemoteRequestOverrides(t *testing.T) {
+	work, tmp := setupCLIWorkspace(t)
+	for _, command := range []string{"run", "run-all"} {
+		for _, flags := range [][]string{
+			{"--query", "limit=10"}, {"--json=@missing"}, {"-d", "@missing"}, {"--file", "missing"},
+		} {
+			args := []string{"col", command, "items", "--remote", "--server", "https://example.com", "--token", "test", "-e", "prod"}
+			res := runCLI(t, work, tmp, nil, append(args, flags...)...)
+			if res.ExitCode == 0 || !strings.Contains(res.Stderr, "mutator") {
+				t.Errorf("%s %v: wanted policy rejection, got %+v", command, flags, res)
+			}
+		}
 	}
 }

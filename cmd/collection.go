@@ -174,7 +174,7 @@ var CollectionRunCmd = &Command{
 			}
 		}
 
-		runCfg, err := config.ParseFlagsNoEnv(flagArgs)
+		runCfg, err := config.ParseCollectionRunFlags(flagArgs, remoteOpts.Remote)
 		if err != nil {
 			return err
 		}
