@@ -126,22 +126,11 @@ func runCollectionAll(args []string) int {
 	errW := rtCtx.Err()
 
 	allNames, err := collections.ListAllNamesInWorkspace(ws)
-	if err != nil {
+	// A fresh workspace has no collection store yet. Still replace a stale CI report.
+	missingStore := runCfg.ReportJUnit != "" && errors.Is(err, os.ErrNotExist)
+	if err != nil && !missingStore {
 		fmt.Fprintf(errW, "Error: %v\n", err)
 		return 1
-	}
-
-	if len(allNames) == 0 {
-		if runCfg.ReportJUnit != "" {
-			if err := writeJUnitReportFile(runCfg.ReportJUnit, nil); err != nil {
-				fmt.Fprintf(errW, "Error writing JUnit report: %v\n", err)
-				return 1
-			}
-		}
-		if !runCfg.Silent {
-			fmt.Fprintln(outW, "No collections found to run.")
-		}
-		return 0
 	}
 
 	// Filter by prefix
@@ -160,7 +149,11 @@ func runCollectionAll(args []string) int {
 			}
 		}
 		if !runCfg.Silent {
-			fmt.Fprintf(outW, "No collections found matching prefix '%s'\n", prefix)
+			if len(allNames) == 0 {
+				fmt.Fprintln(outW, "No collections found to run.")
+			} else {
+				fmt.Fprintf(outW, "No collections found matching prefix '%s'\n", prefix)
+			}
 		}
 		return 0
 	}
