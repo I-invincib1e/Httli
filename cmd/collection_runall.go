@@ -49,6 +49,21 @@ Examples:
 	},
 }
 
+func writeJUnitReportFile(path string, cases []output.JUnitCase) error {
+	var buf strings.Builder
+	if err := output.WriteJUnitReport(&buf, "httli run-all", cases); err != nil {
+		return err
+	}
+	return os.WriteFile(path, []byte(buf.String()), 0o644)
+}
+
+func scrubOutcome(rtCtx *runtime.Context, outcome *app.CLIExecutionOutcome, s string) string {
+	if outcome != nil && outcome.Scrubber != nil {
+		s = outcome.Scrubber.ScrubString(s)
+	}
+	return rtCtx.ScrubString(s)
+}
+
 func runCollectionAll(args []string) int {
 	remoteOpts, remArgs, rErr := extractRemoteFlags(args)
 	if rErr != nil {
@@ -79,6 +94,14 @@ func runCollectionAll(args []string) int {
 		return 1
 	}
 
+	if runCfg.ReportJUnit != "" && (strings.EqualFold(policy.Role, domain.RoleRunner) || strings.EqualFold(policy.Role, domain.RoleViewer)) {
+		fmt.Fprintln(os.Stderr, "Error: --report-junit is blocked for runner/viewer roles (local file write)")
+		return 1
+	}
+	if remoteOpts.Remote && runCfg.ReportJUnit != "" {
+		fmt.Fprintln(os.Stderr, "Error: --report-junit is not supported with --remote")
+		return 1
+	}
 	if remoteOpts.Remote {
 		if err := runRemoteCollectionAll(prefix, runCfg, remoteOpts); err != nil {
 			var exitErr *runtime.ExitError
@@ -109,6 +132,12 @@ func runCollectionAll(args []string) int {
 	}
 
 	if len(allNames) == 0 {
+		if runCfg.ReportJUnit != "" {
+			if err := writeJUnitReportFile(runCfg.ReportJUnit, nil); err != nil {
+				fmt.Fprintf(errW, "Error writing JUnit report: %v\n", err)
+				return 1
+			}
+		}
 		if !runCfg.Silent {
 			fmt.Fprintln(outW, "No collections found to run.")
 		}
@@ -124,6 +153,12 @@ func runCollectionAll(args []string) int {
 	}
 
 	if len(targets) == 0 {
+		if runCfg.ReportJUnit != "" {
+			if err := writeJUnitReportFile(runCfg.ReportJUnit, nil); err != nil {
+				fmt.Fprintf(errW, "Error writing JUnit report: %v\n", err)
+				return 1
+			}
+		}
 		if !runCfg.Silent {
 			fmt.Fprintf(outW, "No collections found matching prefix '%s'\n", prefix)
 		}
@@ -229,7 +264,7 @@ func runCollectionAll(args []string) int {
 			if outcome != nil && outcome.ResolvedConn != nil {
 				targetURL = config.SanitizeURL(outcome.ResolvedConn.TargetURL)
 			}
-			res := runResult{Name: name, Method: cfg.Method, URL: targetURL, Error: rtCtx.ScrubString(execErr.Error())}
+			res := runResult{Name: name, Method: cfg.Method, URL: targetURL, Error: scrubOutcome(rtCtx, outcome, execErr.Error())}
 			if resp != nil {
 				res.StatusCode = resp.StatusCode
 				res.DurationMs = resp.Duration.Milliseconds()
@@ -283,7 +318,7 @@ func runCollectionAll(args []string) int {
 		if len(cfg.Assert) > 0 {
 			if aErr := output.EvaluateAssertionsWithUsage(resp, usageStats, cfg.Assert); aErr != nil {
 				hasAssertionFailure = true
-				res.Error = "assertion failed: " + rtCtx.ScrubString(aErr.Error())
+				res.Error = "assertion failed: " + scrubOutcome(rtCtx, outcome, aErr.Error())
 				results = append(results, res)
 				if runCfg.FailFast {
 					stoppedOnFailure = true
@@ -319,7 +354,7 @@ func runCollectionAll(args []string) int {
 		if len(cfg.Capture) > 0 {
 			captured, cErr := output.ExtractCaptures(resp, cfg.Capture)
 			if cErr != nil {
-				res.Error = "capture failed: " + rtCtx.ScrubString(cErr.Error())
+				res.Error = "capture failed: " + scrubOutcome(rtCtx, outcome, cErr.Error())
 				results = append(results, res)
 				if runCfg.FailFast {
 					stoppedOnFailure = true
@@ -346,12 +381,7 @@ func runCollectionAll(args []string) int {
 				DurationMs: r.DurationMs, StatusCode: r.StatusCode, Error: r.Error,
 			})
 		}
-		var buf strings.Builder
-		if err := output.WriteJUnitReport(&buf, "httli run-all", cases); err != nil {
-			fmt.Fprintf(errW, "Error writing JUnit report: %v\n", err)
-			return 1
-		}
-		if err := os.WriteFile(runCfg.ReportJUnit, []byte(buf.String()), 0o644); err != nil {
+		if err := writeJUnitReportFile(runCfg.ReportJUnit, cases); err != nil {
 			fmt.Fprintf(errW, "Error writing JUnit report: %v\n", err)
 			return 1
 		}

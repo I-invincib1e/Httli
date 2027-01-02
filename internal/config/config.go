@@ -570,7 +570,7 @@ func IsValueFlag(flag string) bool {
 		"--cacert",
 		"-r", "--retry",
 		"--retry-delay",
-		"--idle-timeout",
+		"--idle-timeout", "--report-junit",
 		"--usage",
 		"--allow-hosts",
 		"--conn",
