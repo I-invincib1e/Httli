@@ -125,6 +125,13 @@ func runCollectionAll(args []string) int {
 	outW := rtCtx.Out()
 	errW := rtCtx.Err()
 
+	if ws.Source == workspace.SourceFlag {
+		if info, err := os.Stat(ws.Root); err != nil || !info.IsDir() {
+			fmt.Fprintf(errW, "Error: workspace %q does not exist\n", ws.Root)
+			return 1
+		}
+	}
+
 	allNames, err := collections.ListAllNamesInWorkspace(ws)
 	// A fresh workspace has no collection store yet. Still replace a stale CI report.
 	missingStore := runCfg.ReportJUnit != "" && errors.Is(err, os.ErrNotExist)
