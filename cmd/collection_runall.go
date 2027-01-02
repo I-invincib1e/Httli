@@ -55,6 +55,24 @@ func writeJUnitReportFile(path string, cases []output.JUnitCase) error {
 	if err := output.WriteJUnitReport(&buf, "httli run-all", cases); err != nil {
 		return err
 	}
+	// Atomic replacement must update the report behind an existing symlink.
+	info, err := os.Lstat(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if info != nil && info.Mode()&os.ModeSymlink != 0 {
+		path, err = filepath.EvalSymlinks(path)
+		if err != nil {
+			return err
+		}
+		info, err = os.Stat(path)
+		if err != nil {
+			return err
+		}
+	}
+	if info != nil && !info.Mode().IsRegular() {
+		return fmt.Errorf("JUnit report path %q is not a regular file", path)
+	}
 	return workspace.WriteOutputFile(path, []byte(buf.String()))
 }
 

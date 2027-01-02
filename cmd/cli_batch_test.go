@@ -241,3 +241,27 @@ func TestCLI_RemoteRequestOverrides(t *testing.T) {
 		}
 	}
 }
+
+func TestWriteJUnitReportPreservesSymlink(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "report.xml")
+	link := filepath.Join(dir, "latest.xml")
+	if err := os.WriteFile(target, []byte("stale"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Base(target), link); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeJUnitReportFile(link, nil); err != nil {
+		t.Fatal(err)
+	}
+	if dest, err := os.Readlink(link); err != nil || dest != filepath.Base(target) {
+		t.Fatalf("report link changed: %q (%v)", dest, err)
+	}
+	if data, err := os.ReadFile(target); err != nil || !strings.Contains(string(data), "<testsuites") {
+		t.Fatalf("expected updated report: %q (%v)", data, err)
+	}
+	if info, err := os.Stat(target); err != nil || info.Mode().Perm() != 0600 {
+		t.Fatalf("expected private report: %v (%v)", info, err)
+	}
+}
