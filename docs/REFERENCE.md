@@ -92,11 +92,13 @@ For quick orientation, see [README.md](../README.md), [Getting Started](GETTING_
 | Short | Long | Description |
 |-------|------|-------------|
 | `-r` | `--retry` | Retries on network error, `429` (`Retry-After`), or `5xx` *(policy failures never retry)* |
+| | `--retry-unsafe` | Allow `--retry` for non-idempotent methods such as POST and PATCH. The retry count still defaults to zero. |
 | | `--retry-delay` | Delay in seconds between retries (default: `2`) |
 | | `--retry-backoff` | Opt-in exponential backoff (`baseDelay * 2^attempt`, capped at `30s`) |
 | `-F` | `--fail` | Exit `22` on HTTP `4xx`/`5xx` |
 | | `--fail-fast` | Stop `collection run-all` on first error and exit nonzero (`22` on HTTP `4xx`/`5xx`, `1` on request/assertion error) |
-| | `--assert` | Assert status, timing, stream metric, or JSON path (`status=200`, `'ttfb_ms<500'`, `'tokens>0'`, `'termination==[DONE]'`, `.ok==true`; quote `[]<>` in zsh/bash; repeatable) |
+| | `--assert` | Assert status, timing, stream metric, or JSON path (`status=200`, `'ttfb_ms<500'`, `'tokens>0'`, `'termination==[DONE]'`, `error_events==0`, `finish_reason==stop`, `.ok==true`; quote `[]<>` in zsh/bash; repeatable) |
+| | `--report-junit` | Write JUnit XML with `httli col run-all --report-junit report.xml`. Local runs only. Runner and viewer roles cannot write reports. |
 | | `--capture` | Capture response field into in-memory env var for `run-all` (`TOKEN=.data.token`; repeatable) |
 | | `--order` | Explicit numeric execution priority for `collection run-all` (lower runs first) |
 | | `--read-only` | Restrict execution to `GET`, `HEAD`, and `OPTIONS` |
@@ -220,7 +222,15 @@ Httli resolves workspaces in priority order `--workspace` / `--workspace-dir` > 
 - **Isolated per-user private state (`~/.httli/workspaces/<sha256-hash>/`, `0700`/`0600`):** `history.json`, `sessions.enc` (encrypted only when `HTTLI_MASTER_KEY` is configured; strictly in-memory fallback otherwise), and `remote.json`.
 - **Self-hosted server state (`httli serve`):** `httli.db` (`bbolt`, `0600`) and `audit.jsonl` (append-only `0600`, scrubbed & group-commit synced).
 
+### Stream checks in CI
+
+For an OpenAI-style text response that must finish normally, combine `--assert 'termination==[DONE]' --assert error_events==0 --assert finish_reason==stop`. Choose the expected finish reason for your workflow. A valid tool call can end with `tool_calls`.
+
+The [offline demo](../examples/stream-ci/README.md) shows how these checks handle early EOF, token limits and upstream errors even when HTTP status is 200. Build from `main` for the new stream assertions and JUnit output if using v1.4.0.
+
 ### Retry Strategy
+
+Retries default to zero. For a POST, `--retry 2` alone still sends only one attempt. Adding `--retry-unsafe` permits up to two retries. A repeated model request may incur another charge even if the first response never arrived.
 
 - Retries trigger on network errors, `HTTP 429` (honoring `Retry-After` seconds or HTTP-date, capped at `60s`), and `5xx` responses.
 - Policy validation errors (`*config.PolicyError`) never retry.
